@@ -1,11 +1,14 @@
 @echo off
 setlocal
-if exist "%~dp0build\Debug\duck.exe" (
-  set "DUCK_BUILDER=%~dp0build\Debug\duck.exe"
-  goto run
-)
+rem Release first: the build tool uses the duckc next to it, and a Release
+rem duckc compiles many times faster than a Debug one. Rebuild Release
+rem (cmake --build build --config Release) after changing the compiler.
 if exist "%~dp0build\Release\duck.exe" (
   set "DUCK_BUILDER=%~dp0build\Release\duck.exe"
+  goto run
+)
+if exist "%~dp0build\Debug\duck.exe" (
+  set "DUCK_BUILDER=%~dp0build\Debug\duck.exe"
   goto run
 )
 if exist "%~dp0build\duck.exe" (

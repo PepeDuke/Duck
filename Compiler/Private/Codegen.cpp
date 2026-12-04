@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 namespace duck {
 namespace {
@@ -27,77 +28,6 @@ const char *const memberLayout = "{ ptr, ptr, ptr, ptr, ptr, i32, i32, ptr, ptr,
 const char *const tagLayout = "{ ptr, i32 }";
 enum MemberField { MemberName, MemberNameBytes, MemberSignature, MemberDeclaring, MemberDeclaringBytes,
                    MemberFlags, MemberTagCount, MemberTags, MemberFunction, MemberOffset, MemberTable };
-// Rewrites a record copied through a value, `%v = load %struct.T, ptr %a`
-// directly followed by `store %struct.T %v, ptr %b` with no other use of %v,
-// as one llvm.memmove. LLVM expands an aggregate load or store into every
-// scalar the record holds, and a large container built into many locals made
-// a test module need tens of gigabytes to compile. The bytes copied are the
-// same; memmove stays defined if %a and %b turn out to be the same storage.
-std::string copyRecordsInMemory(const std::string &body) {
-  if (body.find(" = load %struct.") == std::string::npos) return body;
-
-  auto isNameChar = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '$'; };
-  std::unordered_map<std::string_view, int> uses;
-
-  for (size_t i = 0; i < body.size(); ++i) {
-    if (body[i] != '%') continue;
-
-    size_t end = i + 1;
-    while (end < body.size() && isNameChar(body[end])) ++end;
-    ++uses[std::string_view(body).substr(i, end - i)];
-    i = end - 1;
-  }
-
-  std::vector<std::string_view> lines;
-  for (size_t start = 0; start < body.size();) {
-    size_t end = body.find('\n', start);
-    if (end == std::string::npos) end = body.size();
-    lines.push_back(std::string_view(body).substr(start, end - start));
-    start = end + 1;
-  }
-
-  std::string result;
-  result.reserve(body.size());
-  const std::string_view loadMark = " = load %struct.", storeMark = "  store %struct.";
-
-  for (size_t i = 0; i < lines.size(); ++i) {
-    const auto line = lines[i];
-    const auto at = line.find(loadMark);
-
-    if (at != std::string_view::npos && i + 1 < lines.size() && line.substr(0, 2) == "  ") {
-      const auto value = line.substr(2, at - 2);
-      const auto rest = line.substr(at + loadMark.size() - 8); // "%struct.T, ptr %a"
-      const auto comma = rest.find(", ptr ");
-      const auto next = lines[i + 1];
-
-      if (comma != std::string_view::npos && rest.find(',', comma + 1) == std::string_view::npos) {
-        const auto type = rest.substr(0, comma), source = rest.substr(comma + 6);
-        const std::string expected = std::string(storeMark.substr(0, 8)) + std::string(type) + " " + std::string(value) + ", ptr ";
-
-        if (next.substr(0, expected.size()) == expected && uses[value] == 2) {
-          const auto target = next.substr(expected.size());
-
-          if (target.find(',') == std::string_view::npos) {
-            result += "  call void @llvm.memmove.p0.p0.i64(ptr ";
-            result += target;
-            result += ", ptr ";
-            result += source;
-            result += ", i64 ptrtoint (ptr getelementptr (";
-            result += type;
-            result += ", ptr null, i32 1) to i64), i1 false)\n";
-            ++i;
-            continue;
-          }
-        }
-      }
-    }
-
-    result += line;
-    if (i + 1 < lines.size() || body.back() == '\n') result += '\n';
-  }
-
-  return result;
-}
 std::string irType(Type t) {
   if (funcValue(t)) return "ptr";
   if (fixedArray(t)) return "[" + std::to_string(t.extent) + " x " + irType(*t.element) + "]";
@@ -771,7 +701,146 @@ class Generator {
   std::map<const Expr *, std::string> guardedSlots;
   std::string fresh() { return "%v" + std::to_string(next++); }
   std::string label() { return "b" + std::to_string(next++); }
-  void emit(const std::string &s) { code << "  " << s << '\n'; }
+  // A record copied through a value, `%v = load %struct.T, ptr %a` directly
+  // followed by `store %struct.T %v, ptr %b`, is emitted as one llvm.memmove
+  // when %v has no other use. LLVM expands an aggregate load or store into
+  // every scalar the record holds, and a large container built into many
+  // locals made a test module need tens of gigabytes to compile. The bytes
+  // copied are the same; memmove stays defined if %a and %b are the same
+  // storage. A record load is held back for one instruction to see whether a
+  // store of it follows; whether %v is used elsewhere is checked when the
+  // function is finished (finishCode), which undoes any copy that it is.
+  struct HeldLoad {
+    std::string line;
+    size_t valueEnd = 0, typeStart = 0, typeEnd = 0, sourceStart = 0; // Into line.
+    std::string_view value() const { return std::string_view(line).substr(0, valueEnd); }
+    std::string_view type() const { return std::string_view(line).substr(typeStart, typeEnd - typeStart); }
+    std::string_view source() const { return std::string_view(line).substr(sourceStart); }
+  };
+  HeldLoad heldLoad;
+  bool holding = false;
+  struct CopiedRecord {
+    std::streamoff at;               // Where its memmove line starts in `code`.
+    std::string value, load, store; // The value and the two lines it replaced.
+    size_t length;                   // Of the memmove line.
+  };
+  std::vector<CopiedRecord> copiedRecords;
+  void releaseHeldLoad() {
+    if (!holding) return;
+
+    code << "  " << heldLoad.line << '\n';
+    holding = false;
+  }
+  void emit(const std::string &s) {
+    static constexpr std::string_view loadMark = " = load %struct.", storeMark = "store %struct.";
+
+    if (holding) {
+      // `store %struct.T %v, ptr %b`, with nothing after %b.
+      std::string_view rest(s);
+      auto take = [&](std::string_view part) {
+        if (rest.substr(0, part.size()) != part) return false;
+        rest.remove_prefix(part.size());
+        return true;
+      };
+
+      if (rest.substr(0, storeMark.size()) == storeMark && take("store ") && take(heldLoad.type()) && take(" ") &&
+          take(heldLoad.value()) && take(", ptr ") && rest.find_first_of(",\n") == std::string_view::npos) {
+        std::string line = "  call void @llvm.memmove.p0.p0.i64(ptr ";
+        line += rest;
+        line += ", ptr ";
+        line += heldLoad.source();
+        line += ", i64 ptrtoint (ptr getelementptr (";
+        line += heldLoad.type();
+        line += ", ptr null, i32 1) to i64), i1 false)\n";
+        copiedRecords.push_back({code.tellp(), std::string(heldLoad.value()), heldLoad.line, s, line.size()});
+        code << line;
+        holding = false;
+        return;
+      }
+
+      releaseHeldLoad();
+    }
+
+    // `%v = load %struct.T, ptr %a`, with nothing after %a. The value is the
+    // first word: a line naming any other value never passes the use check.
+    if (const auto space = s.find(' ');
+        space != std::string::npos && s.compare(space, loadMark.size(), loadMark) == 0 && s.find('\n') == std::string::npos) {
+      const auto typeStart = space + loadMark.size() - 8; // "%struct.T, ptr %a"
+      const auto comma = s.find(", ptr ", typeStart);
+
+      if (comma != std::string::npos && s.find(',', comma + 1) == std::string::npos) {
+        heldLoad.line = s;
+        heldLoad.valueEnd = space;
+        heldLoad.typeStart = typeStart;
+        heldLoad.typeEnd = comma;
+        heldLoad.sourceStart = comma + 6;
+        holding = true;
+        return;
+      }
+    }
+
+    code << "  " << s << '\n';
+  }
+  // The function's code, with each memmove kept only where its value has no
+  // other use; any other copy goes back to the load and store it replaced.
+  std::string finishCode() {
+    releaseHeldLoad();
+    auto text = code.str();
+
+    if (copiedRecords.empty()) return text;
+
+    // Which copied values a name token in the remaining code equals. Values
+    // are this generator's %v<number> names, so they are found by number;
+    // any other name is looked up by text.
+    auto isNameChar = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '$'; };
+    auto numberOf = [](std::string_view name) -> long long {
+      if (name.size() < 3 || name.size() > 12 || name.substr(0, 2) != "%v" || (name[2] == '0' && name.size() > 3)) return -1;
+
+      long long number = 0;
+
+      for (size_t k = 2; k < name.size(); ++k) {
+        if (name[k] < '0' || name[k] > '9') return -1;
+        number = number * 10 + (name[k] - '0');
+      }
+
+      return number;
+    };
+    long long largest = -1;
+    std::unordered_set<std::string_view> named, used; // Values that are not %v<number>.
+
+    for (const auto &copy : copiedRecords)
+      if (const auto number = numberOf(copy.value); number >= 0) largest = std::max(largest, number);
+      else named.insert(copy.value);
+
+    std::vector<char> copiedNumber(size_t(largest + 1)), usedNumber(size_t(largest + 1));
+
+    for (const auto &copy : copiedRecords)
+      if (const auto number = numberOf(copy.value); number >= 0) copiedNumber[size_t(number)] = 1;
+
+    for (size_t i = 0; i < text.size(); ++i) {
+      if (text[i] != '%') continue;
+
+      size_t end = i + 1;
+      while (end < text.size() && isNameChar(text[end])) ++end;
+      const auto name = std::string_view(text).substr(i, end - i);
+
+      if (const auto number = numberOf(name); number >= 0 && number <= largest && copiedNumber[size_t(number)])
+        usedNumber[size_t(number)] = 1;
+      else if (!named.empty() && named.count(name))
+        used.insert(name);
+
+      i = end - 1;
+    }
+
+    for (auto copy = copiedRecords.rbegin(); copy != copiedRecords.rend(); ++copy) {
+      const auto number = numberOf(copy->value);
+
+      if (number >= 0 ? usedNumber[size_t(number)] != 0 : used.count(copy->value) != 0)
+        text.replace(size_t(copy->at), copy->length, "  " + copy->load + "\n  " + copy->store + "\n");
+    }
+
+    return text;
+  }
   void require(const std::string &valid) {
     auto success = label(), failure = label();
     emit("br i1 " + valid + ", label %" + success + ", label %" + failure);
@@ -2298,6 +2367,7 @@ class Generator {
     return {isComparison(op) ? Type(Type::Bool) : a.type, id};
   }
   void startBlock(const std::string &name) {
+    releaseHeldLoad(); // A label between them ends a load and store pair.
     code << name << ":\n";
     currentBlock = name;
   }
@@ -4624,7 +4694,7 @@ class Generator {
       emit("ret void");
     }
 
-    output << ") {\nentry:\n" << allocations.str() << fieldAddresses.str() << copyRecordsInMemory(code.str()) << "}\n\n" << thunks.str();
+    output << ") {\nentry:\n" << allocations.str() << fieldAddresses.str() << finishCode() << "}\n\n" << thunks.str();
     return output.str();
   }
   // A global function as a value: a constant closure around a thunk that
@@ -5924,7 +5994,7 @@ public:
       emit("ret void");
     }
 
-    output << ") {\nentry:\n" << allocations.str() << fieldAddresses.str() << copyRecordsInMemory(code.str()) << "}\n\n" << thunks.str();
+    output << ") {\nentry:\n" << allocations.str() << fieldAddresses.str() << finishCode() << "}\n\n" << thunks.str();
     FunctionIR result{globals.str(), output.str(), usesTextRuntime, usesHeapRuntime, usesTaskRuntime, usesLockRuntime,
             usesCalendarRuntime, usesWideRuntime, usesBigRuntime, usesDecimalRuntime, usesCollectionRuntime,
             usesFuncRuntime, usesMetaRuntime, usesMarkupRuntime, usesScopeRuntime, cleanups, destroys, tables, helpers, types, scopeNames, mathImports};
