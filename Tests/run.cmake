@@ -3460,6 +3460,23 @@ run_program(file_as_name "Main() {
   void* file = null
   Print(file == null)
 }" "1\n")
+file(READ "${SOURCE}/Examples/Bootstrap/32_Folders.dk" folders_example)
+run_program(folder_example "${folders_example}" "1
+1
+0
+notes.txt
+0
+1
+0
+")
+reject(file_static_unknown "Main() { file.Copy(\"a\") }" "file has no function 'Copy'")
+reject(file_static_arguments "Main() { file.Remove(\"a\", \"b\") }" "wrong argument count for 'Remove'")
+reject(file_static_number "Main() { file.List(5) }" "List requires a string or name")
+# A local called file is not the type: file.Remove is then a call on it.
+reject(file_static_local "Main() {
+  void* file = null
+  file.Remove(\"a\")
+}" "file")
 # An imported enum is usable, including as a parameter, but not extensible.
 file(WRITE "${WORK}/enum_library.dk" "Shade : int #@{ Dark, Light }\nint Code(Shade s) { return s * 10 }\n")
 file(WRITE "${WORK}/enum_client.dk" "Main() {\n  Print(Shade.Light)\n  Print(Code(Shade.Light))\n}\n")

@@ -3032,6 +3032,12 @@ class Analyzer {
 
     if (op.rfind("Math.", 0) == 0) return checkMathCall(e, expected);
 
+    // file.Remove(path) and the other folder functions, unless a local or a
+    // container is called file. The parser gives them `file` as a receiver.
+    if (e.receiver && e.receiver->kind == ExprKind::Name && e.receiver->token.text == Tok::File &&
+        op.rfind("file.", 0) == 0 && !findLocal(e.receiver->token) && !symbols.records.count("file"))
+      return checkFileStatic(e, op.substr(5));
+
     if (childrenCall(e))
       fail(e.token, "GetChildren() is a view of stored children; use its Len, index it, or loop over it");
 
@@ -3662,6 +3668,24 @@ class Analyzer {
     if (!path.indices.empty()) analysis.receiverPaths[&e] = {t.record, path.indices};
 
     return std::nullopt;
+  }
+  // file.Remove(path), file.MakeFolder(path) and file.List(folder): the file
+  // system around files, with no file value. Recorded with fileCalls under a
+  // leading '.', so the scheduler keeps them in order with other I/O.
+  Type checkFileStatic(const Expr &e, const std::string &name) {
+    if (name != "Remove" && name != "MakeFolder" && name != "List")
+      fail(e.token, "file has no function '" + name + "'; write file.Remove(path), file.MakeFolder(path), or "
+                    "file.List(folder)");
+
+    const auto form = name == "List" ? std::string("List(folder)") : name + "(path)";
+
+    if (e.args.size() != 1) fail(e.token, "wrong argument count for '" + name + "'; write file." + form);
+
+    if (const auto given = expression(*e.args[0]); !managedText(given))
+      fail(e.args[0]->token, name + " requires a string or name, got " + typeName(given));
+
+    analysis.fileCalls[&e] = "." + name;
+    return name == "List" ? Type::array(Type::String, 0) : Type(Type::Bool);
   }
   // f.Open(path), f.Read(buffer), f.Write(text), and the rest; see FileRuntime.cpp.
   Type checkFileMethod(const Expr &e, const Expr &base, bool constant) {

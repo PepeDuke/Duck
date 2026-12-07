@@ -61,6 +61,28 @@ Main(string [] args) {
     assert "1 steps" in run(*command)
     assert loader.is_file()
 
+    # The file type and the folder functions run on the page's file system.
+    (root / "app.dk").write_text('''Main() {
+    Print(file.MakeFolder("notes"))
+    file out
+    Print(out.Create("notes/a.txt"))
+    out.Write("hello")
+    out.Close()
+    Print(file.MakeFolder("notes/inner"))
+    names : file.List("notes")
+    Print(names.Len)
+    for fileName : names
+        Print(fileName)
+    file f
+    f.Open("notes/a.txt")
+    Print(f.ReadText())
+    Print(file.Remove("notes/a.txt"))
+    Print(file.Remove("notes/a.txt"))
+}
+''', encoding="utf-8")
+    run(*command)
+    assert run(node, loader).splitlines() == ["1", "1", "1", "1", "a.txt", "hello", "1", "0"]
+
     # Sequential execution still rejects conflicting explicit branches.
     (root / "app.dk").write_text("Main() { int x = 1\n P{ x++ }{ int y = x } }")
     rejected = subprocess.run(command, capture_output=True, text=True)

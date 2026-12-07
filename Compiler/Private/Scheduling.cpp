@@ -379,7 +379,8 @@ class EffectWalker {
     // File methods do I/O, so they stay in order with other external effects.
     if (const auto file = a.fileCalls.find(&e); file != a.fileCalls.end()) {
       current.external = true;
-      write(*e.receiver, true);
+      // file.Remove(path) and the like ('.' names) have only the type as a receiver.
+      if (file->second[0] != '.') write(*e.receiver, true);
 
       for (const auto &argument : e.args)
         if (file->second == "Read" && e.args.size() == 1) write(*argument, false);

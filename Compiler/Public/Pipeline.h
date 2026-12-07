@@ -837,7 +837,7 @@ std::string funcRuntimeIR();
 std::string metaRuntimeIR();
 std::string markupRuntimeIR();
 std::string scopeRuntimeIR(const std::set<std::string> &nativeSymbols);
-std::string fileRuntimeIR(const std::set<std::string> &nativeSymbols);
+std::string fileRuntimeIR(const std::set<std::string> &nativeSymbols, Target target);
 std::string taskRuntimeIR(const std::set<std::string> &nativeSymbols);
 // The locks behind `${ }`. The task runtime reads their per-thread state too.
 std::string lockRuntimeIR(const std::set<std::string> &nativeSymbols);

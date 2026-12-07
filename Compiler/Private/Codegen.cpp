@@ -3176,6 +3176,18 @@ class Generator {
   Value lowerFileCall(const Expr &e, const std::string &name) {
     usesFileRuntime = true;
     usesTextRuntime = true; // ReadText and the runtime's text helpers.
+
+    // file.Remove(path), file.MakeFolder(path) and file.List(folder).
+    if (name[0] == '.') {
+      const auto path = convert(expression(*e.args[0]), Type::String);
+      const auto function = name == ".Remove" ? "remove" : name == ".MakeFolder" ? "folder" : "list";
+      auto result = fresh();
+      emit(result + " = call " + (name == ".List" ? "ptr" : "i1") + " @duck.file$" + function + "(ptr " +
+           path.value + ")");
+      release(path);
+      return {name == ".List" ? Type::array(Type::String, 0) : Type(Type::Bool), result};
+    }
+
     const auto slot = location(*e.receiver).value;
 
     if (name == "Close") {

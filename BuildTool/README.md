@@ -43,9 +43,10 @@ rules, and the compiler's sequential schedule. Parallel branches retain their
 safety checks and joins. The browser provides WebTransport sessions, bidirectional streams and
 datagrams through `Net.ConnectWebTransport(url)`. The build links the Duck and
 JavaScript bindings for modules that use them. Keep `WebTransport.ll` and
-`WebTransport.js` beside `duckc` when moving the toolchain. Worker threads,
-the built-in file API, native sockets, and the project test runner currently
-require the native target. External C functions need implementations built
+`WebTransport.js` beside `duckc` when moving the toolchain. `file` and the
+`file.Remove`, `file.MakeFolder` and `file.List` functions work on the page's
+in-memory file system. Worker threads, native sockets, and the project test
+runner currently require the native target. External C functions need implementations built
 for the Emscripten wasm64 ABI.
 
 The [WebTransport echo example](../Examples/Projects/WebTransport/Client.dk)

@@ -1000,8 +1000,29 @@ long n = f.Read(chunk)             // how many elements arrived; 0 at the end
   program order with `Print` and native calls.
 - `file` is a type only where a type can stand, as in `file log` or
   `file& log`. Elsewhere it is an ordinary name, so `void* file` still works.
-- The runtime uses the C library (`_wfopen`, `fread`, `fwrite`, `fclose`,
-  `_fseeki64`, `_ftelli64`) and is emitted into each module that uses files.
+
+### Folders
+
+Three functions work on paths, with no file value. See
+[32_Folders.dk](../Examples/Bootstrap/32_Folders.dk).
+
+| Function | Result | Meaning |
+| --- | --- | --- |
+| `file.Remove(path)` | `bool` | Deletes a file; false when it is missing or cannot be deleted. |
+| `file.MakeFolder(path)` | `bool` | Makes one folder, whose parent must exist; true when the folder is there afterward, whether made now or before. |
+| `file.List(folder)` | `string []` | The names of the files in a folder, without the folder and leaving out subfolders, in the order the system gives them. Empty when the folder is missing; `""` is the working folder. |
+
+They are I/O and stay in program order like the methods. A local or a
+container called `file` hides them.
+
+### Targets
+
+Both targets run the same `file` and folder code. The native (Windows)
+runtime passes the UTF-16 paths straight to the wide C library (`_wfopen`,
+`_wremove`, `_wmkdir`, `_wfindfirst64`, with `_fseeki64` and `_ftelli64`).
+The wasm64 runtime converts each path to UTF-8 for emscripten's `fopen`,
+`remove`, `mkdir` and `opendir`, which work on the page's in-memory file
+system. The runtime is emitted into each module that uses files.
 
 ## Arrays
 

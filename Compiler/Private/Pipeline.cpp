@@ -107,7 +107,7 @@ $duck$thread.self = comdat any
     needsMeta = needsMeta || f.usesMetaRuntime;
   }
 
-  needsCollections = needsCollections || needsMarkup;
+  needsCollections = needsCollections || needsMarkup || needsFile; // file.List gives a string [].
 
   for (const auto &f : functions) {
     needsBig = needsBig || f.usesBigRuntime;
@@ -173,7 +173,6 @@ define internal i64 @duck.lock$bit(ptr %address) { ret i64 0 }
 define internal i32 @duck.lock$enter(i64 %mask, i1 %exclusive) { ret i32 0 }
 define internal void @duck.lock$exit(i32 %token) { ret void }
 )IR";
-    if (needsFile) throw std::runtime_error("the built-in file API is unavailable on the wasm64 target");
     for (const auto &f : functions)
       if (f.definition.find("@duck.detached$") != std::string::npos)
         throw std::runtime_error("tasks started with P{ } are unavailable on the wasm64 target");
@@ -182,7 +181,7 @@ define internal void @duck.lock$exit(i32 %token) { ret void }
     if (needsTasks) module += taskRuntimeIR(runtimeSymbols);
   }
   if (needsText) module += textRuntimeIR();
-  if (needsFile) module += fileRuntimeIR(nativeSymbols);
+  if (needsFile) module += fileRuntimeIR(nativeSymbols, target);
   if (needsCollections) module += collectionRuntimeIR();
   if (needsMarkup) module += markupRuntimeIR();
   if (needsCollections && needsBig) module += collectionBigKeyIR();

@@ -1,0 +1,27 @@
+// Folders: file.MakeFolder, file.List and file.Remove work on paths, with no
+// file value. They work the same on the native and wasm64 targets.
+
+Main()
+{
+    Print(file.MakeFolder("32_Folders"))        // 1: made now
+    Print(file.MakeFolder("32_Folders"))        // 1: it was already there
+    Print(file.MakeFolder("32_Missing/Inner"))  // 0: the parent is missing
+
+    file out
+    out.Create("32_Folders/notes.txt")
+    out.Write("hello")
+    out.Close()
+    file.MakeFolder("32_Folders/Inner")
+
+    // File names only, without the folder; folders are left out. The order is
+    // the system's, so sort the names when it matters.
+    names : file.List("32_Folders")
+    for fileName : names
+        Print(fileName)                         // notes.txt
+
+    missing : file.List("32_Missing")
+    Print(missing.Len)                          // 0: the folder does not exist
+
+    Print(file.Remove("32_Folders/notes.txt"))  // 1: removed
+    Print(file.Remove("32_Folders/notes.txt"))  // 0: already gone
+}
