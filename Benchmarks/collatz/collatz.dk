@@ -1,0 +1,48 @@
+// collatz: finds the start below n with the longest Collatz sequence
+// (n -> n/2 if even, 3n+1 if odd, until 1). Pure 64-bit integer arithmetic
+// with unpredictable branches and no memory traffic.
+int SizeFor(string preset)
+{
+    if preset == "small"
+        return 100000
+    if preset == "large"
+        return 3000000
+    return 300000
+}
+
+int ChainLength(long start)
+{
+    long value = start
+    int length = 1
+    while value != 1
+    {
+        if value % 2 == 0
+            value = value / 2
+        else
+            value = 3 * value + 1
+        length++
+    }
+    return length
+}
+
+Main(string [] args)
+{
+    string preset = "medium"
+    if args.Len > 0
+        preset = args[0]
+    int n = SizeFor(preset)
+
+    int bestStart = 1
+    int bestLength = 1
+    for int start = 1; start < n; start++
+    {
+        int length = ChainLength((long)start)
+        if length > bestLength
+        {
+            bestLength = length
+            bestStart = start
+        }
+    }
+    Print(bestStart)
+    Print(bestLength)
+}

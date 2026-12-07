@@ -614,6 +614,120 @@ Scenario() {
  Print(alias == null)
 }''', 'outer', 'inner', 'inner', 1)
 
+    # Release-free calls ----------------------------------------------------
+    # A call whose callee can release nothing skips the use (heap$pin) that
+    # otherwise keeps a tracked object alive through the statement. Any
+    # release, however deep or wherever it hides, must keep the use.
+
+    TREE = '''
+Branch {
+ int Id
+ Branch* Left :: null
+ Branch* Right :: null
+ ~Branch() { Print(Id) }
+ int Count() {
+  if Left
+   return 1 + Left.Count() + Right.Count()
+  return 1
+ }
+}
+'''
+
+    def function_ir(self, source, symbol):
+        result, ir = self.compile(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = ir.read_text()
+        start = text.index('define i32 @' + symbol + '(')
+        return text[start:text.index('\n}\n', start)]
+
+    def test_release_free_recursion_reads_fields_directly(self):
+        body = self.TREE + '''
+Scenario() {
+ Branch* root()
+ root.Id = 1
+ root.Left :: Branch()
+ root.Left.Id = 2
+ root.Right :: Branch()
+ root.Right.Id = 3
+ Print(root.Count())
+}'''
+        self.check(body, 3, 1, 3, 2)
+        walk = self.function_ir(PRELUDE + body + ENTRY, 'duck.Branch.$Count')
+        self.assertNotIn('heap$pin', walk)
+        self.assertNotIn('heap$alias', walk)
+
+    def test_release_two_calls_deep_keeps_the_use(self):
+        self.check(self.MANAGER + '''
+KillVia(Manager& m) { m.Kill() }
+Deep(Manager& m) { KillVia(m) }
+Worker {
+ Step(Manager& m) {
+  Deep(m)
+  Progress++
+  Print(Progress)
+ }
+}
+Scenario() {
+ Manager m
+ m.W.Step(m)
+ Print("after")
+ Print(m.W == null)
+}''', 8, 'gone', 'after', 1)
+
+    def test_override_that_releases_keeps_the_use(self):
+        # Base.Act alone releases nothing, but Go reaches Killer.Act through
+        # dispatch, so Go must count as releasing.
+        self.check('''
+Base {
+ int Value = 5
+ ~Base() { Print("gone") }
+ Act(Keeper& k) { }
+ Go(Keeper& k) { Act(k) }
+}
+Killer : Base {
+ Act(Keeper& k) {
+  k.Clear()
+  Value++
+  Print(Value)
+ }
+}
+Keeper {
+ Killer* K()
+ Clear() { K = null }
+}
+Scenario() {
+ Keeper k
+ k.K.Go(k)
+ Print("after")
+ Print(k.K == null)
+}''', 6, 'gone', 'after', 1)
+
+    def test_branch_without_release_reuses_the_tested_reference(self):
+        self.check(self.MANAGER + '''
+int Twice(int n) { return n * 2 }
+Scenario() {
+ Manager m
+ if m.W {
+  m.W.Show()
+  Print(Twice(m.W.Progress))
+ }
+ Print("after")
+}''', 7, 14, 'after', 'gone')
+
+    def test_branch_with_a_deep_release_stays_bound(self):
+        self.check(self.MANAGER + '''
+KillVia(Manager& m) { m.Kill() }
+Scenario() {
+ Manager m
+ a : m.W
+ if a {
+  KillVia(m)
+  Print(a == null)
+  a.Show()
+ }
+ Print("after")
+}''', 1, 7, 'gone', 'after')
+
     # Pointer conditions -----------------------------------------------------
 
     def test_condition_on_each_kind_of_pointer(self):

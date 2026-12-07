@@ -1512,6 +1512,166 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
 }
 
 namespace {
+// Decides whether running a function can release a tracked object that it
+// did not create: destroy an owner's object, or run code that might. Only
+// forms known to be harmless pass, so anything new or unusual counts as
+// releasing and keeps the caller's uses (heap$pin) in place.
+class ReleaseCheck {
+  const FunctionAnalysis &a;
+  const Symbols &symbols;
+  bool library;
+  const std::set<std::string> &overridden;
+  const std::set<std::string> &releasing; // Functions already known to release.
+
+  // Storage of this type runs cleanup code, possibly a destructor, when it
+  // is overwritten or dies.
+  bool cleansUp(const Type &type) const { return type.role == Type::Owner || symbols.needsCleanup(type); }
+  bool statements(const Stmts &list) const {
+    for (const auto &s : list)
+      if (statement(*s)) return true;
+
+    return false;
+  }
+
+public:
+  ReleaseCheck(const FunctionAnalysis &a, const Symbols &symbols, bool library, const std::set<std::string> &overridden,
+               const std::set<std::string> &releasing)
+      : a(a), symbols(symbols), library(library), overridden(overridden), releasing(releasing) {}
+  // Whether this call runs only code that releases nothing.
+  bool safeCall(const Expr &e) const {
+    if (a.mathCalls.count(&e)) return true;
+    if (a.indirectCalls.count(&e) || a.constructions.count(&e) || a.reinitializations.count(&e)) return false;
+
+    const auto target = a.callTargets.find(&e);
+
+    // Built-in and native calls have no body to check.
+    if (target == a.callTargets.end() || releasing.count(target->second)) return false;
+
+    // An override has a body of its own, which nothing here has checked.
+    const auto &key = target->second;
+
+    return !(dispatched(key, true) &&
+             (library || overridden.count(methodKey(key.substr(0, key.rfind('.')), memberName(key)))));
+  }
+  bool expression(const Expr &e) const {
+    switch (e.kind) {
+    case ExprKind::Binary:
+    case ExprKind::Bool:
+    case ExprKind::Call:
+    case ExprKind::Cast:
+    case ExprKind::Char:
+    case ExprKind::Conditional:
+    case ExprKind::Index:
+    case ExprKind::Int:
+    case ExprKind::Member:
+    case ExprKind::Name:
+    case ExprKind::Null:
+    case ExprKind::Real:
+    case ExprKind::Text:
+    case ExprKind::TypeMember:
+    case ExprKind::Unary: break;
+    default: return true;
+    }
+
+    if (a.properties.count(&e) || a.indirectCalls.count(&e)) return true;
+    if (e.kind == ExprKind::Call && !safeCall(e)) return true;
+
+    // A temporary container with a destructor runs it when the statement ends.
+    if (const auto type = a.expressionTypes.find(&e);
+        type != a.expressionTypes.end() && recordValue(type->second) && symbols.needsCleanup(type->second))
+      return true;
+
+    if (e.receiver && expression(*e.receiver)) return true;
+
+    for (const auto &argument : e.args)
+      if (expression(*argument)) return true;
+
+    return !e.bindings.empty();
+  }
+  bool statement(const Stmt &s) const {
+    switch (s.kind) {
+    case StmtKind::Expr:
+    case StmtKind::If:
+    case StmtKind::While:
+    case StmtKind::Do:
+    case StmtKind::For:
+    case StmtKind::RangeFor:
+    case StmtKind::Return:
+    case StmtKind::Break:
+    case StmtKind::Continue:
+    case StmtKind::Let: break;
+    default:
+      if (assignmentOperator(s.kind) == Tok::Empty) return true;
+    }
+
+    if (s.kind == StmtKind::Let) {
+      const auto local = a.localTypes.find(&s);
+
+      if (local == a.localTypes.end() || cleansUp(local->second)) return true;
+    }
+
+    if (s.target) {
+      const auto type = a.expressionTypes.find(s.target.get());
+
+      if (type == a.expressionTypes.end() || cleansUp(type->second) || expression(*s.target)) return true;
+    }
+
+    if (s.expr && expression(*s.expr)) return true;
+
+    for (const auto &label : s.labels)
+      if (expression(*label)) return true;
+
+    if ((s.initializer && statement(*s.initializer)) || (s.step && statement(*s.step))) return true;
+
+    return statements(s.body) || statements(s.alternate);
+  }
+  bool function(const Function &f) const {
+    if (!f.nativeSymbol.empty() || f.generated || f.script) return true;
+
+    // A by-value parameter dies when the function returns.
+    for (const auto &p : f.params)
+      if (!p.reference && cleansUp(p.type)) return true;
+
+    return statements(f.body);
+  }
+};
+} // namespace
+
+void markReleaseFreeCalls(const Program &program, std::vector<FunctionAnalysis> &analyses, const Symbols &symbols,
+                          bool entry, const SchedulingIndex &index) {
+  // Greatest fixpoint: assume every function in the program releases
+  // nothing, then mark the ones that do until no more change. Recursion
+  // cannot release by itself, so a recursive group that does nothing else
+  // stays release-free. Functions outside the program (imports) never pass
+  // safeCall, because they are not in `known`.
+  std::set<std::string> known, releasing;
+
+  for (const auto &f : program) known.insert(f.name.text.str());
+
+  for (bool changed = true; changed;) {
+    changed = false;
+
+    for (size_t i = 0; i < program.size(); ++i) {
+      const auto &name = program[i].name.text.str();
+
+      if (releasing.count(name)) continue;
+
+      if (ReleaseCheck(analyses[i], symbols, !entry, index.overridden, releasing).function(program[i])) {
+        releasing.insert(name);
+        changed = true;
+      }
+    }
+  }
+
+  for (auto &analysis : analyses) {
+    const ReleaseCheck check(analysis, symbols, !entry, index.overridden, releasing);
+
+    for (const auto &[call, target] : analysis.callTargets)
+      if (known.count(target) && check.safeCall(*call)) analysis.releaseFreeCalls.insert(call);
+  }
+}
+
+namespace {
 // Whether a `${ }` block appears anywhere in a function, lambda bodies included.
 struct OrderedFinder {
   bool found = false;

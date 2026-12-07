@@ -1,0 +1,70 @@
+// binary-trees (The Computer Language Benchmarks Game): allocates and frees
+// many perfect binary trees, plus one long-lived tree. Measures heap
+// allocation, ownership and recursive traversal. Every node is its own
+// allocation, owned by its parent.
+Node
+{
+    Node* Left :: null
+    Node* Right :: null
+
+    // Number of nodes in this subtree.
+    int Check()
+    {
+        if Left
+            return 1 + Left.Check() + Right.Check()
+        return 1
+    }
+}
+
+int SizeFor(string preset)
+{
+    if preset == "small"
+        return 14
+    if preset == "large"
+        return 21
+    return 17
+}
+
+Node* Bottom(int depth)
+{
+    Node* node()
+    if depth > 0
+    {
+        node.Left :: Bottom(depth - 1)
+        node.Right :: Bottom(depth - 1)
+    }
+    return ::node
+}
+
+Main(string [] args)
+{
+    string preset = "medium"
+    if args.Len > 0
+        preset = args[0]
+    int minDepth = 4
+    int maxDepth = SizeFor(preset)
+    if maxDepth < minDepth + 2
+        maxDepth = minDepth + 2
+
+    {
+        stretch :: Bottom(maxDepth + 1)
+        Print(stretch.Check())
+    }
+
+    longLived :: Bottom(maxDepth)
+
+    for int depth = minDepth; depth <= maxDepth; depth += 2
+    {
+        int iterations = 1 << (maxDepth - depth + minDepth)
+        int check = 0
+        for int i = 0; i < iterations; i++
+        {
+            tree :: Bottom(depth)
+            check += tree.Check()
+        }
+        Print(iterations)
+        Print(check)
+    }
+
+    Print(longLived.Check())
+}

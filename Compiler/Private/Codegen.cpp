@@ -362,6 +362,7 @@ class Generator {
       return true;
 
     if (e.kind == ExprKind::Call && !analysis.mathCalls.count(&e) && !analysis.nativeMethods.count(&e) &&
+        !analysis.releaseFreeCalls.count(&e) &&
         (e.receiver || analysis.callTargets.count(&e) || analysis.constructions.count(&e) ||
          analysis.reinitializations.count(&e)))
       return true;
@@ -5467,12 +5468,56 @@ class Generator {
     emit("ret ptr " + word);
     return true;
   }
+  // Whether running these statements could release a tracked object that
+  // code around them is using. Only statement kinds known to be harmless
+  // can say no; anything else, including what comes later, says yes.
+  bool mayRelease(const Stmts &list) const {
+    for (const auto &s : list)
+      if (mayRelease(*s)) return true;
+
+    return false;
+  }
+  bool mayRelease(const Stmt &s) const {
+    switch (s.kind) {
+    case StmtKind::Expr:
+    case StmtKind::If:
+    case StmtKind::While:
+    case StmtKind::Do:
+    case StmtKind::For:
+    case StmtKind::RangeFor:
+    case StmtKind::Return:
+    case StmtKind::Break:
+    case StmtKind::Continue:
+    case StmtKind::Let: break;
+    default:
+      if (assignmentOperator(s.kind) == Tok::Empty) return true;
+    }
+
+    // Calls that are not release-free, and stores that can destroy.
+    if (statementRuns(s)) return true;
+
+    // A local that owns or needs cleanup runs code when its scope ends.
+    if (s.kind == StmtKind::Let) {
+      const auto local = analysis.localTypes.find(&s);
+
+      if (local == analysis.localTypes.end() || local->second.role == Type::Owner ||
+          functions.needsCleanup(local->second))
+        return true;
+    }
+
+    if ((s.initializer && mayRelease(*s.initializer)) || (s.step && mayRelease(*s.step))) return true;
+
+    return mayRelease(s.body) || mayRelease(s.alternate);
+  }
   bool lowerIf(const Stmt &s) {
     const auto tested = analysis.expressionTypes.at(s.expr.get());
+    // The branch uses the reference the condition tested.
+    const bool checked = analysis.boundConditions.count(&s) &&
+                         !(s.expr->kind == ExprKind::Name && findBinding(s.expr->token).scopedBorrow);
     // A bound condition holds a use of the object through its branch, so
-    // the branch can keep using it after its owner lets it go.
-    const bool bound = analysis.boundConditions.count(&s) &&
-                       !(s.expr->kind == ExprKind::Name && findBinding(s.expr->token).scopedBorrow);
+    // the branch can keep using it after its owner lets it go. A branch
+    // that cannot release anything reuses the tested payload without one.
+    const bool bound = checked && mayRelease(s.body);
     std::string truth, record, payload;
 
     if (bound) {
@@ -5488,6 +5533,8 @@ class Generator {
         truth = fresh();
         emit(truth + " = icmp ne ptr " + v.value + ", null");
       }
+
+      if (checked) checkedPayloads[&s] = v.value;
     }
 
     auto yes = label(), no = label(), end = label();
@@ -5506,6 +5553,8 @@ class Generator {
     }
 
     bool a = block(s.body);
+
+    if (checked && !bound) checkedPayloads.erase(&s);
 
     if (bound) {
       checkedPayloads.erase(&s);

@@ -567,6 +567,7 @@ std::string compileModule(const Program &program, const Program &imports,
     const auto scheduling = indexScheduling(program, symbols);
     const auto effects = summarizeEffects(program, analyses, symbols, entry, &scheduling);
     phase("summarize effects");
+    markReleaseFreeCalls(program, analyses, symbols, entry, scheduling);
     checkTaskStatics(evaluatedFunctions, analyses, effects, symbols, entry, &scheduling);
 
     for (size_t i = 0; i < evaluatedFunctions.size(); ++i)

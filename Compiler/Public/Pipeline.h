@@ -600,6 +600,11 @@ struct FunctionAnalysis {
   std::set<const Expr *> pointerTests;
   // Uses of that reference inside the branch: the `if` each one belongs to.
   std::map<const Expr *, const Stmt *> checkedUses;
+  // Calls that cannot release any object the caller can reach: the callee
+  // writes nothing outside its own locals, touches no storage the effect
+  // analysis cannot name, and no override can replace it. Code that runs only
+  // such calls needs no use (heap$pin) to keep its tracked objects alive.
+  std::set<const Expr *> releaseFreeCalls;
   // Locals a lambda captures by reference; they live in a shared heap box.
   std::set<std::string> captured;
 };
@@ -733,6 +738,12 @@ SchedulingIndex indexScheduling(const Program &program, const Symbols &symbols);
 // have its methods overridden by importers, so its virtual calls are too.
 EffectTable summarizeEffects(const Program &program, const std::vector<FunctionAnalysis> &analyses,
                              const Symbols &symbols, bool entry = true, const SchedulingIndex *index = nullptr);
+// Fills each analysis's releaseFreeCalls: calls to functions of the program
+// whose bodies, and every body they call, release no tracked object they did
+// not create. A library (entry = false) can have its methods overridden by
+// importers, so none of its virtual calls qualify.
+void markReleaseFreeCalls(const Program &program, std::vector<FunctionAnalysis> &analyses, const Symbols &symbols,
+                          bool entry, const SchedulingIndex &index);
 // A static that a `P{ }` task reads or writes outside `${ }` belongs to that
 // task: no other code of the module, and no other task, may touch it outside
 // `${ }`. Functions only tasks call count as part of the task.

@@ -1,0 +1,51 @@
+// matmul (attractivechaos/plb2): multiplies two generated n-by-n matrices
+// with the cache-friendly i-k-j loop order, stored row-major in flat arrays.
+// Prints the centre element of the product.
+int SizeFor(string preset)
+{
+    if preset == "small"
+        return 100
+    if preset == "large"
+        return 1000
+    return 300
+}
+
+double [] Generate(int n)
+{
+    double scale = 1.0 / (double)n / (double)n
+    double [] m
+    for int i = 0; i < n; i++
+        for int j = 0; j < n; j++
+            m += scale * (double)(i - j) * (double)(i + j)
+    return m
+}
+
+double [] Multiply(int n, double []& a, double []& b)
+{
+    double [] c
+    for int i = 0; i < n * n; i++
+        c += 0.0
+    for int i = 0; i < n; i++
+    {
+        for int k = 0; k < n; k++
+        {
+            double aik = a[i * n + k]
+            for int j = 0; j < n; j++
+                c[i * n + j] += aik * b[k * n + j]
+        }
+    }
+    return c
+}
+
+Main(string [] args)
+{
+    string preset = "medium"
+    if args.Len > 0
+        preset = args[0]
+    int n = SizeFor(preset)
+    a : Generate(n)
+    b : Generate(n)
+    c : Multiply(n, a, b)
+    int middle = n / 2
+    Print(c[middle * n + middle])
+}
