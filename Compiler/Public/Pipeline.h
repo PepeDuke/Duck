@@ -677,6 +677,53 @@ struct Resource {
     return std::equal(path.begin(), path.begin() + common, o.path.begin());
   }
 };
+// Why code cannot run on a worker: the first cause found. A call's cause is
+// the callee's own one through `via`, so a diagnostic can walk the chain down
+// to the statement that is to blame.
+struct UnsafeCause {
+  enum Kind : unsigned char {
+    // Something a body does.
+    UntrackedStorage,   // A place the compiler cannot name.
+    SharedValue,        // A value of `type` that threads cannot share.
+    CleanupWrite,       // Overwrites a `type` with cleanup code.
+    IndirectCall,       // Calls through a func value.
+    Unanalyzed,         // Reflection, reinitialization and the like.
+    PointerReceiver,    // An in-place method on a pointer's target.
+    RuntimeDefaults,    // Constructs a `type` whose defaults run code.
+    UnsafeCall,         // Calls `name`, which cannot run on a worker.
+    Calls,              // Calls `name`, whose effects are the cause.
+    OpaqueCall,         // Calls `name`, whose body the compiler cannot see.
+    UnresolvedCall,     // A method call the compiler could not resolve.
+    Overridable,        // Calls `name` on a reference: an override may run.
+    ThreadState,        // P.Stopping or a task's Done.
+    Address,            // Takes an address or dereferences a pointer.
+    MarkupLookup,
+    UnsupportedStatement,
+    NamedScopes,
+    UntrackedReference, // A reference argument the compiler cannot name.
+    Output,             // Print and test reports.
+    FileAccess,
+    NestedGroup,        // Starts a P group of its own.
+    // What a function is.
+    NativeFunction,
+    GeneratedFunction,
+    SharedResult,       // Returns a `type`.
+    SharedParameter,    // Takes `name` as a `type`.
+    SharedReference,    // Takes `name` by reference as a `type`.
+    SharedLocal,        // Declares `name` as a `type`.
+    ScriptCall,
+    InvokeCall,
+    UnsafeBranch,       // A P branch operand that is not a known function or lambda.
+  };
+  Kind kind;
+  Token where;
+  std::string name; // A function's key or a variable's name, when the kind has one.
+  Type type = Type::Void;
+  std::shared_ptr<const UnsafeCause> via;
+};
+// The chain of causes as diagnostic text: a first clause for the error line,
+// then one note per further step. `subject` names what the first step is about.
+std::string explainUnsafe(const UnsafeCause &cause, const std::string &subject);
 struct EffectSet {
   std::set<Resource> reads, writes;
   bool unknown = false;   // Touches storage the compiler cannot name: a synchronization barrier.
@@ -686,7 +733,9 @@ struct EffectSet {
   // Statics read or written outside any `${ }` block, by qualified name. A
   // static a `P{ }` task touches this way belongs to that task alone.
   std::set<std::string> bareStatics;
+  std::shared_ptr<const UnsafeCause> cause; // Why it is unknown or external, if it is.
   void merge(const EffectSet &o) {
+    if (!cause) cause = o.cause;
     reads.insert(o.reads.begin(), o.reads.end());
     writes.insert(o.writes.begin(), o.writes.end());
     bareStatics.insert(o.bareStatics.begin(), o.bareStatics.end());
@@ -698,6 +747,7 @@ struct EffectSet {
   // The same union, moving o's entries over instead of copying them; o keeps
   // only the ones this set already had.
   void merge(EffectSet &&o) {
+    if (!cause) cause = std::move(o.cause);
     reads.merge(o.reads);
     writes.merge(o.writes);
     bareStatics.merge(o.bareStatics);
@@ -722,6 +772,7 @@ struct EffectSet {
 // never appear: they die with the call.
 struct EffectSummary : EffectSet {
   bool threadSafe = false; // Its body exchanges only plain data, so it may run on a worker.
+  std::shared_ptr<const UnsafeCause> unsafe; // Why it is not thread safe.
 };
 using EffectTable = std::map<std::string, EffectSummary>;
 // Module-wide lookups the per-function scheduling passes share. Building them

@@ -1246,7 +1246,7 @@ class Generator {
       v = takeElement(slot, slotRelease(element), element, result);
       emit("call void @duck.pair$remove(ptr " + c + ", ptr " + entry + ")");
     } else {
-      emit(slot + " = call ptr @duck.seq$index(ptr " + c + ", i64 " + position + ")");
+      emit(slot + " = call ptr @duck.seq$index(ptr " + c + ", i64 " + position + ", i64 " + sizeOf(element) + ")");
       v = takeElement(slot, elementCleanup(element), element, result);
       emit("call void @duck.seq$removeAt(ptr " + c + ", i64 " + position + ")");
     }
@@ -1306,7 +1306,7 @@ class Generator {
     const auto index = expression(which);
     auto c = fresh(), slot = fresh();
     emit(c + " = load ptr, ptr " + holder);
-    emit(slot + " = call ptr @duck.seq$index(ptr " + c + ", i64 " + index.value + ")");
+    emit(slot + " = call ptr @duck.seq$index(ptr " + c + ", i64 " + index.value + ", i64 " + sizeOf(element) + ")");
     const auto v = takeElement(slot, elementCleanup(element), element, result);
     emit("call void @duck.seq$removeAt(ptr " + c + ", i64 " + index.value + ")");
     return v;
@@ -1716,7 +1716,8 @@ class Generator {
         body += part + "  %c" + n + " = load ptr, ptr %p" + n + "\n  %n" + n + " = call i64 @duck.seq$length(ptr %c" + n +
                 ")\n  br label %h" + n + "\nh" + n + ":\n  %i" + n + " = phi i64 [ 0, %f" + n + " ], [ %k" + n + ", %g" + n +
                 " ]\n  %m" + n + " = icmp slt i64 %i" + n + ", %n" + n + "\n  br i1 %m" + n + ", label %b" + n + ", label %" +
-                following + "\nb" + n + ":\n  %e" + n + " = call ptr @duck.seq$index(ptr %c" + n + ", i64 %i" + n + ")\n" +
+                following + "\nb" + n + ":\n  %e" + n + " = call ptr @duck.seq$index(ptr %c" + n + ", i64 %i" + n + ", i64 " +
+                sizeOf(*field.type.element) + ")\n" +
                 test(field.type.element->record, "%e" + n, n, "g" + n) + "g" + n + ":\n  %k" + n + " = add i64 %i" + n +
                 ", 1\n  br label %h" + n + "\n";
       } else
@@ -2500,8 +2501,10 @@ class Generator {
       return slot;
     }
 
-    emit(slot + " = call ptr @duck.seq$" + (dynamicArray(type) ? "index" : "nth") + "(ptr " + c + ", i64 " + position +
-         ")");
+    if (dynamicArray(type))
+      emit(slot + " = call ptr @duck.seq$index(ptr " + c + ", i64 " + position + ", i64 " + sizeOf(*type.element) + ")");
+    else
+      emit(slot + " = call ptr @duck.seq$nth(ptr " + c + ", i64 " + position + ")");
     return slot;
   }
   // Ends one step of a range whose values `counter` holds: leaves for exit
@@ -3000,7 +3003,8 @@ class Generator {
     usesCollectionRuntime = true;
     auto c = fresh();
     emit(c + " = load ptr, ptr " + holder);
-    emit(slot + " = call ptr @duck.seq$" + (guarded ? "find" : "index") + "(ptr " + c + ", i64 " + index.value + ")");
+    emit(slot + " = call ptr @duck.seq$" + (guarded ? "find" : "index") + "(ptr " + c + ", i64 " + index.value + ", i64 " +
+         sizeOf(*holderType.element) + ")");
     return slot;
   }
   // The element at slot, or the element type's default when slot is null.

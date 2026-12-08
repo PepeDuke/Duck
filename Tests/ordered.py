@@ -204,6 +204,23 @@ Main() {
                     self.assertIn(reason, self.duckc(*flags, self.write(source), '-o', self.root / 'x.ll',
                                                      success=False))
 
+    def test_unsafe_branch_explains_why(self):
+        # The diagnostic follows the calls down to the statement to blame.
+        for source, parts in [
+            ('Log(int x) { Print(x) }\nWork(int x) { Log(x) }\nMain() { P{ Work(1) }{ Work(2) } }',
+             ["the branch calls 'Work' at", "note: 'Work' calls 'Log' at", "note: 'Log' prints or reports output"]),
+            ('int Work(int x) { string n = "a"\n return x }\nMain() { int a = 0\n P{ a = Work(1) }{} }',
+             ["calls 'Work' at", 'which cannot run on a worker', "note: 'Work' declares 'n' as a 'string'",
+              'math types']),
+            ('extern "C" int abs(int x)\nint Work(int x) { return abs(x) }\nMain() { int a = 0\n P{ a = Work(1) }{} }',
+             ["note: 'Work' calls 'abs' at", "note: 'abs' is a native function"]),
+            ('Main() { P{ Print(1) }{} }', ['the branch prints or reports output at']),
+        ]:
+            with self.subTest(source=source):
+                message = self.duckc(self.write(source), '-o', self.root / 'x.ll', success=False)
+                for part in parts:
+                    self.assertIn(part, message)
+
     def test_parallel_returns_and_ordinary_p_call(self):
         self.check('''int P(int x) { return x + 1 }
 int Answer() { return 42 }
@@ -216,6 +233,43 @@ Main() {
     P(localWork)(localWork)
     Print(n)
 }''', '5\n')
+
+    def test_parallel_native_math_values(self):
+        # Native math types are plain values: worker-called functions take and
+        # return them, and P branches evaluate them without a lock.
+        source = '''Body {
+    vec3 Position
+    quat Orientation
+    vec3 Velocity
+}
+Step(Body& b, float dt) {
+    b.Position += Math.Normalize(b.Velocity) * dt
+    b.Orientation = b.Orientation * quat(0.0, 0.0, 0.0, 1.0)
+}
+vec3 Move(vec3 p, vec3 v, float dt) { return p + v * dt }
+quat Turn(quat q, quat r) { return r * q }
+mat4 Scale(mat4 m, float s) { return m * s }
+ivec3 Cell(ivec3 c) { return c + ivec3(1, 1, 1) }
+Main() {
+    vec3 a
+    quat b
+    mat4 n
+    ivec3 d
+    P{ a = Move(vec3(1.0, 2.0, 3.0), vec3(1.0, 0.0, 0.0), 2.0) }{ b = Turn(quat(0.0, 0.0, 0.0, 1.0), quat(0.0, 0.0, 0.0, 1.0)) }{ n = Scale(mat4(1.0), 2.0) }{ d = Cell(ivec3(1, 2, 3)) }
+    Body x
+    Body y
+    x.Velocity = vec3(2.0, 0.0, 0.0)
+    y.Velocity = vec3(0.0, 0.0, 3.0)
+    P{ Step(x, 1.0) }{ Step(y, 2.0) }
+    Print(a)
+    Print(b)
+    Print(n[1])
+    Print(d)
+    Print(x.Position)
+    Print(y.Position)
+}'''
+        self.assertEqual(self.ir(source).count('call ptr @duck.task$spawn('), 4)
+        self.check(source, '(3, 2, 3)\n(0, 0, 0, 1)\n(0, 2, 0, 0)\n(2, 3, 4)\n(1, 0, 0)\n(0, 0, 2)\n')
 
     def test_parallel_methods_and_nested_lambdas(self):
         self.check('''Totals {

@@ -1961,6 +1961,49 @@ Main()
     Print(letters.Len)
 }
 ]=] "0\n2\n3\n2\n5\n8\n4\n3\n8\n7\nTom\ncity\nYork\n2\nname\n1\nfirst\n20\nhello\nworld\n0\n")
+# A queue grows while its elements wrap past the end of the buffer: growing
+# copies the run from the head and then the wrapped run, keeping the order.
+run_program(collection_queue_wrap_grow [=[
+Main()
+{
+    int queue q
+    string queue words
+    int next = 0
+    int expect = 0
+    int bad = 0
+    int round = 0
+    while round < 200
+    {
+        for int k = 0; k < 3; k++
+        {
+            q += next
+            words += next % 2 == 0 ? "even" | "odd"
+            next++
+        }
+        for int k = 0; k < 2; k++
+        {
+            if q.Front != expect
+                bad++
+            if words.Front != (expect % 2 == 0 ? "even" | "odd")
+                bad++
+            expect++
+            q--
+            words--
+        }
+        round++
+    }
+    while q.Len > 0
+    {
+        if q.Front != expect
+            bad++
+        expect++
+        q--
+    }
+    Print(bad)
+    Print(expect)
+    Print(words.Len)
+}
+]=] "0\n600\n200\n")
 trap_program(collection_empty_front "Main() { int queue q\nPrint(q.Front) }")
 trap_program(collection_empty_drop "Main() { int stack s\ns-- }")
 trap_program(collection_missing_key "Main() { string, int pair p\np += \"a\" : 1\nPrint(p[\"b\"]) }")

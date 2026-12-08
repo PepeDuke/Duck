@@ -91,7 +91,10 @@ done:
   ret ptr %p
 }
 
-define internal ptr @duck.seq$push(ptr %holder, i64 %size) {
+; Makes room for one more element: creates the storage on the first add and
+; doubles the buffer when it is full. Returns the storage. Kept out of line
+; so the common add, below, stays small enough to inline.
+define internal ptr @duck.seq$grow(ptr %holder, i64 %size) noinline {
 entry:
   %c0 = load ptr, ptr %holder
   %empty = icmp eq ptr %c0, null
@@ -115,49 +118,78 @@ ready:
   %headp = getelementptr %duck.seq, ptr %c, i32 0, i32 1
   %countp = getelementptr %duck.seq, ptr %c, i32 0, i32 2
   %capp = getelementptr %duck.seq, ptr %c, i32 0, i32 3
-  %sizep = getelementptr %duck.seq, ptr %c, i32 0, i32 4
   %count = load i64, ptr %countp
   %cap = load i64, ptr %capp
-  %elsize = load i64, ptr %sizep
   %full = icmp eq i64 %count, %cap
-  br i1 %full, label %grow, label %place
+  br i1 %full, label %grow, label %done
 grow:
   %doubled = shl i64 %cap, 1
   %small = icmp ult i64 %doubled, 4
   %newcap = select i1 %small, i64 4, i64 %doubled
-  %bytes = mul i64 %newcap, %elsize
+  %bytes = mul i64 %newcap, %size
   %data = call ptr @duck.collection$alloc(i64 %bytes)
   %old = load ptr, ptr %datap
   %head = load i64, ptr %headp
-  br label %move
+  %nonempty = icmp ne i64 %count, 0
+  br i1 %nonempty, label %move, label %moveDone
 move:
-  %i = phi i64 [0, %grow], [%inext, %moveBody]
-  %moved = icmp uge i64 %i, %count
-  br i1 %moved, label %moveDone, label %moveBody
-moveBody:
-  %src0 = add i64 %head, %i
-  %src = urem i64 %src0, %cap
-  %soff = mul i64 %src, %elsize
-  %doff = mul i64 %i, %elsize
-  %sp = getelementptr i8, ptr %old, i64 %soff
-  %dp = getelementptr i8, ptr %data, i64 %doff
-  call void @duck.mem$copy(ptr %dp, ptr %sp, i64 %elsize)
-  %inext = add i64 %i, 1
-  br label %move
+  ; The elements run from head to the end of the old buffer, then wrap to
+  ; its start: copy both runs in order.
+  %tail = sub i64 %cap, %head
+  %wraps = icmp ult i64 %tail, %count
+  %first = select i1 %wraps, i64 %tail, i64 %count
+  %firstBytes = mul i64 %first, %size
+  %headOff = mul i64 %head, %size
+  %from = getelementptr i8, ptr %old, i64 %headOff
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %from, i64 %firstBytes, i1 false)
+  %rest = sub i64 %count, %first
+  %restBytes = mul i64 %rest, %size
+  %restTo = getelementptr i8, ptr %data, i64 %firstBytes
+  call void @llvm.memcpy.p0.p0.i64(ptr %restTo, ptr %old, i64 %restBytes, i1 false)
+  br label %moveDone
 moveDone:
   call void @free(ptr %old)
   store ptr %data, ptr %datap
   store i64 0, ptr %headp
   store i64 %newcap, ptr %capp
+  br label %done
+done:
+  ret ptr %c
+}
+
+; The slot for a new element at the back, which the caller fills. Size is
+; the element size, the same constant on every add to one collection.
+define internal ptr @duck.seq$push(ptr %holder, i64 %size) {
+entry:
+  %c0 = load ptr, ptr %holder
+  %empty = icmp eq ptr %c0, null
+  br i1 %empty, label %slow, label %check
+check:
+  %countp0 = getelementptr %duck.seq, ptr %c0, i32 0, i32 2
+  %count0 = load i64, ptr %countp0
+  %capp0 = getelementptr %duck.seq, ptr %c0, i32 0, i32 3
+  %cap0 = load i64, ptr %capp0
+  %full = icmp eq i64 %count0, %cap0
+  br i1 %full, label %slow, label %place
+slow:
+  %grown0 = call ptr @duck.seq$grow(ptr %holder, i64 %size)
   br label %place
 place:
-  %cap2 = load i64, ptr %capp
-  %head2 = load i64, ptr %headp
-  %data2 = load ptr, ptr %datap
-  %at0 = add i64 %head2, %count
-  %at = urem i64 %at0, %cap2
-  %off = mul i64 %at, %elsize
-  %slot = getelementptr i8, ptr %data2, i64 %off
+  %c = phi ptr [%c0, %check], [%grown0, %slow]
+  %countp = getelementptr %duck.seq, ptr %c, i32 0, i32 2
+  %count = load i64, ptr %countp
+  %headp = getelementptr %duck.seq, ptr %c, i32 0, i32 1
+  %head = load i64, ptr %headp
+  %capp = getelementptr %duck.seq, ptr %c, i32 0, i32 3
+  %cap = load i64, ptr %capp
+  %data = load ptr, ptr %c
+  ; head < cap and count < cap, so one subtraction wraps the position.
+  %at0 = add i64 %head, %count
+  %over = icmp uge i64 %at0, %cap
+  %wrapped = sub i64 %at0, %cap
+  %at = select i1 %over, i64 %wrapped, i64 %at0
+  %off = mul i64 %at, %size
+  %slot = getelementptr i8, ptr %data, i64 %off
   %grown = add i64 %count, 1
   store i64 %grown, ptr %countp
   ret ptr %slot
@@ -187,7 +219,9 @@ found:
   %end = add i64 %head, %count
   %last = sub i64 %end, 1
   %index0 = select i1 %fromBack, i64 %last, i64 %head
-  %index = urem i64 %index0, %cap
+  %over = icmp uge i64 %index0, %cap
+  %wrapped = sub i64 %index0, %cap
+  %index = select i1 %over, i64 %wrapped, i64 %index0
   %off = mul i64 %index, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
@@ -213,7 +247,8 @@ advance:
   %head = load i64, ptr %headp
   %cap = load i64, ptr %capp
   %next = add i64 %head, 1
-  %wrapped = urem i64 %next, %cap
+  %end = icmp eq i64 %next, %cap
+  %wrapped = select i1 %end, i64 0, i64 %next
   store i64 %wrapped, ptr %headp
   br label %done
 done:
@@ -221,8 +256,10 @@ done:
 }
 
 ; A dynamic array's element i; its head stays 0, since it only adds and
-; removes at the back. Traps outside 0 <= i < count.
-define internal ptr @duck.seq$index(ptr %c, i64 %i) {
+; removes at the back. Traps outside 0 <= i < count. The caller passes the
+; element size, a constant, so the offset folds instead of reading the
+; header on every access.
+define internal ptr @duck.seq$index(ptr %c, i64 %i, i64 %size) {
 entry:
   %null = icmp eq ptr %c, null
   br i1 %null, label %trap, label %check
@@ -236,15 +273,13 @@ trap:
   unreachable
 found:
   %data = load ptr, ptr %c
-  %sizep = getelementptr %duck.seq, ptr %c, i32 0, i32 4
-  %size = load i64, ptr %sizep
   %off = mul i64 %i, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
 }
 
 ; The slot of element i, or null when i is outside the array.
-define internal ptr @duck.seq$find(ptr %c, i64 %i) {
+define internal ptr @duck.seq$find(ptr %c, i64 %i, i64 %size) {
 entry:
   %null = icmp eq ptr %c, null
   br i1 %null, label %missing, label %check
@@ -256,7 +291,7 @@ check:
 missing:
   ret ptr null
 found:
-  %slot = call ptr @duck.seq$index(ptr %c, i64 %i)
+  %slot = call ptr @duck.seq$index(ptr %c, i64 %i, i64 %size)
   ret ptr %slot
 }
 
@@ -352,7 +387,9 @@ loop:
   br i1 %done, label %freeAll, label %body
 body:
   %at0 = add i64 %head, %i
-  %at = urem i64 %at0, %cap
+  %over = icmp uge i64 %at0, %cap
+  %wrapped = sub i64 %at0, %cap
+  %at = select i1 %over, i64 %wrapped, i64 %at0
   %off = mul i64 %at, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   call void %release(ptr %slot)
@@ -391,7 +428,9 @@ found:
   %sizep = getelementptr %duck.seq, ptr %c, i32 0, i32 4
   %size = load i64, ptr %sizep
   %at0 = add i64 %head, %i
-  %at = urem i64 %at0, %cap
+  %over = icmp uge i64 %at0, %cap
+  %wrapped = sub i64 %at0, %cap
+  %at = select i1 %over, i64 %wrapped, i64 %at0
   %off = mul i64 %at, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
