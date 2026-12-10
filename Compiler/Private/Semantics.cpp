@@ -1423,6 +1423,23 @@ class Analyzer {
       return true;
     }
 
+    if (e.kind == ExprKind::Index) {
+      // grid[x][y] and markup's x.Label[i] index in their own ways.
+      const auto &base = *e.args[0];
+      indexedBases.insert(&base);
+
+      if (std::vector<const Expr *> coordinates; gridAccess(e, coordinates)) return false;
+      Type type = storage(base) ? location(base).type : expression(base);
+
+      if (analysis.markupLookups.count(&base)) return false;
+
+      if (type.depth) type = type.pointee();
+      if (!recordValue(type) || indexer(e, type.record).empty()) return false;
+
+      owner = type.record;
+      return true;
+    }
+
     if (e.kind != ExprKind::Member || enumOf(e) || !staticPath(e).empty() || enumProperty(e) != Type::Void) return false;
 
     const auto &base = *e.args[0];
@@ -1441,6 +1458,35 @@ class Analyzer {
 
     owner = type.record;
     return true;
+  }
+  // The [] declaration `x[key]` calls on a container: the one taking the
+  // key's own type, else for text a name or string key, and for an integer
+  // an int or long key. Empty when the container declares none of them.
+  std::string indexer(const Expr &e, const std::string &record) {
+    // A literal takes its type from the declaration chosen, so it is not
+    // typed here: it would keep the type it got first.
+    const auto &keyExpr = *e.args[1];
+    std::vector<std::string> candidates;
+
+    if (keyExpr.kind == ExprKind::Text) {
+      candidates = {"name", "string"};
+    } else if (keyExpr.kind == ExprKind::Int) {
+      candidates = {"int", "long"};
+    } else {
+      const auto key = expression(keyExpr);
+      candidates.push_back(typeName(key));
+
+      if (key == Type::Name || key == Type::String) candidates.insert(candidates.end(), {"name", "string"});
+      if (integral(key) || enumValue(key)) candidates.insert(candidates.end(), {"int", "long"});
+    }
+
+    for (const auto &candidate : candidates) {
+      MemberPath path;
+
+      if (symbols.findMethod(record, "index-" + candidate, path) != symbols.end()) return "index-" + candidate;
+    }
+
+    return "";
   }
   // q.Front, s.Top, p.Last, p.LastKey, and .Len on stored collections; Void
   // when e is not such a read.
@@ -1968,7 +2014,12 @@ class Analyzer {
   Symbols::const_iterator accessor(const Expr &e, const std::string &owner, const std::string &kind,
                                    std::vector<size_t> &path) {
     MemberPath member;
-    const auto found = symbols.findMethod(owner, kind + "-" + e.token.text, member);
+
+    if (e.kind == ExprKind::Index && kind != "get")
+      fail(e.token, "'" + owner + "' can only be read with []; x[key] = value is not supported yet");
+
+    const auto found =
+        symbols.findMethod(owner, e.kind == ExprKind::Index ? indexer(e, owner) : kind + "-" + e.token.text, member);
 
     if (found == symbols.end())
       fail(e.token, "property '" + e.token.text + "' of '" + owner + "' has no " +
@@ -1988,6 +2039,9 @@ class Analyzer {
     access.owner = owner;
     const auto getter = accessor(e, owner, "get", access.getterPath);
     access.getter = getter->first;
+
+    if (e.kind == ExprKind::Index) expression(*e.args[1], getter->second.parameters.back().type);
+
     analysis.expressionTypes[&e] = getter->second.result;
     return getter->second.result;
   }
@@ -2102,8 +2156,22 @@ class Analyzer {
 
     const auto shape = nativeMath(local.type);
 
-    if (!arrayValue(local.type) && !shape)
+    if (!arrayValue(local.type) && !shape) {
+      // A container with [] declarations, none of which takes this key.
+      if (recordValue(local.type)) {
+        const auto prefix = indexerKey(local.type.record, "");
+        std::string taken;
+
+        for (auto it = symbols.lower_bound(prefix); it != symbols.end() && it->first.rfind(prefix, 0) == 0; ++it)
+          taken += (taken.empty() ? "" : ", ") + it->first.substr(prefix.size());
+
+        if (!taken.empty())
+          fail(e.args[1]->token, "'" + local.type.record + "' has no [] taking " + typeName(expression(*e.args[1])) +
+                                     "; its [] declarations take " + taken);
+      }
+
       fail(e.token, "only arrays and pairs can be indexed; " + typeName(local.type) + " cannot");
+    }
 
     if (const auto index = expression(*e.args[1]); !integral(index) && !enumValue(index))
       fail(e.args[1]->token, "an array index must be an integer, not " + typeName(index));
@@ -2774,6 +2842,15 @@ class Analyzer {
     if (source == Type::Char && (integral(e.castType) || managedText(e.castType)))
       return e.castType;
 
+    // Numbers to text: decimal integers, shortest round-trip floats.
+    if (managedText(e.castType) && source != Type::Bool && !arbitraryNumber(source) &&
+        (integral(source) || floating(source))) {
+      if (integral(source) && integerWidth(source) > 64)
+        fail(e.token, "cannot convert " + typeName(source) + " to text yet; only integers up to 64 bits");
+
+      return e.castType;
+    }
+
     if (calendarValue(e.castType))
       fail(e.token, "use " + typeName(e.castType) + "(...) to construct a validated " +
                         typeName(e.castType));
@@ -3090,7 +3167,7 @@ class Analyzer {
     if (found == symbols.end() && !e.receiver && constructed.empty()) {
       Type builtin;
 
-      if (calendarCall(e, builtin)) return builtin;
+      if (calendarCall(e, builtin) || bitCall(e, builtin)) return builtin;
     }
 
     if (!constructed.empty()) return construction(e, constructed);
@@ -3556,6 +3633,18 @@ class Analyzer {
       return Type::Void;
     }
 
+    if (op == Tok::PrintErr) {
+      if (e.args.size() != 1) fail(e.token, "PrintErr expects one argument");
+
+      const auto printed = expression(*e.args[0]);
+
+      if (!managedText(printed) && printed != Type::Char && printed != Type::Bool && !floating(printed) &&
+          !(integral(printed) && !arbitraryNumber(printed) && !printed.depth && integerWidth(printed) <= 64))
+        fail(e.args[0]->token, "PrintErr takes text, a char, a number or a bool, got " + typeName(printed));
+
+      return Type::Void;
+    }
+
     if (op == Tok::Print) {
       if (e.args.size() != 1)
         fail(e.token, "Print expects one argument");
@@ -3979,7 +4068,8 @@ class Analyzer {
     return root->kind == ExprKind::Name && root->token.text == Tok::P && !findLocal(root->token) &&
            staticPath(e).empty() && staticPath(*root).empty();
   }
-  // `P.Stopping`: whether the task running this code was asked to stop.
+  // `P.Stopping`: whether the process was asked to stop (Ctrl+C, a stop
+  // signal) or, in a task, whether the task was.
   bool stoppingProperty(const Expr &e) {
     if (e.kind != ExprKind::Member || e.token.text != Tok::Stopping) return false;
     const auto &root = *e.args[0];
@@ -4308,8 +4398,90 @@ class Analyzer {
   }
   // Calendar accessors are built-ins only when no user function or container
   // has the same name, so existing programs keep their own Day or Second.
+  // Bits(f) gives the IEEE bits of a float (uint32) or double (uint64), and
+  // FloatFromBits and DoubleFromBits turn them back. A cast converts the value
+  // instead. Built-ins under the same rule as the calendar ones.
+  bool bitCall(const Expr &e, Type &type) {
+    const TokenText &op = e.token.text;
+
+    if (op != Tok::Bits && op != Tok::FloatFromBits && op != Tok::DoubleFromBits) return false;
+
+    if (e.args.size() != 1) fail(e.token, "wrong argument count for '" + op + "'");
+
+    analysis.bitCasts.insert(&e);
+
+    if (op == Tok::Bits) {
+      const auto value = expression(*e.args[0]);
+
+      if (value != Type::Float && value != Type::Double)
+        fail(e.args[0]->token, "Bits requires a float or double, got " + typeName(value));
+
+      type = value == Type::Float ? Type::UInt32 : Type::UInt64;
+    } else {
+      type = op == Tok::FloatFromBits ? Type::Float : Type::Double;
+      expression(*e.args[0], op == Tok::FloatFromBits ? Type::UInt32 : Type::UInt64);
+    }
+
+    return true;
+  }
   bool calendarCall(const Expr &e, Type &type) {
     const TokenText &op = e.token.text;
+
+    // UtcNow() reads the system clock: the current UTC date and time.
+    if (op == Tok::UtcNow) {
+      if (!e.args.empty()) fail(e.token, "wrong argument count for 'UtcNow'");
+
+      analysis.calendarCalls.insert(&e);
+      type = Type::DateTime;
+      return true;
+    }
+
+    // Environment(name) reads an environment variable: "" when it is not set.
+    if (op == Tok::Environment) {
+      if (e.args.size() != 1) fail(e.token, "wrong argument count for 'Environment'");
+
+      const auto name = expression(*e.args[0]);
+
+      if (!managedText(name)) fail(e.args[0]->token, "Environment takes the variable's name as text, got " + typeName(name));
+
+      analysis.calendarCalls.insert(&e);
+      type = Type::String;
+      return true;
+    }
+
+    // NameFromBytes(data, size) copies size bytes of UTF-8 from native memory
+    // into a new name; broken sequences become U+FFFD.
+    if (op == Tok::NameFromBytes) {
+      if (e.args.size() != 2) fail(e.token, "wrong argument count for 'NameFromBytes'");
+
+      const auto data = expression(*e.args[0]);
+
+      if (!data.depth) fail(e.args[0]->token, "NameFromBytes takes a pointer to the bytes, got " + typeName(data));
+
+      const auto size = expression(*e.args[1]);
+
+      if (!(integral(size) && !arbitraryNumber(size) && !size.depth && integerWidth(size) <= 64))
+        fail(e.args[1]->token, "NameFromBytes takes a byte count, got " + typeName(size));
+
+      analysis.calendarCalls.insert(&e);
+      type = Type::Name;
+      return true;
+    }
+
+    // Sleep(seconds) pauses the calling thread; any number of seconds.
+    if (op == Tok::Sleep) {
+      if (e.args.size() != 1) fail(e.token, "wrong argument count for 'Sleep'");
+
+      const auto seconds = expression(*e.args[0]);
+
+      if (!floating(seconds) && !(integral(seconds) && !arbitraryNumber(seconds) && !seconds.depth && integerWidth(seconds) <= 64))
+        fail(e.args[0]->token, "Sleep takes a number of seconds, got " + typeName(seconds));
+
+      analysis.calendarCalls.insert(&e);
+      type = Type::Void;
+      return true;
+    }
+
     const bool datePart = op == Tok::Year || op == Tok::Month || op == Tok::Day || op == Tok::DayOfWeek;
     const bool timePart = op == Tok::Hour || op == Tok::Minute || op == Tok::Second || op == Tok::Nanosecond;
 

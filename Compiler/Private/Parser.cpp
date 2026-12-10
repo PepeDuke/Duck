@@ -2685,6 +2685,14 @@ class Parser {
         continue;
       }
 
+      if (indexerAhead()) {
+        if (scoped) fail(*scoped, "a scope mark applies to a field or a loop, not a [] declaration");
+
+        indexerDeclaration(program, tag.text, members, isProtected);
+        endMember();
+        continue;
+      }
+
       bool typed = declarationType();
       Type t = typed ? type() : Type(Type::Void);
       auto name = identifier();
@@ -2715,6 +2723,73 @@ class Parser {
     }
 
     scope = enclosing;
+  }
+  // `T [K key] {`: a result type, then `[`, a key type and a name. A fixed
+  // array field, `T [4] name`, has a number or nothing inside instead.
+  bool indexerAhead() const {
+    size_t at = typePath(pos);
+
+    if (!at) {
+      if (!isType() || typeMember()) return false;
+      at = 1;
+    }
+
+    at += pos;
+    auto punct = [&](size_t k, Tok text) { return k < tokens.size() && !tokens[k].string && tokens[k].text == text; };
+
+    if (punct(at, Tok::Star)) ++at;
+
+    if (!punct(at, Tok::LeftBracket) || arraySuffix(at)) return false;
+
+    // The key's type, then its name, then `]`.
+    for (size_t k = at + 1; k < tokens.size() && k < at + 12; ++k) {
+      if (tokens[k].string || tokens[k].text == Tok::Newline) return false;
+      if (tokens[k].text == Tok::RightBracket) return k > at + 2;
+    }
+
+    return false;
+  }
+  // `JsonValue [name key] { ... }`: what `x["gold"]` gives. The key is
+  // passed by value; the body returns the result.
+  void indexerDeclaration(Program &program, const std::string &record, std::set<std::string> &members,
+                          bool isProtected) {
+    const auto start = peek();
+    const Type result = type();
+
+    if (result == Type::Void) fail(start, "a [] declaration needs a result type");
+
+    const auto open = peek();
+    expect(Tok::LeftBracket);
+    const auto keyStart = peek();
+
+    if (!declarationType()) fail(keyStart, "expected the key's type and name, as in [name key]");
+
+    const Type keyType = type();
+
+    if (at(Tok::Ampersand)) fail(peek(), "a [] key is passed by value");
+
+    auto keyName = identifier();
+    expect(Tok::RightBracket);
+
+    Function f{open, result, {}, {}, true, {}};
+    f.name.text = indexerKey(record, typeName(keyType));
+
+    if (!members.insert(f.name.text).second)
+      fail(open, "'" + memberName(record) + "' already has a [] taking " + typeName(keyType));
+
+    f.usings = usings;
+    f.protectedAccess = isProtected;
+    Type self = Type::Record;
+    self.record = record;
+    Token receiver = open;
+    receiver.text = Tok::This;
+    f.params.push_back({receiver, self, true});
+    f.params.push_back({keyName, keyType, false});
+
+    if (const auto saved = pos; (lines(), !at(Tok::LeftBrace))) pos = saved;
+
+    f.body = block();
+    program.push_back(std::move(f));
   }
   // `T{`, written without a space, attaches tests to the container before it.
   // `T {` stays an ordinary container named T.

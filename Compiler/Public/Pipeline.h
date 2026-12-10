@@ -6,6 +6,7 @@
 #include <set>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 namespace duck {
 // Stage artifacts belong to the caller. No stage uses global mutable state,
@@ -178,6 +179,12 @@ inline std::string getterKey(const std::string &record, const std::string &prope
 }
 inline std::string setterKey(const std::string &record, const std::string &property) {
   return methodKey(record, "set-" + property);
+}
+// `T [K key] { ... }` in a container body declares how `x[key]` reads: an
+// instance method named index-K, one per key type, so a container can be
+// indexed by text and by number without overloading.
+inline std::string indexerKey(const std::string &record, const std::string &keyType) {
+  return methodKey(record, "index-" + keyType);
 }
 // The property an accessor key belongs to, or empty for other functions.
 inline std::string propertyName(const std::string &key) {
@@ -498,6 +505,8 @@ struct FunctionAnalysis {
   std::set<const Stmt *> moves;
   // Calls resolved to a calendar built-in such as Year or AddDays.
   std::set<const Expr *> calendarCalls;
+  // Bits(f), FloatFromBits(u) and DoubleFromBits(u): reinterpret, not convert.
+  std::set<const Expr *> bitCasts;
   std::set<const Expr *> mathCalls; // Calls to the compiler's Math namespace.
   std::set<const Expr *> nativeMethods; // v.Length() and vec3.Identity().
   std::set<const Expr *> nativeInPlace; // The ones that also update stored receivers.
@@ -677,11 +686,14 @@ struct Resource {
     return std::equal(path.begin(), path.begin() + common, o.path.begin());
   }
 };
-// Why code cannot run on a worker: the first cause found. A call's cause is
-// the callee's own one through `via`, so a diagnostic can walk the chain down
-// to the statement that is to blame.
+// Why code cannot run on a worker: the first cause found. A plain value that
+// points into the program, its analyses and the interned names, which all
+// outlive scheduling, so recording one never allocates. A call's cause names
+// the callee; a diagnostic looks the callee's own cause up in the effect table
+// to walk the chain down to the statement that is to blame.
 struct UnsafeCause {
   enum Kind : unsigned char {
+    None,
     // Something a body does.
     UntrackedStorage,   // A place the compiler cannot name.
     SharedValue,        // A value of `type` that threads cannot share.
@@ -703,6 +715,8 @@ struct UnsafeCause {
     UntrackedReference, // A reference argument the compiler cannot name.
     Output,             // Print and test reports.
     FileAccess,
+    Clock,              // UtcNow or Sleep.
+    RawMemory,          // NameFromBytes reads memory through a raw pointer.
     NestedGroup,        // Starts a P group of its own.
     // What a function is.
     NativeFunction,
@@ -715,15 +729,13 @@ struct UnsafeCause {
     InvokeCall,
     UnsafeBranch,       // A P branch operand that is not a known function or lambda.
   };
-  Kind kind;
-  Token where;
-  std::string name; // A function's key or a variable's name, when the kind has one.
-  Type type = Type::Void;
-  std::shared_ptr<const UnsafeCause> via;
+  Kind kind = None;
+  const Token *where = nullptr;
+  const std::string *name = nullptr; // A function's key or a variable's name, when the kind has one.
+  const Type *type = nullptr;        // When the kind has one and it is known.
+  explicit operator bool() const { return kind != None; }
 };
-// The chain of causes as diagnostic text: a first clause for the error line,
-// then one note per further step. `subject` names what the first step is about.
-std::string explainUnsafe(const UnsafeCause &cause, const std::string &subject);
+static_assert(std::is_trivially_copyable_v<UnsafeCause>, "recording a cause must not allocate");
 struct EffectSet {
   std::set<Resource> reads, writes;
   bool unknown = false;   // Touches storage the compiler cannot name: a synchronization barrier.
@@ -733,7 +745,7 @@ struct EffectSet {
   // Statics read or written outside any `${ }` block, by qualified name. A
   // static a `P{ }` task touches this way belongs to that task alone.
   std::set<std::string> bareStatics;
-  std::shared_ptr<const UnsafeCause> cause; // Why it is unknown or external, if it is.
+  UnsafeCause cause; // Why it is unknown or external, if it is.
   void merge(const EffectSet &o) {
     if (!cause) cause = o.cause;
     reads.insert(o.reads.begin(), o.reads.end());
@@ -747,7 +759,7 @@ struct EffectSet {
   // The same union, moving o's entries over instead of copying them; o keeps
   // only the ones this set already had.
   void merge(EffectSet &&o) {
-    if (!cause) cause = std::move(o.cause);
+    if (!cause) cause = o.cause;
     reads.merge(o.reads);
     writes.merge(o.writes);
     bareStatics.merge(o.bareStatics);
@@ -772,9 +784,13 @@ struct EffectSet {
 // never appear: they die with the call.
 struct EffectSummary : EffectSet {
   bool threadSafe = false; // Its body exchanges only plain data, so it may run on a worker.
-  std::shared_ptr<const UnsafeCause> unsafe; // Why it is not thread safe.
+  UnsafeCause unsafe; // Why it is not thread safe.
 };
 using EffectTable = std::map<std::string, EffectSummary>;
+// The chain of causes as diagnostic text: a first clause for the error line,
+// then one note per further step. `subject` names what the first step is
+// about; each call's next step is the callee's cause in `table`.
+std::string explainUnsafe(const UnsafeCause &cause, const std::string &subject, const EffectTable &table);
 // Module-wide lookups the per-function scheduling passes share. Building them
 // once per module, instead of once per function, keeps those passes linear.
 struct SchedulingIndex {
@@ -867,19 +883,31 @@ FunctionIR lowerFunction(const Function &function, const Symbols &symbols,
 // nativeSymbols lists symbols already declared by the program, so runtime
 // imports are not declared twice.
 // mainArguments selects the native entry for Main(string [] args).
-enum class Target { Native, Wasm64 };
+// Windows and Linux are native 64-bit programs (x86-64 or AArch64); the IR
+// names no triple, so clang compiles it for the system it targets. Linux
+// programs link with lld, which reads the libraries a module asks for.
+enum class Target { Windows, Linux, Wasm64 };
+// The system duckc itself runs on: the target unless --target says otherwise.
+#ifdef _WIN32
+constexpr Target HostTarget = Target::Windows;
+#else
+constexpr Target HostTarget = Target::Linux;
+#endif
 std::string assembleModule(const std::vector<FunctionIR> &functions,
                            bool entry = true,
                            const std::set<std::string> &nativeSymbols = {},
-                           bool mainArguments = false, bool fileFields = false, Target target = Target::Native,
+                           bool mainArguments = false, bool fileFields = false, Target target = HostTarget,
                            bool taskFields = false);
 std::string textRuntimeIR();
 // The native entry that builds Main's argument array.
-std::string entryArgumentsIR(Target target = Target::Native);
+std::string entryArgumentsIR(Target target = HostTarget);
 std::string collectionRuntimeIR();
 std::string collectionBigKeyIR();
 std::string heapRuntimeIR();
-std::string calendarRuntimeIR();
+// (string)n and (name)n for numbers. Emitted through the math imports.
+std::string numberTextRuntimeIR();
+// withText adds Environment and NameFromBytes, which build text with the text runtime.
+std::string calendarRuntimeIR(const std::set<std::string> &nativeSymbols, Target target, bool withText);
 std::string wideRuntimeIR();
 std::string bigRuntimeIR();
 std::string decimalRuntimeIR();
@@ -890,12 +918,13 @@ std::string markupRuntimeIR();
 std::string scopeRuntimeIR(const std::set<std::string> &nativeSymbols);
 std::string fileRuntimeIR(const std::set<std::string> &nativeSymbols, Target target);
 std::string taskRuntimeIR(const std::set<std::string> &nativeSymbols);
-// The locks behind `${ }`. The task runtime reads their per-thread state too.
-std::string lockRuntimeIR(const std::set<std::string> &nativeSymbols);
+// The locks behind `${ }`, with the system thread layer that the task runtime
+// uses too. The task runtime reads their per-thread state as well.
+std::string lockRuntimeIR(const std::set<std::string> &nativeSymbols, Target target);
 // The native entry of a test build: runs the tests given as (name, symbol),
 // honoring --list and name filters from the command line.
 std::string testRunnerIR(const std::vector<std::pair<std::string, std::string>> &tests,
-                         const std::set<std::string> &nativeSymbols);
+                         const std::set<std::string> &nativeSymbols, Target target);
 std::string emitRecords(const Symbols &symbols);
 std::string emitNativeMathTypes(const Symbols &symbols, const std::string &module);
 std::string emitEnums(const Symbols &symbols);
@@ -916,10 +945,16 @@ std::string emitTables(const Symbols &symbols, std::set<DispatchTable> tables, s
 // Sequential orchestration. Analysis finishes before lowering begins.
 // parallel = false keeps every call on the calling thread.
 std::string compile(const Program &program, bool parallel = true);
+// Linux: asks the linker for a library (a name such as "m", or a path), through
+// the module's dependent libraries, which lld reads.
+void addDependentLibrary(std::string &module, const std::string &library);
+// Windows: adds a COFF linker option (such as /DEFAULTLIB:"name.lib") to the
+// module's one !llvm.linker.options node.
+void addLinkerOption(std::string &module, const std::string &option);
 // tests builds a test module: its entry is the generated runner and Main, if
 // any, is compiled but not called. It requires entry = false.
 std::string compileModule(const Program &program, const Program &imports,
-                          bool entry, bool parallel = true, bool tests = false, Target target = Target::Native);
+                          bool entry, bool parallel = true, bool tests = false, Target target = HostTarget);
 // For a process that exits once its module is written, as duckc does:
 // compileModule then leaves the symbols, analyses and lowered functions it
 // built for the system to reclaim at exit, instead of freeing them, which

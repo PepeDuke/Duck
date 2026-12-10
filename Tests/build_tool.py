@@ -438,6 +438,31 @@ class Projects(unittest.TestCase):
         self.write(BASE + '\n[toolchain]\ncompiler = "missing-compiler"\nclang = "missing-clang"\n')
         self.invoke()
 
+    def test_loose_float_math_is_refused(self):
+        # Options that reorder, fuse or approximate float math break determinism.
+        def run(variable, value, *args):
+            env = dict(os.environ)
+            env.pop("CCC_OVERRIDE_OPTIONS", None)
+            env.pop("EMCC_CFLAGS", None)
+            env[variable] = value
+            return subprocess.run([options.builder, "build", str(self.project), "--compiler", options.compiler,
+                                   "--clang", options.clang, *args], capture_output=True, text=True, timeout=60, env=env)
+        for value in ("+-ffast-math", "^-Ofast", "+-ffp-contract=fast", "+-fassociative-math",
+                      "+-fdenormal-fp-math=preserve-sign", "+-mllvm +--enable-unsafe-fp-math"):
+            result = run("CCC_OVERRIDE_OPTIONS", value)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn("CCC_OVERRIDE_OPTIONS has", result.stderr)
+            self.assertIn("float math", result.stderr)
+        # emcc's options are checked for wasm64, before the SDK is looked for.
+        result = run("EMCC_CFLAGS", "-sJSPI -ffast-math", "--target", "wasm64", "--emcc", "missing-emcc")
+        self.assertIn("EMCC_CFLAGS has -ffast-math", result.stderr)
+        # Options that keep float math exact are fine.
+        for value in ("+-fno-fast-math", "+-ffp-contract=off", "+-ffp-model=strict", "+-fdenormal-fp-math=ieee"):
+            result = run("CCC_OVERRIDE_OPTIONS", value)
+            self.assertEqual(result.returncode, 0, value + ": " + result.stdout + result.stderr)
+        result = run("EMCC_CFLAGS", "-ffast-math")  # not a wasm64 build: emcc does not run
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_missing_library(self):
         self.write(BASE + '\n[link]\nlibraries = ["missing.lib"]\n')
         result = self.invoke(success=False)
@@ -622,6 +647,43 @@ class Projects(unittest.TestCase):
     def test_filter_is_only_for_duck_test(self):
         result = self.invoke("--filter", "x", success=False)
         self.assertIn("unknown option: --filter", result.stderr)
+
+    def test_linux_target(self):
+        # A Linux program from any system: natively on Linux, otherwise with
+        # clang, a Linux sysroot and lld.
+        import platform
+        self.assertIn("unknown target", self.invoke("--target", "beos", success=False).stderr)
+        native_linux = sys.platform.startswith("linux") and platform.machine() in ("x86_64", "AMD64")
+        sysroot = os.environ.get("DUCK_LINUX_SYSROOT", "")
+        if not native_linux:
+            environment = {k: v for k, v in os.environ.items() if k != "DUCK_LINUX_SYSROOT"}
+            result = subprocess.run([options.builder, "build", str(self.project), "--compiler", options.compiler,
+                                     "--clang", options.clang, "--target", "linux"],
+                                    capture_output=True, text=True, timeout=60, env=environment)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("needs a Linux sysroot", result.stderr)
+            self.assertIn("not a x86_64-linux-gnu sysroot",
+                          self.invoke("--target", "linux", "--sysroot", str(self.root), success=False).stderr)
+            if not sysroot:
+                self.skipTest("set DUCK_LINUX_SYSROOT to cross-build a Linux program")
+        self.invoke("--target", "linux")
+        program = self.root / ".duck/build/linux/debug/Demo"
+        self.assertEqual(program.read_bytes()[:4], b"ELF")
+        self.assertFalse((self.root / ".duck/build/debug").exists())
+        if native_linux:
+            self.assertEqual(subprocess.check_output([str(program)], text=True).strip(), "42")
+
+    def test_program_named_like_a_module(self):
+        # The program's link stamp must not be the module's stamp, also where
+        # the program has no extension (Linux) and case does not count (Windows).
+        self.write(BASE.replace('name = "Demo"', 'name = "App"'))
+        targets = [()]
+        if os.environ.get("DUCK_LINUX_SYSROOT") or sys.platform.startswith("linux"):
+            targets.append(("--target", "linux"))
+        for target in targets:
+            with self.subTest(target=target):
+                self.invoke(*target)
+                self.assertIn(", 0 steps", self.invoke(*target).stdout)
 
     def test_link_native_object(self):
         source = self.root / "native.c"

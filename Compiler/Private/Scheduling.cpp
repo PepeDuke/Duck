@@ -4,6 +4,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 namespace duck {
 ResourceRoot localResourceRoot(std::string id) {
@@ -26,43 +27,53 @@ std::string functionName(const std::string &key) {
 }
 } // namespace
 
-std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubject) {
+std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubject, const EffectTable &table) {
   static constexpr size_t MaxSteps = 16;
   std::string text, subject = firstSubject;
   bool sharing = false; // Whether to say what workers may share.
-  size_t steps = 0;
+  std::vector<const UnsafeCause *> seen; // A recursive group's causes can lead back around.
 
-  for (const UnsafeCause *c = &first; c && steps < MaxSteps; ++steps) {
-    const auto at = " at " + where(c->where);
-    const auto type = "'" + typeName(c->type) + "'";
-    const auto name = "'" + c->name + "'";
+  // A call's next step is the callee's own cause: its effects' one, or why it is not thread safe.
+  auto callee = [&](const UnsafeCause &c, bool effects) -> const UnsafeCause * {
+    const auto found = table.find(*c.name);
+    if (found == table.end()) return nullptr;
+    const auto &next = effects ? found->second.cause : found->second.unsafe;
+    return next ? &next : nullptr;
+  };
+
+  for (const UnsafeCause *c = &first; c && c->kind != UnsafeCause::None && seen.size() < MaxSteps;) {
+    seen.push_back(c);
+    const auto at = " at " + where(*c->where);
+    const auto type = c->type ? "'" + typeName(*c->type) + "'" : std::string("value");
+    const auto name = c->name ? "'" + *c->name + "'" : std::string();
     const UnsafeCause *next = nullptr;
     std::string step;
 
     switch (c->kind) {
+    case UnsafeCause::None: break;
     case UnsafeCause::Calls:
-      step = subject + " calls " + functionName(c->name) + at;
-      if (!c->via) step += ", whose effects the compiler cannot track";
-      next = c->via.get();
+      step = subject + " calls " + functionName(*c->name) + at;
+      next = callee(*c, true);
+      if (!next) step += ", whose effects the compiler cannot track";
       break;
     case UnsafeCause::UnsafeCall:
-      step = subject + " calls " + functionName(c->name) + at + ", which cannot run on a worker";
-      next = c->via.get();
+      step = subject + " calls " + functionName(*c->name) + at + ", which cannot run on a worker";
+      next = callee(*c, false);
       break;
     case UnsafeCause::OpaqueCall:
-      step = subject + " calls " + functionName(c->name) + at + ", whose body the compiler cannot see";
+      step = subject + " calls " + functionName(*c->name) + at + ", whose body the compiler cannot see";
       break;
     case UnsafeCause::UntrackedStorage:
-      step = c->name.empty() ? subject + " accesses storage" + at +
+      step = !c->name ? subject + " accesses storage" + at +
                                    " that the compiler cannot track (through a pointer, a property, a guard or a computed place)"
                              : subject + " captures " + name + at + ", which the compiler cannot track";
       break;
     case UnsafeCause::SharedValue:
-      step = c->name.empty() ? subject + " uses a " + type + at : subject + " captures " + name + ", a " + type + "," + at;
+      step = !c->name ? subject + " uses a " + type + at : subject + " captures " + name + ", a " + type + "," + at;
       sharing = true;
       break;
     case UnsafeCause::CleanupWrite:
-      step = c->name.empty() ? subject + " overwrites a " + type + at + ", which runs cleanup code"
+      step = !c->name ? subject + " overwrites a " + type + at + ", which runs cleanup code"
                              : subject + " declares " + name + " as a " + type + at + ", which runs cleanup code";
       break;
     case UnsafeCause::IndirectCall:
@@ -75,14 +86,14 @@ std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubj
       step = subject + " changes a pointer's target in place" + at;
       break;
     case UnsafeCause::RuntimeDefaults:
-      step = (c->name.empty() ? subject + " constructs a " + type : subject + " declares " + name + " as a " + type) + at +
+      step = (!c->name ? subject + " constructs a " + type : subject + " declares " + name + " as a " + type) + at +
              ", whose field defaults run code";
       break;
     case UnsafeCause::UnresolvedCall:
       step = subject + " makes a method call" + at + " that the compiler could not resolve";
       break;
     case UnsafeCause::Overridable:
-      step = subject + " calls " + functionName(c->name) + at +
+      step = subject + " calls " + functionName(*c->name) + at +
              " through a reference, so a derived container's override may run instead";
       break;
     case UnsafeCause::ThreadState:
@@ -101,13 +112,19 @@ std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubj
       step = subject + " uses named lifetime scopes";
       break;
     case UnsafeCause::UntrackedReference:
-      step = subject + " passes " + functionName(c->name) + " a reference" + at + " to storage the compiler cannot name";
+      step = subject + " passes " + functionName(*c->name) + " a reference" + at + " to storage the compiler cannot name";
       break;
     case UnsafeCause::Output:
       step = subject + " prints or reports output" + at + ", which must stay in program order";
       break;
     case UnsafeCause::FileAccess:
       step = subject + " uses a file" + at + ", and I/O must stay in program order";
+      break;
+    case UnsafeCause::Clock:
+      step = subject + " reads the clock or sleeps" + at + ", which must stay in program order";
+      break;
+    case UnsafeCause::RawMemory:
+      step = subject + " reads memory through a raw pointer" + at + ", which must stay in program order";
       break;
     case UnsafeCause::NestedGroup:
       step = subject + " starts a P group of its own" + at;
@@ -141,13 +158,17 @@ std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubj
       step = subject + " invokes a func value" + at;
       break;
     case UnsafeCause::UnsafeBranch:
-      step = c->name.empty() ? subject + " is a lambda with parameters"
+      step = !c->name ? subject + " is a lambda with parameters"
                              : name + " is not a function or lambda the compiler can follow";
       break;
     }
 
     text += (text.empty() ? "" : "\n  note: ") + step;
-    if (next) subject = functionName(c->name);
+    if (next) subject = functionName(*c->name);
+    if (next && std::find(seen.begin(), seen.end(), next) != seen.end()) {
+      text += "\n  note: " + subject + " leads back into the calls above";
+      break;
+    }
     c = next;
   }
 
@@ -201,22 +222,23 @@ void visitStatement(const Stmt &s, VisitExpr &expr, VisitStmt &stmt) {
   for (const auto &child : s.body) visitStatement(*child, expr, stmt);
   for (const auto &child : s.alternate) visitStatement(*child, expr, stmt);
 }
-std::shared_ptr<const UnsafeCause> cause(UnsafeCause::Kind kind, const Token &at, std::string name = {},
-                                         Type type = Type::Void, std::shared_ptr<const UnsafeCause> via = {}) {
-  return std::make_shared<const UnsafeCause>(UnsafeCause{kind, at, std::move(name), type, std::move(via)});
+UnsafeCause cause(UnsafeCause::Kind kind, const Token &at, const std::string *name = nullptr,
+                  const Type *type = nullptr) {
+  return UnsafeCause{kind, &at, name, type};
 }
 // Why a function's signature keeps it off a worker, or null when it does not.
-std::shared_ptr<const UnsafeCause> signatureCause(const Function &f, const Symbols &symbols) {
+UnsafeCause signatureCause(const Function &f, const Symbols &symbols) {
   if (!f.nativeSymbol.empty()) return cause(UnsafeCause::NativeFunction, f.name);
   if (f.generated) return cause(UnsafeCause::GeneratedFunction, f.name);
-  if (!(plainValue(f.result) || f.result == Type::Void)) return cause(UnsafeCause::SharedResult, f.name, {}, f.result);
+  if (!(plainValue(f.result) || f.result == Type::Void)) return cause(UnsafeCause::SharedResult, f.name, nullptr, &f.result);
 
   for (const auto &p : f.params) {
-    if (p.reference && !taskData(p.type, symbols)) return cause(UnsafeCause::SharedReference, p.name, p.name.text, p.type);
-    if (!p.reference && !plainValue(p.type)) return cause(UnsafeCause::SharedParameter, p.name, p.name.text, p.type);
+    if (p.reference && !taskData(p.type, symbols))
+      return cause(UnsafeCause::SharedReference, p.name, &p.name.text.str(), &p.type);
+    if (!p.reference && !plainValue(p.type)) return cause(UnsafeCause::SharedParameter, p.name, &p.name.text.str(), &p.type);
   }
 
-  return nullptr;
+  return {};
 }
 // Whether `a` comes before `b` in the source, so a diagnostic names the first cause.
 bool before(const Token &a, const Token &b) {
@@ -365,19 +387,23 @@ class EffectWalker {
     return std::nullopt;
   }
   // Marks the effects unknown, keeping the first cause for diagnostics.
-  void unknown(const Token &at, UnsafeCause::Kind kind, std::string name = {}, Type type = Type::Void,
-               std::shared_ptr<const UnsafeCause> via = {}) {
+  // `name` and `type` must outlive the walk: AST, analysis or interned storage.
+  void unknown(const Token &at, UnsafeCause::Kind kind, const std::string *name = nullptr, const Type *type = nullptr) {
     current.unknown = true;
-    if (!current.cause)
-      current.cause = std::make_shared<const UnsafeCause>(UnsafeCause{kind, at, std::move(name), type, std::move(via)});
+    if (!current.cause) current.cause = cause(kind, at, name, type);
   }
   void external(const Token &at, UnsafeCause::Kind kind) {
     current.external = true;
-    if (!current.cause) current.cause = std::make_shared<const UnsafeCause>(UnsafeCause{kind, at});
+    if (!current.cause) current.cause = cause(kind, at);
   }
   // A value a branch uses must be one threads can share.
   void requireTaskData(const Token &at, const Type &type) {
-    if (inBranch && !taskData(type, symbols)) unknown(at, UnsafeCause::SharedValue, {}, type);
+    if (inBranch && !taskData(type, symbols)) unknown(at, UnsafeCause::SharedValue, nullptr, &type);
+  }
+  // An expression's type as the analysis recorded it, which outlives the walk.
+  const Type *typeOf(const Expr &e) const {
+    const auto found = a.expressionTypes.find(&e);
+    return found == a.expressionTypes.end() ? nullptr : &found->second;
   }
   // A static touched here counts as bare until an enclosing `${ }` claims it.
   void touched(const Resource &resource) {
@@ -388,7 +414,7 @@ class EffectWalker {
     auto found = place(e);
 
     if (!found) return unknown(e.token, UnsafeCause::UntrackedStorage);
-    if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, {}, found->type);
+    if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, nullptr, typeOf(e));
 
     current.reads.insert(found->resource);
     touched(found->resource);
@@ -399,9 +425,9 @@ class EffectWalker {
     if (found) touched(found->resource);
 
     if (!found) return unknown(e.token, UnsafeCause::UntrackedStorage);
-    if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, {}, found->type);
+    if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, nullptr, typeOf(e));
     if (recordValue(found->type) && symbols.destructible(found->type.record))
-      return unknown(e.token, UnsafeCause::CleanupWrite, {}, found->type);
+      return unknown(e.token, UnsafeCause::CleanupWrite, nullptr, typeOf(e));
 
     current.writes.insert(found->resource);
 
@@ -425,8 +451,7 @@ class EffectWalker {
   // copy every one the callee touches.
   void apply(const Token &at, const std::string &key, const EffectSummary &callee,
              const std::map<size_t, std::optional<Place>> &bound, EffectSet &result) {
-    if ((callee.unknown || callee.external) && !result.cause)
-      result.cause = std::make_shared<const UnsafeCause>(UnsafeCause{UnsafeCause::Calls, at, key, Type::Void, callee.cause});
+    if ((callee.unknown || callee.external) && !result.cause) result.cause = cause(UnsafeCause::Calls, at, &key);
     result.unknown |= callee.unknown;
     result.external |= callee.external;
     result.locks |= callee.locks;
@@ -444,7 +469,7 @@ class EffectWalker {
 
         if (!argument->second) {
           result.unknown = true;
-          if (!result.cause) result.cause = std::make_shared<const UnsafeCause>(UnsafeCause{UnsafeCause::UntrackedReference, at, key});
+          if (!result.cause) result.cause = cause(UnsafeCause::UntrackedReference, at, &key);
           continue;
         }
 
@@ -523,20 +548,20 @@ class EffectWalker {
     }
 
     if (auto built = a.constructions.find(&e); built != a.constructions.end() || recordValue(e.castType)) {
-      const auto type = a.expressionTypes.at(&e);
+      const auto &type = a.expressionTypes.at(&e);
 
-      if (recordValue(type) && symbols.runtimeDefaults(type.record)) unknown(e.token, UnsafeCause::RuntimeDefaults, {}, type);
+      if (recordValue(type) && symbols.runtimeDefaults(type.record)) unknown(e.token, UnsafeCause::RuntimeDefaults, nullptr, &type);
       if (built == a.constructions.end()) return;
 
       for (const auto &part : built->second) {
         const auto callee = consult(part.key);
 
         if (callee == table.end()) {
-          unknown(e.token, UnsafeCause::OpaqueCall, part.key);
+          unknown(e.token, UnsafeCause::OpaqueCall, &part.key);
           continue;
         }
         if (inBranch && !callee->second.threadSafe) {
-          unknown(e.token, UnsafeCause::UnsafeCall, part.key, Type::Void, callee->second.unsafe);
+          unknown(e.token, UnsafeCause::UnsafeCall, &part.key);
           continue;
         }
 
@@ -554,7 +579,12 @@ class EffectWalker {
       return;
     }
 
-    if (op == Tok::Print || op == Tok::TestFail || op == Tok::TestShow) external(e.token, UnsafeCause::Output);
+    if (op == Tok::Print || op == Tok::PrintErr || op == Tok::TestFail || op == Tok::TestShow)
+      external(e.token, UnsafeCause::Output);
+    if ((op == Tok::UtcNow || op == Tok::Sleep) && a.calendarCalls.count(&e))
+      external(e.token, UnsafeCause::Clock);
+    // The bytes may have just been written by native code: stay in order with it.
+    if (op == Tok::NameFromBytes && a.calendarCalls.count(&e)) external(e.token, UnsafeCause::RawMemory);
     if (e.receiver && memberName(op) == "Clear" && !a.callTargets.count(&e)) return write(*e.receiver, true);
 
     // File methods do I/O, so they stay in order with other external effects.
@@ -583,7 +613,7 @@ class EffectWalker {
     const auto callee = consult(target->second);
 
     if (callee == table.end() || !symbols.count(target->second)) {
-      unknown(e.token, UnsafeCause::OpaqueCall, target->second);
+      unknown(e.token, UnsafeCause::OpaqueCall, &target->second);
 
       for (const auto &argument : e.args) expression(*argument);
 
@@ -598,7 +628,7 @@ class EffectWalker {
     }
 
     if (inBranch && !callee->second.threadSafe)
-      unknown(e.token, UnsafeCause::UnsafeCall, target->second, Type::Void, callee->second.unsafe);
+      unknown(e.token, UnsafeCause::UnsafeCall, &target->second);
     const auto &signature = symbols.at(target->second);
 
     if (signature.method) {
@@ -615,7 +645,7 @@ class EffectWalker {
       if (self && recordValue(self->type)) {
         // Calls on this or a reference parameter run the object's final overrider.
         if (self->resource.kind == Resource::Parameter && overridable(target->second))
-          unknown(e.token, UnsafeCause::Overridable, target->second);
+          unknown(e.token, UnsafeCause::Overridable, &target->second);
 
         if (auto inherited = a.receiverPaths.find(&e); inherited != a.receiverPaths.end() && !self->truncated)
           self->resource.path.insert(self->resource.path.end(), inherited->second.second.begin(), inherited->second.second.end());
@@ -810,9 +840,9 @@ class EffectWalker {
 
     const auto &type = found->second;
 
-    if (recordValue(type) && symbols.destructible(type.record)) unknown(s.token, UnsafeCause::CleanupWrite, s.name, type);
+    if (recordValue(type) && symbols.destructible(type.record)) unknown(s.token, UnsafeCause::CleanupWrite, &s.name, &type);
     if (recordValue(type) && !s.expr && (symbols.runtimeDefaults(type.record) || !symbols.parts(type.record).empty()))
-      unknown(s.token, UnsafeCause::RuntimeDefaults, s.name, type);
+      unknown(s.token, UnsafeCause::RuntimeDefaults, &s.name, &type);
 
     auto name = s.token;
     name.text = s.name;
@@ -820,7 +850,7 @@ class EffectWalker {
     if (checkingGroups && funcValue(type) && s.expr && branchNames.count(s.name) &&
         (s.constant || !otherUses.count(s.name)))
       callable = branchEffects(*s.expr);
-    if (inBranch && !taskData(type, symbols)) unknown(s.token, UnsafeCause::SharedLocal, s.name, type);
+    if (inBranch && !taskData(type, symbols)) unknown(s.token, UnsafeCause::SharedLocal, &s.name, &type);
     const auto local = declare(name, type);
     if (callable) callableLocals.emplace(local.root, std::move(*callable));
     current.writes.insert(local);
@@ -907,16 +937,14 @@ class EffectWalker {
   EffectSet branchEffects(const Expr &e) {
     EffectSet effects;
     effects.unknown = true;
-    auto blame = [&](UnsafeCause::Kind kind, const Token &at, std::string name = {}, Type type = Type::Void,
-                     std::shared_ptr<const UnsafeCause> via = {}) {
-      effects.cause = std::make_shared<const UnsafeCause>(UnsafeCause{kind, at, std::move(name), type, std::move(via)});
+    auto blame = [&](UnsafeCause::Kind kind, const Token &at, const std::string *name = nullptr, const Type *type = nullptr) {
+      effects.cause = cause(kind, at, name, type);
       return effects;
     };
     if (const auto target = a.functionValues.find(&e); target != a.functionValues.end()) {
       const auto found = consult(target->second);
       if (found != table.end() && found->second.threadSafe) return found->second;
-      if (found == table.end()) return blame(UnsafeCause::OpaqueCall, e.token, target->second);
-      return blame(UnsafeCause::UnsafeCall, e.token, target->second, Type::Void, found->second.unsafe);
+      return blame(found == table.end() ? UnsafeCause::OpaqueCall : UnsafeCause::UnsafeCall, e.token, &target->second);
     }
     if (e.kind == ExprKind::Name) {
       if (auto *p = find(e.token.text)) {
@@ -924,16 +952,17 @@ class EffectWalker {
         if (known != callableLocals.end()) return known->second;
       }
     }
-    if (!e.lambda) return blame(UnsafeCause::UnsafeBranch, e.token, e.token.text);
+    if (!e.lambda) return blame(UnsafeCause::UnsafeBranch, e.token, &e.token.text.str());
     if (!e.lambda->params.empty()) return blame(UnsafeCause::UnsafeBranch, e.token);
     if (!(e.lambda->result == Type::Void || plainValue(e.lambda->result)))
-      return blame(UnsafeCause::SharedResult, e.token, {}, e.lambda->result);
+      return blame(UnsafeCause::SharedResult, e.token, nullptr, &e.lambda->result);
 
     std::map<std::string, Place> captures;
     for (const auto &capture : a.lambdas.at(&e).captures) {
       auto *p = find(capture.token.text);
-      if (!p) return blame(UnsafeCause::UntrackedStorage, capture.token, capture.token.text);
-      if (!taskData(capture.type, symbols)) return blame(UnsafeCause::SharedValue, capture.token, capture.token.text, capture.type);
+      if (!p) return blame(UnsafeCause::UntrackedStorage, capture.token, &capture.token.text.str());
+      if (!taskData(capture.type, symbols))
+        return blame(UnsafeCause::SharedValue, capture.token, &capture.token.text.str(), &capture.type);
       captures.emplace(capture.token.text, *p);
     }
     std::set<std::string> outerLocals;
@@ -1005,7 +1034,7 @@ class EffectWalker {
       auto effects = branchEffects(*branch);
       if (effects.unknown || effects.external) {
         std::string message = "cannot prove P branch " + std::to_string(branches.size() + 1) + " is safe for a worker";
-        if (effects.cause) message += ": " + explainUnsafe(*effects.cause, "the branch");
+        if (effects.cause) message += ": " + explainUnsafe(effects.cause, "the branch", table);
         fail(branch->token, message);
       }
       for (size_t i = 0; i < branches.size(); ++i)
@@ -1546,26 +1575,24 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
 
     index[f.name.text] = i;
     auto unsafe = signatureCause(f, symbols);
+    const bool bySignature = bool(unsafe);
 
     // The maps are keyed by address, so keep whichever cause comes first in the source.
-    auto consider = [&](UnsafeCause::Kind kind, const Token &at, std::string name, const Type &type) {
-      if (!unsafe || (unsafe->kind != UnsafeCause::NativeFunction && unsafe->kind != UnsafeCause::GeneratedFunction &&
-                      unsafe->kind != UnsafeCause::SharedResult && unsafe->kind != UnsafeCause::SharedParameter &&
-                      unsafe->kind != UnsafeCause::SharedReference && before(at, unsafe->where)))
-        unsafe = cause(kind, at, std::move(name), type);
+    auto consider = [&](UnsafeCause::Kind kind, const Token &at, const std::string *name, const Type *type) {
+      if (!bySignature && (!unsafe || before(at, *unsafe.where))) unsafe = cause(kind, at, name, type);
     };
 
     for (const auto &[expr, type] : analyses[i].expressionTypes) {
-      if (expr->kind == ExprKind::DuckCall) consider(UnsafeCause::ScriptCall, expr->token, {}, Type::Void);
-      else if (expr->kind == ExprKind::Invoke) consider(UnsafeCause::InvokeCall, expr->token, {}, Type::Void);
-      else if (!taskData(type, symbols)) consider(UnsafeCause::SharedValue, expr->token, {}, type);
+      if (expr->kind == ExprKind::DuckCall) consider(UnsafeCause::ScriptCall, expr->token, nullptr, nullptr);
+      else if (expr->kind == ExprKind::Invoke) consider(UnsafeCause::InvokeCall, expr->token, nullptr, nullptr);
+      else if (!taskData(type, symbols)) consider(UnsafeCause::SharedValue, expr->token, nullptr, &type);
     }
 
     for (const auto &[stmt, type] : analyses[i].localTypes)
-      if (!taskData(type, symbols)) consider(UnsafeCause::SharedLocal, stmt->token, stmt->name, type);
+      if (!taskData(type, symbols)) consider(UnsafeCause::SharedLocal, stmt->token, &stmt->name, &type);
 
     summary.threadSafe = !unsafe;
-    summary.unsafe = std::move(unsafe);
+    summary.unsafe = unsafe;
   }
 
   // Least fixpoint: effects only grow, so recursive groups settle on their
@@ -1699,9 +1726,7 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
       const auto &target = analyses[i].callTargets.at(first);
       const auto callee = table.find(target);
       summary.threadSafe = false;
-      summary.unsafe = callee == table.end() ? cause(UnsafeCause::OpaqueCall, first->token, target)
-                                             : cause(UnsafeCause::UnsafeCall, first->token, target, Type::Void,
-                                                     callee->second.unsafe);
+      summary.unsafe = cause(callee == table.end() ? UnsafeCause::OpaqueCall : UnsafeCause::UnsafeCall, first->token, &target);
       changed = true;
     }
   }

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs the Duck build tool, as duck.cmd does on Windows. Release first: the
+# build tool uses the duckc next to it, and a Release duckc compiles many times
+# faster than a Debug one.
+here=$(dirname "$0")
+for builder in "$here/build/Release/duck" "$here/build/duck" "$here/build/Debug/duck"; do
+    if [ -x "$builder" ]; then exec "$builder" "$@"; fi
+done
+echo "Duck build tool not found. Run cmake -S . -B build -DCMAKE_BUILD_TYPE=Release and cmake --build build." >&2
+exit 1

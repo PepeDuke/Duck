@@ -1,0 +1,2 @@
+inline constexpr char httpInterface[] = @NET_INTERFACE@;
+inline constexpr char httpRuntimeHash[] = "@NET_HASH@";

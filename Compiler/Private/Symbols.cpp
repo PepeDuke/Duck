@@ -413,7 +413,7 @@ bool borrowsOnly(const Expr &e, const std::string &name, bool pointee = false,
   if (e.kind == ExprKind::Lambda || e.kind == ExprKind::MacroValue || e.kind == ExprKind::DuckCall || e.kind == ExprKind::MoveCheck) return false;
 
   mayEscape = mayEscape || (e.kind == ExprKind::Unary && e.token.text == Tok::Ampersand) ||
-              (e.kind == ExprKind::Call && e.token.text != Tok::Print);
+              (e.kind == ExprKind::Call && e.token.text != Tok::Print && e.token.text != Tok::PrintErr);
 
   if (e.receiver && !borrowsOnly(*e.receiver, name, false, true)) return false;
 
@@ -765,7 +765,7 @@ Symbols collectSymbols(const Program &program, bool requireEntry) {
     if (!f.nativeSymbol.empty()) validateNativeDeclaration(f, symbols.enums);
     if (f.method) rejectMethodClash(symbols, f, before);
 
-    if (f.name.text == Tok::Print || f.name.text == Tok::Length || f.name.text == Tok::CodeUnitAt || f.name.text == Tok::Exec ||
+    if (f.name.text == Tok::Print || f.name.text == Tok::PrintErr || f.name.text == Tok::Length || f.name.text == Tok::CodeUnitAt || f.name.text == Tok::Exec ||
         !symbols.emplace(f.name.text, Signature{f.result, f.params, f.nativeSymbol, f.name, {}, f.method, f.protectedAccess, f.inferred, f.tags}).second)
       fail(f.name, "duplicate or reserved function '" + f.name.text + "'" +
                        (symbols.count(f.name.text) ? "; it is already declared at " + where(symbols.at(f.name.text).declaration) : ""));

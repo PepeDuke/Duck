@@ -13,7 +13,7 @@ constexpr bool nativeWideEntry = false;
 // ends in a zero unit, which is neither a low surrogate nor a continuation
 // byte, so looking one unit ahead cannot pass the end.
 std::string entryArgumentsIR(Target target) {
-  const bool wideEntry = target == Target::Native && nativeWideEntry;
+  const bool wideEntry = target == Target::Windows && nativeWideEntry;
   const std::string unit = wideEntry ? "i16" : "i8";
   std::string ir = "define internal ptr @duck.args$text(ptr %native) {\nentry:\n  br label %scan\nscan:\n"
                    "  %n = phi i64 [0, %entry], [%following, %scan]\n"

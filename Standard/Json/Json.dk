@@ -1,0 +1,343 @@
+DuckJsonNative
+#{
+    extern "C" long Parse(name text, long size) = "duck_json_parse"
+    extern "C" void Release(long document) = "duck_json_release"
+    extern "C" int Failed(long document) = "duck_json_failed"
+    extern "C" void* Message(long document, long& size) = "duck_json_message"
+    extern "C" int Line(long document) = "duck_json_line"
+    extern "C" int Column(long document) = "duck_json_column"
+    extern "C" int Kind(long document, int node) = "duck_json_kind"
+    extern "C" int Count(long document, int node) = "duck_json_count"
+    extern "C" int Member(long document, int node, name key, long size) = "duck_json_member"
+    extern "C" int Element(long document, int node, int index) = "duck_json_element"
+    extern "C" void* KeyAt(long document, int node, int index, long& size) = "duck_json_key_at"
+    extern "C" long Long(long document, int node) = "duck_json_long"
+    extern "C" double Double(long document, int node) = "duck_json_double"
+    extern "C" int Bool(long document, int node) = "duck_json_bool"
+    extern "C" void* Text(long document, int node, long& size) = "duck_json_text"
+    extern "C" void* WriterCreate() = "duck_json_writer_create"
+    extern "C" void WriterRelease(void* writer) = "duck_json_writer_release"
+    extern "C" void WriterClear(void* writer) = "duck_json_writer_clear"
+    extern "C" int WriterOpen(void* writer, int isObject) = "duck_json_writer_open"
+    extern "C" int WriterEnd(void* writer) = "duck_json_writer_end"
+    extern "C" int WriterKey(void* writer, name key, long size) = "duck_json_writer_key"
+    extern "C" int WriterText(void* writer, name text, long size) = "duck_json_writer_text"
+    extern "C" int WriterLong(void* writer, long value) = "duck_json_writer_long"
+    extern "C" int WriterDouble(void* writer, double value) = "duck_json_writer_double"
+    extern "C" int WriterBool(void* writer, int value) = "duck_json_writer_bool"
+    extern "C" int WriterNull(void* writer) = "duck_json_writer_null"
+    extern "C" int WriterFailed(void* writer) = "duck_json_writer_failed"
+    extern "C" void* WriterMessage(void* writer, long& size) = "duck_json_writer_message"
+    extern "C" void* WriterResult(void* writer, long& size) = "duck_json_writer_result"
+}
+
+// What a JSON value is. Missing is a key or index that is not there, or a
+// value whose document is gone.
+JsonKind : int
+#@{
+    Missing, Null, Bool, Number, String, Array, Object
+}
+
+// One value in a parsed JSON document: read it with v["key"] and v[index],
+// and turn it into Duck values with Long, Double, Bool, Name and String. A
+// value that is missing or of another kind reads as that type's default (0,
+// false, ""), so a chain like doc["player"]["gold"].Long() never traps; Has
+// and Kind tell a missing value from a zero. Values are small and copy
+// freely. One that outlives its document reads as Missing.
+JsonValue
+{
+    -long Document = 0
+    -int Node = -1
+
+    // A missing value, to assign one to later.
+    JsonValue()
+    {
+    }
+
+    JsonValue(long document, int node)
+    {
+        Document = document
+        Node = node
+    }
+
+    JsonKind Kind()
+    {
+        return (JsonKind)DuckJsonNative.Kind(Document, Node)
+    }
+
+    bool Exists()
+    {
+        return DuckJsonNative.Kind(Document, Node) != 0
+    }
+
+    bool IsNull()
+    {
+        return DuckJsonNative.Kind(Document, Node) == 1
+    }
+
+    // An object's member: the last one when the key repeats.
+    JsonValue [name key]
+    {
+        return JsonValue(Document, DuckJsonNative.Member(Document, Node, key, Length(key)))
+    }
+
+    // An array's element, or an object's member in the order written.
+    JsonValue [int index]
+    {
+        return JsonValue(Document, DuckJsonNative.Element(Document, Node, index))
+    }
+
+    bool Has(name key)
+    {
+        return DuckJsonNative.Member(Document, Node, key, Length(key)) >= 0
+    }
+
+    // How many elements an array has, or members an object; 0 otherwise.
+    int Count()
+    {
+        return DuckJsonNative.Count(Document, Node)
+    }
+
+    // An object's index-th key, in the order written.
+    name KeyAt(int index)
+    {
+        long size = 0
+        text : DuckJsonNative.KeyAt(Document, Node, index, size)
+        return NameFromBytes(text, size)
+    }
+
+    // A whole number that fits; 0 for anything else, 2.5 included.
+    long Long()
+    {
+        return DuckJsonNative.Long(Document, Node)
+    }
+
+    // Like Long, and 0 too when the number does not fit an int.
+    int Int()
+    {
+        long value = DuckJsonNative.Long(Document, Node)
+        if value < (long)int.Min || value > (long)int.Max
+            return 0
+        return (int)value
+    }
+
+    double Double()
+    {
+        return DuckJsonNative.Double(Document, Node)
+    }
+
+    bool Bool()
+    {
+        return DuckJsonNative.Bool(Document, Node) != 0
+    }
+
+    // A JSON string, with its escapes decoded.
+    name Name()
+    {
+        long size = 0
+        text : DuckJsonNative.Text(Document, Node, size)
+        return NameFromBytes(text, size)
+    }
+
+    string String()
+    {
+        return (string)Name()
+    }
+}
+
+// A parsed JSON document. It holds the values JsonValue reads; dropping it
+// frees them.
+JsonDocument
+{
+    -long Id = 0
+
+    JsonDocument(long id)
+    {
+        Id = id
+    }
+
+    ~JsonDocument()
+    {
+        DuckJsonNative.Release(Id)
+    }
+
+    // True when the text was not JSON; Error says why and where.
+    bool Failed()
+    {
+        return DuckJsonNative.Failed(Id) != 0
+    }
+
+    name Error()
+    {
+        long size = 0
+        text : DuckJsonNative.Message(Id, size)
+        return NameFromBytes(text, size)
+    }
+
+    // Where the text stopped being JSON, from 1; columns count characters.
+    int ErrorLine()
+    {
+        return DuckJsonNative.Line(Id)
+    }
+
+    int ErrorColumn()
+    {
+        return DuckJsonNative.Column(Id)
+    }
+
+    // The top-level value; Missing when parsing failed.
+    JsonValue Root()
+    {
+        return JsonValue(Id, 0)
+    }
+
+    // doc["key"] is doc.Root()["key"].
+    JsonValue [name key]
+    {
+        return JsonValue(Id, DuckJsonNative.Member(Id, 0, key, Length(key)))
+    }
+
+    JsonValue [int index]
+    {
+        return JsonValue(Id, DuckJsonNative.Element(Id, 0, index))
+    }
+}
+
+// Builds JSON text, with quotes and escapes written for you:
+//   JsonWriter w
+//   w.Object()
+//   w.Key("gold")
+//   w.Long(5)
+//   w.End()
+//   body : w.Result()    // {"gold":5}
+// A mistake, such as a value in an object without a Key or a missing End,
+// makes Failed true and Result "", so broken JSON is never produced.
+JsonWriter
+{
+    -void* Handle
+
+    ~JsonWriter()
+    {
+        DuckJsonNative.WriterRelease(Handle)
+    }
+
+    -Ready()
+    {
+        if !Handle
+            Handle = DuckJsonNative.WriterCreate()
+    }
+
+    Object()
+    {
+        Ready()
+        DuckJsonNative.WriterOpen(Handle, 1)
+    }
+
+    Array()
+    {
+        Ready()
+        DuckJsonNative.WriterOpen(Handle, 0)
+    }
+
+    // Closes the innermost Object or Array.
+    End()
+    {
+        Ready()
+        DuckJsonNative.WriterEnd(Handle)
+    }
+
+    // The next member's key, in an Object.
+    Key(name key)
+    {
+        Ready()
+        DuckJsonNative.WriterKey(Handle, key, Length(key))
+    }
+
+    // Values. Each goes after a Key in an Object, or in an Array, or alone.
+    Name(name text)
+    {
+        Ready()
+        DuckJsonNative.WriterText(Handle, text, Length(text))
+    }
+
+    String(string text)
+    {
+        Name((name)text)
+    }
+
+    Long(long value)
+    {
+        Ready()
+        DuckJsonNative.WriterLong(Handle, value)
+    }
+
+    Int(int value)
+    {
+        Long((long)value)
+    }
+
+    // NaN and infinity are not JSON: they make the writer fail.
+    Double(double value)
+    {
+        Ready()
+        DuckJsonNative.WriterDouble(Handle, value)
+    }
+
+    Bool(bool value)
+    {
+        Ready()
+        DuckJsonNative.WriterBool(Handle, value ? 1 | 0)
+    }
+
+    Null()
+    {
+        Ready()
+        DuckJsonNative.WriterNull(Handle)
+    }
+
+    // True after a mistake, or while the JSON is not complete.
+    bool Failed()
+    {
+        Ready()
+        long size = 0
+        DuckJsonNative.WriterMessage(Handle, size)
+        return size > 0
+    }
+
+    name Error()
+    {
+        Ready()
+        long size = 0
+        text : DuckJsonNative.WriterMessage(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The JSON written; "" until it is one complete value with no mistakes.
+    name Result()
+    {
+        Ready()
+        long size = 0
+        text : DuckJsonNative.WriterResult(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // Starts over, for the next document.
+    Clear()
+    {
+        Ready()
+        DuckJsonNative.WriterClear(Handle)
+    }
+}
+
+// JSON: Json.Parse(text) reads it, and JsonWriter writes it.
+//   doc :: Json.Parse(response)
+//   gold : doc["player"]["gold"].Long()
+Json
+#{
+    // Always gives a document: check Failed, and Error for why not.
+    JsonDocument* Parse(name text)
+    {
+        document :: JsonDocument(DuckJsonNative.Parse(text, Length(text)))
+        return ::document
+    }
+}

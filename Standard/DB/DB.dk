@@ -1,0 +1,538 @@
+DuckDbNative
+#{
+    extern "C" void* Open(name url, long length) = "duck_db_open"
+    extern "C" int IsOpen(void* db) = "duck_db_is_open"
+    extern "C" int Driver(void* db) = "duck_db_driver"
+    extern "C" void Close(void* db) = "duck_db_close"
+    extern "C" void Retain(void* db) = "duck_db_retain"
+    extern "C" void Release(void* db) = "duck_db_release"
+    extern "C" int Error(void* db) = "duck_db_error"
+    extern "C" void* Message(void* db, long& size) = "duck_db_message"
+    extern "C" void* Code(void* db, long& size) = "duck_db_code"
+    extern "C" int Line(void* db) = "duck_db_line"
+    extern "C" int Column(void* db) = "duck_db_column"
+    extern "C" void* ParamsCreate() = "duck_db_params_create"
+    extern "C" void ParamsRelease(void* params) = "duck_db_params_release"
+    extern "C" void ParamsClear(void* params) = "duck_db_params_clear"
+    extern "C" int ParamsCount(void* params) = "duck_db_params_count"
+    extern "C" void ParamsLong(void* params, long value) = "duck_db_params_long"
+    extern "C" void ParamsDouble(void* params, double value) = "duck_db_params_double"
+    extern "C" void ParamsBool(void* params, int value) = "duck_db_params_bool"
+    extern "C" void ParamsNull(void* params) = "duck_db_params_null"
+    extern "C" void ParamsText(void* params, name text, long size) = "duck_db_params_text"
+    extern "C" void ParamsBytes(void* params, byte* data, long size) = "duck_db_params_bytes"
+    extern "C" void ParamsDateTime(void* params, long days, long nanos) = "duck_db_params_datetime"
+    extern "C" int Prepare(void* db, name sql, long length) = "duck_db_prepare"
+    extern "C" long Execute(void* db, name sql, long length, void* params) = "duck_db_execute"
+    extern "C" void* Query(void* db, name sql, long length, void* params) = "duck_db_query"
+    extern "C" int Begin(void* db) = "duck_db_begin"
+    extern "C" int Commit(void* db) = "duck_db_commit"
+    extern "C" int Rollback(void* db) = "duck_db_rollback"
+    extern "C" int Depth(void* db) = "duck_db_depth"
+    extern "C" int Next(void* rows) = "duck_db_next"
+    extern "C" int RowsError(void* rows) = "duck_db_rows_error"
+    extern "C" void* RowsMessage(void* rows, long& size) = "duck_db_rows_message"
+    extern "C" int RowsLine(void* rows) = "duck_db_rows_line"
+    extern "C" int RowsColumn(void* rows) = "duck_db_rows_column"
+    extern "C" int Columns(void* rows) = "duck_db_columns"
+    extern "C" int IsNull(void* rows, int index) = "duck_db_is_null"
+    extern "C" long GetLong(void* rows, int index) = "duck_db_get_long"
+    extern "C" double GetDouble(void* rows, int index) = "duck_db_get_double"
+    extern "C" int GetBool(void* rows, int index) = "duck_db_get_bool"
+    extern "C" void* GetText(void* rows, int index, long& size) = "duck_db_get_text"
+    extern "C" long CopyBytes(void* rows, int index, byte* data, long size) = "duck_db_copy_bytes"
+    extern "C" int GetDateTime(void* rows, int index, long& days, long& nanos) = "duck_db_get_datetime"
+    extern "C" void RowsClose(void* rows) = "duck_db_rows_close"
+}
+
+// What went wrong, the same on every database. Retry means the database gave
+// up on the transaction to keep it consistent (a deadlock, a serialization
+// failure, a busy SQLite file): running it again usually works, and
+// DbConnection.Transaction does so by itself.
+DbError : int
+#@{
+    None, Retry, Duplicate, ForeignKey, NotNull, Check, Connection, Syntax, Other
+}
+
+DuckDbTime
+#{
+    // datetime as days since 0001-01-01 and nanoseconds since midnight: the
+    // native side's form.
+    long Days(datetime value)
+    {
+        return DaysBetween(date(1, 1, 1), DateOf(value))
+    }
+
+    long Nanos(datetime value)
+    {
+        long seconds = (long)Hour(value) * 3600 + (long)Minute(value) * 60 + (long)Second(value)
+        return seconds * 1000000000 + (long)Nanosecond(value)
+    }
+
+    datetime Make(long days, long nanos)
+    {
+        long seconds = nanos / 1000000000
+        long hour = seconds / 3600
+        long minute = seconds / 60 % 60
+        long second = seconds % 60
+        long fraction = nanos % 1000000000
+        start : datetime(1, 1, 1, 0, 0, 0)
+        return datetime(DateOf(AddDays(start, days)), time(hour, minute, second, fraction))
+    }
+}
+
+// The rows a query gave. Next moves to each row in turn; the Get calls read
+// its columns, counted from 0. A column that is NULL reads as 0, false, "" or
+// nothing: IsNull tells them apart. A query that failed has no rows, and
+// Failed says so once Next has returned false.
+DbRows
+{
+    -void* Handle
+
+    DbRows(void* handle)
+    {
+        Handle = handle
+    }
+
+    ~DbRows()
+    {
+        DuckDbNative.RowsClose(Handle)
+    }
+
+    bool Next()
+    {
+        return DuckDbNative.Next(Handle) != 0
+    }
+
+    bool Failed()
+    {
+        return DuckDbNative.RowsError(Handle) != 0
+    }
+
+    DbError LastError()
+    {
+        return (DbError)DuckDbNative.RowsError(Handle)
+    }
+
+    name Error()
+    {
+        long size = 0
+        text : DuckDbNative.RowsMessage(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // Where in the SQL a translation problem is, from 1; 0 when the database
+    // itself refused the statement.
+    int ErrorLine()
+    {
+        return DuckDbNative.RowsLine(Handle)
+    }
+
+    int ErrorColumn()
+    {
+        return DuckDbNative.RowsColumn(Handle)
+    }
+
+    int Columns()
+    {
+        return DuckDbNative.Columns(Handle)
+    }
+
+    bool IsNull(int column)
+    {
+        return DuckDbNative.IsNull(Handle, column) != 0
+    }
+
+    long GetLong(int column)
+    {
+        return DuckDbNative.GetLong(Handle, column)
+    }
+
+    int GetInt(int column)
+    {
+        return (int)DuckDbNative.GetLong(Handle, column)
+    }
+
+    double GetDouble(int column)
+    {
+        return DuckDbNative.GetDouble(Handle, column)
+    }
+
+    bool GetBool(int column)
+    {
+        return DuckDbNative.GetBool(Handle, column) != 0
+    }
+
+    // UTF-8 text. Bytes that are not UTF-8 read as U+FFFD.
+    name GetText(int column)
+    {
+        long size = 0
+        text : DuckDbNative.GetText(Handle, column, size)
+        return NameFromBytes(text, size)
+    }
+
+    string GetString(int column)
+    {
+        return (string)GetText(column)
+    }
+
+    // Copies up to size bytes of a BLOB column into data. Returns the
+    // column's whole length: more than size means data was too small.
+    long GetBytes(int column, byte* data, long size)
+    {
+        return DuckDbNative.CopyBytes(Handle, column, data, size)
+    }
+
+    // A DATETIME column. False, leaving value alone, when it is NULL or not a
+    // date and time.
+    bool GetDateTime(int column, datetime& value)
+    {
+        long days = 0
+        long nanos = 0
+        if DuckDbNative.GetDateTime(Handle, column, days, nanos) == 0
+            return false
+        value = DuckDbTime.Make(days, nanos)
+        return true
+    }
+}
+
+// A statement checked once and run as often as needed. Add one value for
+// each ? in the SQL, in order, then call Query or Execute; both clear the
+// values afterwards, so the statement is ready for the next set.
+DbStatement
+{
+    -void* Db
+    -void* Params
+    -name Sql = ""
+    -bool Ready = false
+
+    DbStatement(void* db, name sql)
+    {
+        Db = db
+        Sql = sql
+        Params = DuckDbNative.ParamsCreate()
+        DuckDbNative.Retain(db)
+        Ready = DuckDbNative.Prepare(db, sql, Length(sql)) != 0
+    }
+
+    ~DbStatement()
+    {
+        DuckDbNative.ParamsRelease(Params)
+        DuckDbNative.Release(Db)
+    }
+
+    // False when the SQL did not translate or the database refused it; the
+    // connection's Error, ErrorLine and ErrorColumn say why.
+    bool IsReady()
+    {
+        return Ready
+    }
+
+    int Count()
+    {
+        return DuckDbNative.ParamsCount(Params)
+    }
+
+    Clear()
+    {
+        DuckDbNative.ParamsClear(Params)
+    }
+
+    AddLong(long value)
+    {
+        DuckDbNative.ParamsLong(Params, value)
+    }
+
+    AddDouble(double value)
+    {
+        DuckDbNative.ParamsDouble(Params, value)
+    }
+
+    AddBool(bool value)
+    {
+        DuckDbNative.ParamsBool(Params, value ? 1 | 0)
+    }
+
+    AddText(name value)
+    {
+        DuckDbNative.ParamsText(Params, value, Length(value))
+    }
+
+    AddString(string value)
+    {
+        text : (name)value
+        DuckDbNative.ParamsText(Params, text, Length(text))
+    }
+
+    AddBytes(byte* data, long size)
+    {
+        DuckDbNative.ParamsBytes(Params, data, size)
+    }
+
+    AddDateTime(datetime value)
+    {
+        DuckDbNative.ParamsDateTime(Params, DuckDbTime.Days(value), DuckDbTime.Nanos(value))
+    }
+
+    AddNull()
+    {
+        DuckDbNative.ParamsNull(Params)
+    }
+
+    // The rows the statement changed, or -1.
+    long Execute()
+    {
+        long changed = DuckDbNative.Execute(Db, Sql, Length(Sql), Params)
+        DuckDbNative.ParamsClear(Params)
+        return changed
+    }
+
+    DbRows* Query()
+    {
+        rows :: DbRows(DuckDbNative.Query(Db, Sql, Length(Sql), Params))
+        DuckDbNative.ParamsClear(Params)
+        return ::rows
+    }
+}
+
+// A database connection. Statements are MySQL syntax on every database (see
+// Standard/DB/README.md); each call that fails says why through LastError
+// and Error until the next call.
+DbConnection
+{
+    -void* Handle
+
+    DbConnection(void* handle)
+    {
+        Handle = handle
+    }
+
+    ~DbConnection()
+    {
+        DuckDbNative.Close(Handle)
+    }
+
+    bool IsOpen()
+    {
+        return DuckDbNative.IsOpen(Handle) != 0
+    }
+
+    // "sqlite" or "postgres".
+    name Driver()
+    {
+        int driver = DuckDbNative.Driver(Handle)
+        return driver == 1 ? "sqlite" | driver == 2 ? "postgres" | ""
+    }
+
+    Close()
+    {
+        DuckDbNative.Close(Handle)
+    }
+
+    DbError LastError()
+    {
+        return (DbError)DuckDbNative.Error(Handle)
+    }
+
+    name Error()
+    {
+        long size = 0
+        text : DuckDbNative.Message(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The database's own code for the last error: SQLite's extended result
+    // code, or Postgres's SQLSTATE such as 23505.
+    name ErrorCode()
+    {
+        long size = 0
+        text : DuckDbNative.Code(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    int ErrorLine()
+    {
+        return DuckDbNative.Line(Handle)
+    }
+
+    int ErrorColumn()
+    {
+        return DuckDbNative.Column(Handle)
+    }
+
+    // Runs SQL without parameters: one statement or several separated by ;.
+    // The rows they changed, or -1.
+    long Execute(name sql)
+    {
+        return DuckDbNative.Execute(Handle, sql, Length(sql), null)
+    }
+
+    DbRows* Query(name sql)
+    {
+        rows :: DbRows(DuckDbNative.Query(Handle, sql, Length(sql), null))
+        return ::rows
+    }
+
+    // A statement with ? parameters. Check IsReady once.
+    DbStatement* Prepare(name sql)
+    {
+        statement :: DbStatement(Handle, sql)
+        return ::statement
+    }
+
+    // Runs work inside a transaction: commits when it returns true, rolls
+    // back when it returns false. work uses the connection as usual:
+    //     db.Transaction(@ bool() { return db.Execute("...") >= 0 }) When the database asks for a retry (see
+    // DbError.Retry) the whole work runs again, up to 5 times, so work must
+    // not change anything outside the database before it returns. A
+    // transaction inside another becomes a savepoint. True when it committed.
+    bool Transaction(func bool() work)
+    {
+        for attempt : 1...5
+        {
+            if DuckDbNative.Begin(Handle) == 0
+                return false
+            bool done = work()
+            if done
+            {
+                if DuckDbNative.Commit(Handle) != 0
+                    return true
+            }
+            else
+            {
+                DbError failure = LastError()
+                DuckDbNative.Rollback(Handle)
+                if failure != DbError.Retry
+                    return false
+            }
+            if LastError() != DbError.Retry || DuckDbNative.Depth(Handle) > 0
+                return false
+        }
+        return false
+    }
+
+    // Brings the schema up to date from the .sql files in folder. Each file
+    // starts with its version number, as in 001_players.sql; a file runs
+    // once, in a transaction, in version order, and table duck_migrations
+    // remembers which ran. False when one failed: Error says which and why,
+    // and the versions before it stay applied.
+    bool Migrate(name folder)
+    {
+        if Execute("CREATE TABLE IF NOT EXISTS duck_migrations (version BIGINT NOT NULL PRIMARY KEY, name VARCHAR(255) NOT NULL, applied DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)") < 0
+            return false
+        long [] done
+        rows :: Query("SELECT version FROM duck_migrations")
+        while rows.Next()
+            done += rows.GetLong(0)
+        if rows.Failed()
+            return false
+        rows = null
+
+        files : file.List((string)folder)
+        long [] versions
+        string [] names
+        for fileName : files
+        {
+            long version = DuckDbMigrations.Version(fileName)
+            if version >= 0 && DuckDbMigrations.IsSql(fileName) && !DuckDbMigrations.Contains(done, version)
+            {
+                versions += version
+                names += fileName
+            }
+        }
+        while versions.Len > 0
+        {
+            long pick = 0
+            for i : 0...versions.Len - 1
+                if versions[i] < versions[pick]
+                    pick = i
+            long version = versions[pick]
+            string fileName = names[pick]
+            versions -= [pick]
+            names -= [pick]
+            if !RunMigration(folder, fileName, version)
+                return false
+        }
+        return true
+    }
+}
+
+DbConnection
+{
+    -bool RunMigration(name folder, string fileName, long version)
+    {
+        file source
+        string path = (string)folder + "/" + fileName
+        if !source.Open(path)
+            return false
+        name sql = (name)source.ReadText()
+        source.Close()
+        statement :: Prepare("INSERT INTO duck_migrations (version, name) VALUES (?, ?)")
+        if DuckDbNative.Begin(Handle) == 0
+            return false
+        if Execute(sql) >= 0
+        {
+            statement.AddLong(version)
+            statement.AddString(fileName)
+            if statement.Execute() == 1 && DuckDbNative.Commit(Handle) != 0
+                return true
+        }
+        DuckDbNative.Rollback(Handle)
+        return false
+    }
+}
+
+DuckDbMigrations
+#{
+    bool Contains(long []& values, long value)
+    {
+        for v : values
+            if v == value
+                return true
+        return false
+    }
+
+    // The digits a file name starts with, or -1.
+    long Version(string fileName)
+    {
+        long value = 0
+        long digits = 0
+        long count = Length(fileName)
+        while digits < count && digits < 18
+        {
+            long unit = (long)CodeUnitAt(fileName, digits)
+            if unit < 48 || unit > 57
+                break
+            value = value * 10 + unit - 48
+            digits++
+        }
+        return digits > 0 ? value | -1
+    }
+
+    bool IsSql(string fileName)
+    {
+        long count = Length(fileName)
+        if count < 5
+            return false
+        long a = (long)CodeUnitAt(fileName, count - 4)
+        long b = (long)CodeUnitAt(fileName, count - 3)
+        long c = (long)CodeUnitAt(fileName, count - 2)
+        long d = (long)CodeUnitAt(fileName, count - 1)
+        return a == 46 && (b == 115 || b == 83) && (c == 113 || c == 81) && (d == 108 || d == 76)
+    }
+
+}
+
+// Opens a database. The connection string names the driver:
+//   "sqlite:game.db"                      a SQLite file, made when missing
+//   "sqlite::memory:"                     a private in-memory SQLite database
+//   "postgres://user:pass@host:5432/db"   Postgres, through libpq
+// Always returns a connection: check IsOpen, and Error for why not.
+DB
+#{
+    DbConnection* Open(name url)
+    {
+        connection :: DbConnection(DuckDbNative.Open(url, Length(url)))
+        return ::connection
+    }
+}

@@ -1,22 +1,37 @@
-// Shared by the two callback examples. The event only keeps Main alive.
+// Shared by the two callback examples. The flag only keeps Main alive: a
+// callback raises it on the receive thread, and Main checks it every
+// millisecond until it is up or ten seconds have gone by.
 Ping
 #{
-    extern "C" void* CreateEventW(void* security, int manual, int initial, void* eventName)
-    extern "C" int SetEvent(void* event)
-    extern "C" int WaitForSingleObject(void* event, int timeout)
-    extern "C" int CloseHandle(void* event)
-    void* Finished
+    bool Finished
 
     Start()
     {
-        Finished = CreateEventW(null, 1, 0, null)
         settings : Net.ReceiveSettings()
         settings.TcpChunkBytes = 2
         Net.SetReceiveSettings(settings)
     }
-    Done() { SetEvent(Finished) }
-    bool Wait() { return WaitForSingleObject(Finished, 10000) == 0 }
-    End() { CloseHandle(Finished) }
+    Done()
+    {
+        ${
+            Finished = true
+        }
+    }
+    bool Wait()
+    {
+        for i : 1...10000
+        {
+            bool finished = false
+            ${
+                finished = Finished
+            }
+            if finished
+                return true
+            Sleep(0.001)
+        }
+        return false
+    }
+    End() { }
 
     // A TCP callback can deliver only part of the four-byte message.
     bool Match(NetReceiveEvent& chunk, int& offset, byte second)

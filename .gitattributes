@@ -1,2 +1,4 @@
 *.dk linguist-language=Duck
 *.dkp linguist-language=Duck
+duck text eol=lf
+*.sh text eol=lf

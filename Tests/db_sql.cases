@@ -1,0 +1,564 @@
+# DB cases: MySQL syntax, run through Tests/DbCheck.cpp on SQLite and Postgres.
+# Postgres keeps tables between runs, so the first case starts clean.
+
+> exec
+DROP TABLE IF EXISTS items, owners, players, events, tags, counters, kinds, notes, blobs, jobs
+
+# ---------------------------------------------------------------- tables --
+
+> exec
+CREATE TABLE IF NOT EXISTS `Players` (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  Name VARCHAR(64) NOT NULL,
+  gold INT DEFAULT 0,
+  score DOUBLE,
+  active BOOLEAN DEFAULT TRUE,
+  created DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY name_u (Name),
+  KEY gold_i (gold)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+
+# Running it again changes nothing.
+> exec
+CREATE TABLE IF NOT EXISTS players (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, name TEXT)
+
+> exec t:ann i:10
+INSERT INTO players (name, gold) VALUES (?, ?)
+= 1
+
+> exec
+INSERT INTO players (name, gold, score) VALUES ('bob', 5, 2.5), ('cy', 7, NULL), ("dee", 0, -1.25)
+= 3
+
+> query
+SELECT id, name, gold, score, active FROM players ORDER BY id
+= 1|ann|10|NULL|1
+= 2|bob|5|2.5|1
+= 3|cy|7|NULL|1
+= 4|dee|0|-1.25|1
+
+> query
+SELECT LAST_INSERT_ID() > 0
+
+=lite 1
+=pg 1
+
+# Names are case-insensitive, backticks quote them.
+> query
+SELECT `NAME`, Gold FROM PLAYERS WHERE ID = 2
+= bob|5
+
+# ---------------------------------------------------------- parameters --
+
+> query i:3 t:cy
+SELECT name FROM players WHERE id = ? AND name = ?
+= cy
+
+> query i:1 i:2
+SELECT name FROM players ORDER BY id LIMIT ?, ?
+= bob
+= cy
+
+> query
+SELECT name FROM players ORDER BY id LIMIT 2 OFFSET 1
+= bob
+= cy
+
+> query d:2.5
+SELECT name FROM players WHERE score = ?
+= bob
+
+> query b:1
+SELECT COUNT(*) FROM players WHERE active = ?
+= 4
+
+> query n
+SELECT COUNT(*) FROM players WHERE score <=> ?
+= 2
+
+> error Syntax i:1
+SELECT name FROM players WHERE id = ? AND gold = ?
+= 2 ? parameters but 1 was given
+
+# Statements of one script number their parameters on their own.
+> exec t:eve i:1 i:1 i:4
+INSERT INTO players (name, gold) VALUES (?, ?); UPDATE players SET gold = gold + ? WHERE id = ?
+= 2
+
+> query
+SELECT name, gold FROM players WHERE id IN (4, 5) ORDER BY id
+= dee|1
+= eve|1
+
+# ------------------------------------------------------------ operators --
+
+> query
+SELECT 7 / 2, 7 DIV 2, 7 MOD 2, 7 % 3, -7 DIV 2
+= 3.5|3|1|1|-3
+
+> query
+SELECT 1 = 1 && 2 > 1, 1 = 0 || 1 = 1, !(1 = 0), NOT 1 = 1, 1 != 2, 1 <> 1
+= 1|1|1|0|1|0
+
+# A number is a condition on MySQL and SQLite, not on Postgres: write x <> 0.
+> lite query
+SELECT 0 || 1, !0, 2 && 3
+= 1|1|1
+
+> pg error Syntax
+SELECT 0 || 1
+= argument of OR must be type boolean
+
+> query
+SELECT 6 & 3, 6 | 3, 1 << 4, 256 >> 4, ~0
+= 2|7|16|16|-1
+
+> query
+SELECT NULL <=> NULL, 1 <=> NULL, NULL = NULL
+= 1|0|NULL
+
+> query
+SELECT 'a' = 'A', 'abc' LIKE 'A%', 'abc' LIKE 'a%', 'a_c' LIKE 'a\_c', 'abc' LIKE 'a\_c'
+= 0|0|1|1|0
+
+> query
+SELECT 5 BETWEEN 1 AND 9, 3 IN (1, 2), 'x' NOT IN ('y'), NULL IS NULL, 1 IS NOT NULL
+= 1|0|1|1|1
+
+> query
+SELECT 'it''s', 'tab\there', "dq", 'back\\slash', X'414243', 0x4142
+= it's|tab	here|dq|back\slash|x'414243'|x'4142'
+
+# ------------------------------------------------------------ functions --
+
+> query
+SELECT IFNULL(NULL, 3), COALESCE(NULL, NULL, 4), IF(1 > 2, 'y', 'n'), NULLIF(5, 5), NULLIF(5, 6)
+= 3|4|n|NULL|5
+
+> query
+SELECT CONCAT('a', 'b', 3), CONCAT('a', NULL), CONCAT_WS('-', 'a', 'b'), LENGTH('héllo'), CHAR_LENGTH('héllo')
+= ab3|NULL|a-b|6|5
+
+> query
+SELECT UPPER('abc'), LOWER('ABC'), TRIM('  x  '), LTRIM('  x'), RTRIM('x  '), REPLACE('aXbX', 'X', '-')
+= ABC|abc|x|x|x|a-b-
+
+> query
+SELECT SUBSTRING('hello', 2, 3), SUBSTR('hello', 2), LEFT('hello', 2), RIGHT('hello', 3), LOCATE('l', 'hello'), INSTR('hello', 'l')
+= ell|ello|he|llo|3|3
+
+> query
+SELECT ABS(-3), ROUND(2.567, 2), FLOOR(2.7), CEIL(2.1), GREATEST(1, 5, 3), LEAST(4, 2, 8), POW(2, 10), SQRT(16)
+= 3|2.57|2|3|5|2|1024|4
+
+> query
+SELECT CAST('42' AS SIGNED), CAST(3.9 AS SIGNED), CAST(5 AS CHAR), CAST('2.5' AS DECIMAL(10, 2)), CONVERT('7', UNSIGNED)
+= 42|4|5|2.5|7
+
+> query
+SELECT GROUP_CONCAT(name ORDER BY name SEPARATOR ',') FROM players WHERE id < 4
+= ann,bob,cy
+
+> query
+SELECT COUNT(*), SUM(gold), MIN(gold), MAX(gold), AVG(gold) FROM players
+= 5|24|1|10|4.8
+
+> query
+SELECT CASE WHEN gold > 6 THEN 'rich' ELSE 'poor' END FROM players ORDER BY id
+= rich
+= poor
+= rich
+= poor
+= poor
+
+# ------------------------------------------------------- dates and times --
+
+> exec
+CREATE TABLE events (id INT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL, kind ENUM('a', 'b') NOT NULL DEFAULT 'a')
+
+> exec dt:2026-03-04T05:06:07.890
+INSERT INTO events (at) VALUES (?)
+= 1
+
+> exec
+INSERT INTO events (at, kind) VALUES ('2026-12-31 23:59:59', 'b')
+= 1
+
+> query
+SELECT at, kind FROM events ORDER BY id
+= 2026-03-04 05:06:07.890|a
+= 2026-12-31 23:59:59.000|b
+
+> query
+SELECT DATE_ADD(at, INTERVAL 1 DAY), DATE_SUB(at, INTERVAL 2 HOUR), DATE_ADD(at, INTERVAL 30 SECOND) FROM events WHERE id = 2
+= 2027-01-01 23:59:59.000|2026-12-31 21:59:59.000|2027-01-01 00:00:29.000
+
+> query
+SELECT TIMESTAMPDIFF(SECOND, '2026-01-01 00:00:00', '2026-01-01 00:01:30'), TIMESTAMPDIFF(DAY, '2026-01-01 00:00:00', '2026-01-03 12:00:00')
+= 90|2
+
+> query
+SELECT EXTRACT(YEAR FROM at), EXTRACT(MONTH FROM at), EXTRACT(DAY FROM at), EXTRACT(HOUR FROM at) FROM events WHERE id = 1
+= 2026|3|4|5
+
+> query
+SELECT COUNT(*) FROM events WHERE at < DATE_ADD(NOW(), INTERVAL 1 YEAR)
+= 2
+
+> error Syntax @1:48
+SELECT COUNT(*) FROM events WHERE at < NOW() + INTERVAL 1 YEAR
+= use DATE_ADD or DATE_SUB
+
+> query
+SELECT COUNT(*) FROM events WHERE at > DATE_SUB('2026-12-31 00:00:00', INTERVAL 7 DAY)
+= 1
+
+> query
+SELECT TIMESTAMPDIFF(SECOND, created, NOW()) < 60 FROM players WHERE id = 1
+= 1
+
+> error Check
+INSERT INTO events (at, kind) VALUES ('2026-01-01 00:00:00', 'c')
+
+# --------------------------------------------------------------- upserts --
+
+> exec t:ann i:5
+INSERT INTO players (name, gold) VALUES (?, ?) ON DUPLICATE KEY UPDATE gold = gold + VALUES(gold)
+=lite 1
+=pg 1
+
+> query
+SELECT gold FROM players WHERE name = 'ann'
+= 15
+
+> exec
+INSERT INTO players (name, gold) VALUES ('bob', 1) AS new ON DUPLICATE KEY UPDATE gold = new.gold * 100
+=lite 1
+=pg 1
+
+> query
+SELECT gold FROM players WHERE name = 'bob'
+= 100
+
+> exec
+INSERT IGNORE INTO players (name, gold) VALUES ('ann', 0), ('fay', 3)
+= 1
+
+> exec
+CREATE TABLE counters (k VARCHAR(20) PRIMARY KEY, n INT NOT NULL)
+
+> exec
+REPLACE INTO counters (k, n) VALUES ('a', 1), ('b', 2)
+= 2
+
+> exec
+REPLACE INTO counters (k, n) VALUES ('a', 10)
+
+> query
+SELECT k, n FROM counters ORDER BY k
+= a|10
+= b|2
+
+> error Syntax @1:39
+INSERT INTO players (gold) VALUES (1) ON DUPLICATE KEY UPDATE gold = 2
+= hold no unique key of players
+
+> error Syntax @1:48
+INSERT INTO players (id, name) VALUES (1, 'x') ON DUPLICATE KEY UPDATE gold = 2
+= match several unique keys
+
+> error Syntax @1:1
+REPLACE INTO counters VALUES ('a', 1)
+= name the inserted columns
+
+# IGNORE skips only duplicates, as ON CONFLICT DO NOTHING does: a missing
+# NOT NULL value still fails on both.
+> error NotNull
+INSERT IGNORE INTO players (gold) VALUES (1)
+
+# REPLACE updates the row, so columns it does not insert keep their values.
+> exec
+CREATE TABLE kinds (k VARCHAR(10) PRIMARY KEY, a INT NOT NULL, b INT DEFAULT 5)
+
+> exec
+INSERT INTO kinds (k, a, b) VALUES ('x', 1, 9)
+
+> exec
+REPLACE INTO kinds (k, a) VALUES ('x', 2)
+
+> query
+SELECT k, a, b FROM kinds
+= x|2|9
+
+# An upsert from a SELECT.
+> exec
+INSERT INTO kinds (k, a) SELECT k, n FROM counters ON DUPLICATE KEY UPDATE a = kinds.a + VALUES(a)
+
+> query
+SELECT k, a, b FROM kinds ORDER BY k
+= a|10|5
+= b|2|5
+= x|2|9
+
+> exec
+INSERT INTO kinds (k, a) SELECT k, n FROM counters WHERE n > 5 ON DUPLICATE KEY UPDATE a = 0
+
+> query
+SELECT a FROM kinds WHERE k = 'a'
+= 0
+
+> exec
+INSERT IGNORE INTO kinds (k, a) SELECT k, 99 FROM counters
+= 0
+
+> error Duplicate
+INSERT INTO players (name) VALUES ('ann')
+
+# ------------------------------------------------------- update, delete --
+
+> exec
+UPDATE players SET gold = gold * 2, score = 1.5 WHERE name IN ('cy', 'dee')
+= 2
+
+> exec
+UPDATE players SET active = FALSE WHERE gold < 5
+= 3
+
+> query
+SELECT name FROM players WHERE active = FALSE ORDER BY name
+= dee
+= eve
+= fay
+
+> query
+SELECT name FROM players WHERE NOT active ORDER BY name
+= dee
+= eve
+= fay
+
+> error Syntax @1:42
+UPDATE players SET gold = 0 WHERE id = 1 LIMIT 1
+
+> error Syntax @1:34
+DELETE FROM players WHERE id = 1 ORDER BY id
+
+> exec
+DELETE FROM players WHERE name = 'fay'
+= 1
+
+# -------------------------------------------------- keys, joins, subqueries --
+
+> exec
+CREATE TABLE owners (id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(20) NOT NULL);
+CREATE TABLE items (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  owner INT NOT NULL,
+  name VARCHAR(20) NOT NULL,
+  weight DECIMAL(6, 2) NOT NULL DEFAULT 0,
+  CONSTRAINT items_owner FOREIGN KEY (owner) REFERENCES owners (id) ON DELETE CASCADE,
+  INDEX by_name (name)
+)
+
+> exec
+INSERT INTO owners (label) VALUES ('red'), ('blue');
+INSERT INTO items (owner, name, weight) VALUES (1, 'sword', 3.5), (1, 'shield', 6), (2, 'bow', 1.25)
+= 5
+
+> query
+SELECT o.label, COUNT(i.id), SUM(i.weight) FROM owners o LEFT JOIN items AS i ON i.owner = o.id GROUP BY o.label ORDER BY o.label
+= blue|1|1.25
+= red|2|9.5
+
+> query
+SELECT name FROM items WHERE owner IN (SELECT id FROM owners WHERE label = 'red') ORDER BY name
+= shield
+= sword
+
+> query
+SELECT label FROM owners o WHERE EXISTS (SELECT 1 FROM items i WHERE i.owner = o.id AND i.weight > 5)
+= red
+
+> query
+WITH heavy AS (SELECT owner, MAX(weight) AS w FROM items GROUP BY owner) SELECT owner, w FROM heavy ORDER BY owner
+= 1|6
+= 2|1.25
+
+> query
+SELECT name FROM items UNION SELECT label FROM owners ORDER BY 1 LIMIT 3
+= blue
+= bow
+= red
+
+> error ForeignKey
+INSERT INTO items (owner, name) VALUES (99, 'ghost')
+
+> error NotNull
+INSERT INTO items (owner) VALUES (1)
+
+> exec
+DELETE FROM owners WHERE label = 'red'
+= 1
+
+> query
+SELECT COUNT(*) FROM items
+= 1
+
+# ---------------------------------------------------------- alter table --
+
+> exec
+ALTER TABLE items ADD COLUMN note VARCHAR(40) DEFAULT 'none', ADD INDEX by_note (note)
+
+> query
+SELECT name, note FROM items
+= bow|none
+
+> exec
+ALTER TABLE items DROP INDEX by_note, DROP COLUMN note
+
+> exec
+CREATE INDEX by_weight ON items (weight)
+
+> exec
+DROP INDEX by_weight ON items
+
+> exec
+TRUNCATE TABLE items
+
+> query
+SELECT COUNT(*) FROM items
+= 0
+
+# --------------------------------------------------------------- bytes --
+
+> exec
+CREATE TABLE blobs (id INT PRIMARY KEY, data BLOB, raw VARBINARY(16))
+
+> exec i:1 x:00ff10 x:
+INSERT INTO blobs (id, data, raw) VALUES (?, ?, ?)
+= 1
+
+> query
+SELECT data, raw, LENGTH(data) FROM blobs
+= x'00ff10'|x''|3
+
+# ---------------------------------------------------------- transactions --
+
+> exec
+CREATE TABLE jobs (id INT AUTO_INCREMENT PRIMARY KEY, taken BOOLEAN NOT NULL DEFAULT FALSE)
+
+> begin
+= depth 1
+
+> exec
+INSERT INTO jobs (taken) VALUES (FALSE), (FALSE)
+= 2
+
+> rollback
+= depth 0
+
+> query
+SELECT COUNT(*) FROM jobs
+= 0
+
+> begin
+= depth 1
+
+> exec
+INSERT INTO jobs (taken) VALUES (FALSE)
+= 1
+
+# A savepoint inside: its rollback keeps the outer work.
+> begin
+= depth 2
+
+> exec
+INSERT INTO jobs (taken) VALUES (TRUE)
+= 1
+
+> rollback
+= depth 1
+
+> begin
+= depth 2
+
+> exec
+UPDATE jobs SET taken = TRUE
+= 1
+
+> commit
+= depth 1
+
+> commit
+= depth 0
+
+> query
+SELECT COUNT(*), SUM(CASE WHEN taken THEN 1 ELSE 0 END) FROM jobs
+= 1|1
+
+# A failed statement inside a transaction: Postgres aborts the transaction,
+# so the program rolls back. (Postgres also never hands out the ids of rolled
+# back rows again, while SQLite does.)
+> begin
+= depth 1
+
+> error Duplicate
+INSERT INTO jobs (id) SELECT id FROM jobs
+
+> rollback
+= depth 0
+
+# ---------------------------------------------------------------- locking --
+
+> query
+SELECT name FROM players WHERE id = 1 FOR UPDATE
+= ann
+
+> query
+SELECT name FROM players WHERE id = 1 LOCK IN SHARE MODE
+= ann
+
+# ------------------------------------------------------- refused syntax --
+
+> error Syntax @1:10
+SELECT 1 XOR 0
+
+> error Syntax @1:8
+SELECT BINARY 'a'
+
+> error Syntax @2:3
+SELECT 1,
+  /*! 2 */ 3
+
+> error Syntax @1:12
+SELECT 'a' COLLATE utf8mb4_bin
+
+> error Syntax @1:12
+SELECT 'a' REGEXP 'b'
+
+> error Syntax @1:10
+SELECT 5 ^ 3
+
+> error Syntax @1:45
+SELECT GROUP_CONCAT(DISTINCT name SEPARATOR ';') FROM players
+
+> error Syntax @1:1
+LOAD DATA INFILE 'x' INTO TABLE players
+
+> error Syntax @1:21
+ALTER TABLE players MODIFY gold BIGINT
+
+> error Syntax
+SELECT nosuch FROM players
+
+> error Syntax
+SELECT name FROM nosuchtable
+
+> prepare
+SELECT id, name FROM players WHERE gold > ? ORDER BY gold DESC LIMIT 10
+
+> error Syntax
+SELECT name FROM players WHERE
+
+> exec
+DROP TABLE IF EXISTS items, owners, players, events, tags, counters, kinds, notes, blobs, jobs

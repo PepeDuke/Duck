@@ -1,3 +1,4 @@
+#include "DeterministicMath.h"
 #include "Pipeline.h"
 #include "WideInteger.h"
 #include <cmath>
@@ -225,7 +226,7 @@ class Interpreter {
   size_t target(const Expr &e, size_t owner) {
     const auto &a = analyses[owner];
 
-    if (e.token.text == Tok::Exec || e.token.text == Tok::Print)
+    if (e.token.text == Tok::Exec || e.token.text == Tok::Print || e.token.text == Tok::PrintErr)
       reject("I/O and Exec are forbidden");
 
     auto call = a.callTargets.find(&e);
@@ -257,7 +258,7 @@ class Interpreter {
     if (a.integerConstants.count(&e) || a.floatingConstants.count(&e)) return;
 
     if (e.kind == ExprKind::Call) {
-      if (!a.mathCalls.count(&e)) validate(target(e, owner));
+      if (!a.mathCalls.count(&e) && !a.bitCasts.count(&e)) validate(target(e, owner));
     } else if (e.kind != ExprKind::Int && e.kind != ExprKind::Real && e.kind != ExprKind::Bool && e.kind != ExprKind::Name &&
              e.kind != ExprKind::TypeMember && e.kind != ExprKind::Cast && e.kind != ExprKind::Unary && e.kind != ExprKind::Binary &&
              e.kind != ExprKind::Conditional && e.kind != ExprKind::CompileTime && e.kind != ExprKind::MacroValue)
@@ -327,6 +328,35 @@ class Interpreter {
     for (const auto &s : f.body) validateStatement(*s, index);
   }
   // Mirrors the lowering in Codegen: floats compute at double and round once.
+  // Bits, FloatFromBits and DoubleFromBits, exactly as the bitcast at runtime.
+  static Value reinterpret(Type type, const Value &value) {
+    const uint64_t low = value.bits.words[0], high = value.bits.words[1];
+
+    if (type == Type::Float) {
+      const auto bits = static_cast<uint32_t>(low);
+      float f;
+      std::memcpy(&f, &bits, sizeof f);
+      return real(type, f);
+    }
+
+    if (type == Type::Double) {
+      const uint64_t bits = low | high << 32;
+      double d;
+      std::memcpy(&d, &bits, sizeof d);
+      return real(type, d);
+    }
+
+    if (value.type == Type::Float) {
+      const auto f = static_cast<float>(value.real);
+      uint32_t bits;
+      std::memcpy(&bits, &f, sizeof bits);
+      return integer(type, Bits(bits));
+    }
+
+    uint64_t bits;
+    std::memcpy(&bits, &value.real, sizeof bits);
+    return integer(type, Bits(bits));
+  }
   Value math(const Expr &e, size_t owner, Environment &env) {
     using Function = double (*)(double, double);
     static const std::map<std::string, Function> reals{
@@ -380,6 +410,11 @@ class Interpreter {
     if (name == "Abs") return real(type, std::fabs(x.real));
     if (name == "Sign") return real(type, x.real > 0 ? 1.0 : x.real < 0 ? -1.0 : x.real);
 
+    // The same deterministic float functions the program runs (DeterministicMath.h).
+    if (type == Type::Float && deterministicMathName(name))
+      return real(type, deterministicMath(name, static_cast<float>(x.real),
+                                          static_cast<float>(v.size() > 1 ? v[1].real : 0.0)));
+
     return real(type, reals.at(name)(x.real, v.size() > 1 ? v[1].real : 0.0));
   }
   Value expression(const Expr &e, size_t owner, Environment &env) {
@@ -415,6 +450,7 @@ class Interpreter {
       result = expression(*e.args[0], owner, env);
       env.pop_back();
     } else if (a.mathCalls.count(&e)) result = math(e, owner, env);
+    else if (a.bitCasts.count(&e)) result = reinterpret(a.expressionTypes.at(&e), expression(*e.args[0], owner, env));
     else if (e.kind == ExprKind::Call) {
       const size_t index = target(e, owner);
       validate(index);

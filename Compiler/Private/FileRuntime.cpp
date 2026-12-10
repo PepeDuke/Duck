@@ -7,8 +7,8 @@ namespace duck {
 // ReadText decodes them as UTF-8.
 //
 // Paths are Duck strings, which are UTF-16 and end in a zero unit. The native
-// (Windows) target hands them straight to the wide C functions (_wfopen and
-// the rest). The wasm64 target (emscripten) has no wide ones, so each path is
+// Windows target hands them straight to the wide C functions (_wfopen and
+// the rest). Linux and wasm64 (emscripten) have no wide ones, so each path is
 // converted to UTF-8 first and goes to fopen, remove, mkdir and opendir.
 //
 // Mode 0 opens an existing file for reading, 1 creates or replaces a file for
@@ -205,8 +205,9 @@ done:
 }
 )IR";
 
-// Emscripten: UTF-8 paths. A struct dirent has d_type at byte 18 and the
-// name at byte 19; DT_DIR is 4.
+// Linux and emscripten: UTF-8 paths. A struct dirent has d_type at byte 18
+// and the name at byte 19 there (glibc and musl, x86-64 and AArch64); DT_DIR
+// is 4.
 static const char *wasmFileIR = R"IR(
 @duck.file$modes = private unnamed_addr constant [3 x [3 x i8]] [[3 x i8] c"rb\00", [3 x i8] c"wb\00", [3 x i8] c"ab\00"]
 @duck.file$here = private unnamed_addr constant [2 x i8] c".\00"
@@ -350,11 +351,11 @@ std::string fileRuntimeIR(const std::set<std::string> &nativeSymbols, Target tar
 
   declare(shared);
 
-  if (target == Target::Wasm64) declare(wasm);
-  else declare(native);
+  if (target == Target::Windows) declare(native);
+  else declare(wasm);
 
   ir += sharedFileIR;
-  ir += target == Target::Wasm64 ? wasmFileIR : nativeFileIR;
+  ir += target == Target::Windows ? nativeFileIR : wasmFileIR;
   return ir;
 }
 } // namespace duck

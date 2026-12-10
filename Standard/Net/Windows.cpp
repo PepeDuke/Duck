@@ -1,6 +1,16 @@
+#include "Channel.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <stdlib.h>
+
+// Declared by mstcpip.h only for some _WIN32_WINNT values.
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
 #include <limits.h>
 #include <wchar.h>
 
@@ -51,15 +61,31 @@ static Lookup *startLookup(const wchar_t *host, int port) {
     return nullptr;
 }
 
-enum WatchKind { TcpReceive = 1, Connected, Incoming, UdpReceive };
+// UdpPacket hands the callback the worker's own buffer instead of a copy.
+// UdpChannel stores each datagram in a NetChannel without calling Duck.
+enum WatchKind { TcpReceive = 1, Connected, Incoming, UdpReceive, UdpPacket, UdpChannel, WatchKinds };
 struct UdpEndpoint;
 struct Handler {
-    // DuckNetHandler has three func fields. Only the Duck thunks access them.
-    void *closures[3];
-    void (*dispatch)(void *, int, void *, int, UdpEndpoint *);
+    // DuckNetHandler has four func fields. Only the Duck thunks access them.
+    void *closures[4];
+    void (*dispatch)(void *, int, void *, int, UdpEndpoint *, long long);
     void (*drop)(void *);
     bool finished;
 };
+
+// Arrival times use the performance counter, the clock games read for their
+// fixed step, so the two can be compared directly.
+extern "C" long long duck_net_ticks() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+extern "C" long long duck_net_frequency() {
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart;
+}
 struct ReceiveSettings { int sleepMs, tcpChunkBytes; };
 static SRWLOCK settingsLock = SRWLOCK_INIT;
 static ReceiveSettings settings{5, 4096};
@@ -92,9 +118,11 @@ struct NetSocket {
     LONG references;
     bool closed;
     HANDLE thread, wake;
-    Handler handlers[5];
+    Handler handlers[WatchKinds];
     Lookup *lookup;
     SOCKET socket;
+    // The socket whose network events currently signal `wake`.
+    SOCKET selected;
     ADDRINFOW *addresses;
     ADDRINFOW *next;
     bool pending;
@@ -104,7 +132,7 @@ static NetSocket *allocate() {
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return nullptr;
     auto tcp = static_cast<NetSocket *>(calloc(1, sizeof(NetSocket)));
-    if (tcp) { tcp->socket = INVALID_SOCKET; tcp->references = 1; }
+    if (tcp) { tcp->socket = tcp->selected = INVALID_SOCKET; tcp->references = 1; }
     else WSACleanup();
     return tcp;
 }
@@ -131,7 +159,7 @@ extern "C" void duck_net_close(NetSocket *s) {
             if (s->socket != INVALID_SOCKET) closesocket(s->socket);
             s->lookup = nullptr;
             s->addresses = s->next = nullptr;
-            s->socket = INVALID_SOCKET;
+            s->socket = s->selected = INVALID_SOCKET;
             if (s->wake) SetEvent(s->wake);
         }
         thread = s->thread;
@@ -228,7 +256,8 @@ static int tcpStatus(NetSocket *tcp) {
         return 1;
     }
     closesocket(tcp->socket);
-    tcp->socket = INVALID_SOCKET;
+    // A new socket can reuse the handle value, so forget the event binding.
+    tcp->socket = tcp->selected = INVALID_SOCKET;
     if (!tryAddress(tcp, false)) return -1;
     return tcp->pending ? 0 : 1;
 }
@@ -295,6 +324,7 @@ struct UdpEndpoint {
     int port;
     unsigned int scopeId;
 };
+static_assert(sizeof(UdpEndpoint) == DuckChannelEndpointBytes, "NetChannel copies endpoints as Duck lays them out");
 
 static bool decodeAddress(const sockaddr_storage &storage, UdpEndpoint &endpoint) {
     UdpEndpoint value{};
@@ -374,7 +404,18 @@ extern "C" NetSocket *duck_udp_bind(const wchar_t *address, int port) {
     u_long nonblocking = 1;
     if (handle->socket != INVALID_SOCKET &&
         !ioctlsocket(handle->socket, FIONBIO, &nonblocking) &&
-        !bind(handle->socket, reinterpret_cast<sockaddr *>(&storage), size)) return handle;
+        !bind(handle->socket, reinterpret_cast<sockaddr *>(&storage), size)) {
+        // By default Windows reports an ICMP "port unreachable" for an earlier
+        // send as a receive error (WSAECONNRESET). One peer closing would then
+        // look like a failure of the whole socket, so turn those reports off.
+        BOOL report = FALSE;
+        DWORD unused = 0;
+        WSAIoctl(handle->socket, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &unused, nullptr, nullptr);
+#ifdef SIO_UDP_NETRESET
+        WSAIoctl(handle->socket, SIO_UDP_NETRESET, &report, sizeof(report), nullptr, 0, &unused, nullptr, nullptr);
+#endif
+        return handle;
+    }
     duck_net_release(handle);
     return nullptr;
 }
@@ -383,9 +424,26 @@ static int udpResult(int count) {
     if (count != SOCKET_ERROR) return count;
     switch (WSAGetLastError()) {
         case WSAEWOULDBLOCK: return -2;
+        // A report about one earlier datagram, not about this socket: the
+        // reports are disabled at bind, so this is only a safety net.
+        case WSAECONNRESET:
+        case WSAENETRESET: return -2;
         case WSAEMSGSIZE: return -3;
         default: return -1;
     }
+}
+
+// Sets the kernel buffer sizes in bytes. Zero leaves one unchanged.
+extern "C" int duck_udp_buffers(NetSocket *handle, int receiveBytes, int sendBytes) {
+    if (!handle || receiveBytes < 0 || sendBytes < 0) return 0;
+    SocketLock guard(handle->lock);
+    if (handle->socket == INVALID_SOCKET) return 0;
+    bool ok = true;
+    if (receiveBytes)
+        ok = !setsockopt(handle->socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&receiveBytes), sizeof(int));
+    if (ok && sendBytes)
+        ok = !setsockopt(handle->socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&sendBytes), sizeof(int));
+    return ok ? 1 : 0;
 }
 
 extern "C" int duck_udp_send(NetSocket *handle, char *data, int size, const UdpEndpoint *peer) {
@@ -395,6 +453,54 @@ extern "C" int duck_udp_send(NetSocket *handle, char *data, int size, const UdpE
     int length = encodeAddress(*peer, storage);
     if (!length) return -1;
     return udpResult(sendto(handle->socket, data, size, 0, reinterpret_cast<sockaddr *>(&storage), length));
+}
+
+// Sends the batch in order, one sendto each: Winsock has no call that sends
+// several datagrams. Results and rules as on Linux (Linux.cpp): stops at a
+// full send buffer, drops and counts a datagram whose destination fails, and
+// gives the number sent, or -1 when the socket failed before any went out.
+extern "C" int duck_udp_send_batch(NetSocket *handle, DuckUdpBatch *batch) {
+    if (!handle || !batch) return -1;
+    SocketLock guard(handle->lock);
+    if (handle->socket == INVALID_SOCKET) return -1;
+    int done = 0, sent = 0;
+    bool retried = false, broken = false;
+    while (done < batch->count) {
+        UdpEndpoint peer;
+        memcpy(&peer, batch->peers[done], sizeof(peer));
+        sockaddr_storage storage{};
+        const int length = peer.port ? encodeAddress(peer, storage) : 0;
+        if (!length) {
+            batch->failed++;
+            done++;
+            continue;
+        }
+        const char *data = batch->storage + static_cast<size_t>(done) * static_cast<size_t>(batch->slotBytes);
+        if (sendto(handle->socket, data, batch->sizes[done], 0, reinterpret_cast<sockaddr *>(&storage), length) != SOCKET_ERROR) {
+            done++;
+            sent++;
+            retried = false;
+            continue;
+        }
+        const int error = WSAGetLastError();
+        if (error == WSAEWOULDBLOCK || error == WSAENOBUFS || error == WSAEINTR) break;
+        if ((error == WSAECONNRESET || error == WSAENETRESET || error == WSAEHOSTUNREACH || error == WSAENETUNREACH) && !retried) {
+            retried = true;
+            continue;
+        }
+        if (error == WSAECONNRESET || error == WSAENETRESET || error == WSAEHOSTUNREACH || error == WSAENETUNREACH ||
+            error == WSAEMSGSIZE || error == WSAEINVAL || error == WSAEAFNOSUPPORT || error == WSAEDESTADDRREQ ||
+            error == WSAEADDRNOTAVAIL || error == WSAEACCES) {
+            batch->failed++;
+            done++;
+            retried = false;
+            continue;
+        }
+        broken = true;
+        break;
+    }
+    duck_udp_batch_consume(batch, done);
+    return broken && sent == 0 ? -1 : sent;
 }
 
 static int udpReceive(NetSocket *handle, char *data, int size, UdpEndpoint *peer) {
@@ -409,8 +515,16 @@ static int udpReceive(NetSocket *handle, char *data, int size, UdpEndpoint *peer
 extern "C" int duck_udp_receive(NetSocket *handle, char *data, int size, UdpEndpoint *peer) {
     if (!handle) return -1;
     SocketLock guard(handle->lock);
-    if (handle->handlers[UdpReceive].dispatch) return -1;
+    if (handle->handlers[UdpReceive].dispatch || handle->handlers[UdpPacket].dispatch ||
+        handle->handlers[UdpChannel].dispatch) return -1;
     return udpReceive(handle, data, size, peer);
+}
+
+// As duck_udp_receive, also giving the performance-counter time it was read.
+extern "C" int duck_udp_receive_at(NetSocket *handle, char *data, int size, UdpEndpoint *peer, long long *ticks) {
+    int n = duck_udp_receive(handle, data, size, peer);
+    if (ticks && n >= 0) *ticks = duck_net_ticks();
+    return n;
 }
 
 extern "C" void duck_net_copy(const char *data, int offset, char *dest, int count) {
@@ -418,6 +532,17 @@ extern "C" void duck_net_copy(const char *data, int offset, char *dest, int coun
 }
 
 static bool active(const Handler &h) { return h.dispatch && !h.finished; }
+
+// Lets the socket's own network events signal the worker's wake event, so an
+// idle worker sleeps until data arrives instead of retrying every SleepMs.
+// False while there is no usable socket yet (lookup or connection pending).
+static bool selectEvents(NetSocket *s) {
+    if (s->lookup || s->pending || s->socket == INVALID_SOCKET) return false;
+    if (s->selected == s->socket) return true;
+    if (WSAEventSelect(s->socket, s->wake, FD_READ | FD_ACCEPT | FD_CLOSE)) return false;
+    s->selected = s->socket;
+    return true;
+}
 
 // One worker per subscribed socket. Its reference owns all callback storage
 // until dispatch and cleanup finish, including when a callback closes it.
@@ -431,10 +556,14 @@ static DWORD WINAPI receiveLoop(void *context) {
         int kind = 0, count = 0;
         void *data = packet;
         UdpEndpoint sender{};
+        long long ticks = 0;
         DWORD delay = INFINITE;
         {
             SocketLock guard(s->lock);
             if (s->closed) break;
+            // Waiting on events needs no retry interval. Anything that can
+            // only be polled (a connection in progress) still uses SleepMs.
+            DWORD retry = selectEvents(s) ? INFINITE : config.sleepMs;
             if (active(s->handlers[Connected])) {
                 delay = config.sleepMs;
                 count = tcpStatus(s);
@@ -444,31 +573,37 @@ static DWORD WINAPI receiveLoop(void *context) {
                 }
             }
             if (!kind && active(s->handlers[Incoming])) {
-                delay = config.sleepMs;
+                if (retry < delay) delay = retry;
                 data = tcpAccept(s, &count);
                 if (data) kind = Incoming;
                 else if (count < 0) s->handlers[Incoming].finished = true;
             }
             if (!kind && active(s->handlers[TcpReceive])) {
-                delay = config.sleepMs;
+                if (retry < delay) delay = retry;
                 count = tcpTransfer(s, packet, config.tcpChunkBytes, 0);
                 if (count != -2) {
                     kind = TcpReceive;
                     if (count <= 0) s->handlers[kind].finished = true;
                 }
             }
-            if (!kind && active(s->handlers[UdpReceive])) {
-                delay = config.sleepMs;
+            int udp = active(s->handlers[UdpReceive]) ? UdpReceive
+                    : active(s->handlers[UdpPacket])  ? UdpPacket
+                    : active(s->handlers[UdpChannel]) ? UdpChannel
+                                                      : 0;
+            if (!kind && udp) {
+                if (retry < delay) delay = retry;
                 count = udpReceive(s, packet, sizeof(packet), &sender);
                 if (count != -2) {
-                    kind = UdpReceive;
+                    kind = udp;
+                    ticks = duck_net_ticks();
                     if (count < 0) s->handlers[kind].finished = true;
                 }
             }
         }
         if (kind) {
             Handler &h = s->handlers[kind];
-            h.dispatch(h.closures, kind, data, count, kind == UdpReceive ? &sender : nullptr);
+            bool datagram = kind == UdpReceive || kind == UdpPacket || kind == UdpChannel;
+            h.dispatch(h.closures, kind, data, count, datagram ? &sender : nullptr, ticks);
         } else WaitForSingleObject(s->wake, delay);
     }
     for (auto &h : s->handlers)
@@ -479,12 +614,16 @@ static DWORD WINAPI receiveLoop(void *context) {
 
 extern "C" int duck_net_watch(NetSocket *s, int kind, void *source,
                               void (*copy)(void *, void *),
-                              void (*dispatch)(void *, int, void *, int, UdpEndpoint *),
+                              void (*dispatch)(void *, int, void *, int, UdpEndpoint *, long long),
                               void (*drop)(void *)) {
-    if (!s || kind < TcpReceive || kind > UdpReceive) return 0;
+    if (!s || kind < TcpReceive || kind >= WatchKinds) return 0;
     SocketLock guard(s->lock);
     Handler &h = s->handlers[kind];
     if (s->closed || h.dispatch) return 0;
+    // A socket delivers each datagram once: to OnReceive, OnPacket or a channel.
+    if (kind == UdpReceive || kind == UdpPacket || kind == UdpChannel)
+        for (int other = UdpReceive; other <= UdpChannel; ++other)
+            if (other != kind && s->handlers[other].dispatch) return 0;
     if (!s->thread) {
         if (!s->wake) s->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!s->wake) return 0;
@@ -497,4 +636,30 @@ extern "C" int duck_net_watch(NetSocket *s, int kind, void *source,
     h.dispatch = dispatch;
     SetEvent(s->wake);
     return 1;
+}
+
+// DeliverTo: the receive worker stores each datagram in the channel itself.
+// The handler holds a channel reference, so either side may go first.
+static void channelCopy(void *closures, void *source) {
+    auto *channel = static_cast<DuckChannel *>(source);
+    duck_channel_retain(channel);
+    static_cast<void **>(closures)[0] = channel;
+}
+
+static void channelDispatch(void *closures, int, void *data, int count, UdpEndpoint *sender, long long ticks) {
+    if (count >= 0)
+        duck_channel_push(static_cast<DuckChannel **>(closures)[0], static_cast<const char *>(data), count, sender, ticks);
+}
+
+static void channelDrop(void *closures) {
+    auto *channel = static_cast<DuckChannel **>(closures)[0];
+    duck_channel_unclaim(channel);
+    duck_channel_release(channel);
+}
+
+extern "C" int duck_udp_deliver(NetSocket *s, DuckChannel *channel) {
+    if (!s || !channel || !duck_channel_claim(channel)) return 0;
+    if (duck_net_watch(s, UdpChannel, channel, channelCopy, channelDispatch, channelDrop)) return 1;
+    duck_channel_unclaim(channel);
+    return 0;
 }

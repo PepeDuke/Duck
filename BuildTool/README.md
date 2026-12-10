@@ -19,9 +19,49 @@ cmake --build build --config Debug
 The executable prints `42`. Invoke the build tool directly with
 `build/Debug/duck.exe build path/to/project.dkp` on Windows, or
 `build/duck build path/to/project.dkp` with a single-configuration Unix build.
-`duck.cmd` searches `build/Debug`, `build/Release`, then `build` for the executable.
-This implementation has been exercised on Windows; compiler/platform support
-remains the bootstrap's.
+`duck.cmd` (Windows) and `./duck` (Linux) search `build/Release`, `build/Debug`
+and `build` for the executable. The tool runs on Windows and Linux.
+
+### Float math stays exact
+
+Every build keeps float math IEEE, so every machine computes the same bits
+(multiplayer simulation, replays, state hashes). The profiles use only `-O0`
+and `-O2`, and a project file cannot pass compiler options. `duck build` and
+`duck test` also refuse to run when the environment would add an option that
+reorders, fuses, approximates or flushes float math. That means
+`CCC_OVERRIDE_OPTIONS` for clang, and `EMCC_CFLAGS` for a wasm64 build: for
+example `-ffast-math`, `-Ofast`, `-ffp-contract=fast`, `-fassociative-math`
+or `-fdenormal-fp-math=preserve-sign`. Options that keep it exact, such as
+`-fno-fast-math` or `-ffp-contract=off`, are fine.
+
+## Building for Linux
+
+On Linux, `native` builds Linux programs. They link with lld, which reads the
+libraries duckc names in each object (the C math library, the Net runtime), so
+the tool passes `-fuse-ld=lld`. Install lld with clang (apt.llvm.org's
+`llvm.sh` does); the tool also finds clang as `clang-18` to `clang-30`.
+
+From Windows (or from Linux on another CPU), `--target linux` (x86-64) and
+`--target linux-arm64` build Linux programs with the same clang, a Linux
+sysroot and lld, so a team on Windows builds its Linux servers without leaving
+Windows:
+
+```powershell
+wsl sh Tools/linux-sysroot.sh build/linux-sysroot.tar.gz   # once, on the Linux the programs run on (or older)
+.\duck.cmd build Server.dkp --target linux --sysroot C:/sysroots/x86_64-linux --profile release
+```
+
+The program lands in `.duck/build/linux/<profile>/`, beside the target's own
+objects and interfaces. The sysroot comes from `--sysroot`, else
+`[toolchain].linux_sysroot` (`linux_arm64_sysroot`) relative to the project,
+else the `DUCK_LINUX_SYSROOT` (`DUCK_LINUX_ARM64_SYSROOT`) environment
+variable. A program that uses `Net` also needs the Linux Net runtime:
+configure Duck with `-DDUCK_LINUX_SYSROOTS=C:/sysroots/x86_64-linux` (a
+semicolon-separated list, one per CPU) and the build puts
+`linux-<cpu>/libduck_net.a` beside duckc, where `duck build` finds it and
+passes it to duckc as `--net-runtime`. The same goes for the Crypto runtime,
+`linux-<cpu>/libduck_crypto.a`, passed as `--crypto-runtime`. `duck test` always builds for the system
+it runs on.
 
 ## Building for a browser
 
@@ -42,8 +82,10 @@ The web target uses 8-byte pointers, Duck's usual string encodings and ownership
 rules, and the compiler's sequential schedule. Parallel branches retain their
 safety checks and joins. The browser provides WebTransport sessions, bidirectional streams and
 datagrams through `Net.ConnectWebTransport(url)`. The build links the Duck and
-JavaScript bindings for modules that use them. Keep `WebTransport.ll` and
-`WebTransport.js` beside `duckc` when moving the toolchain. `file` and the
+JavaScript bindings for modules that use them. `Http` requests run over the
+browser's `fetch`, and `Json` is compiled for the page as it links. Keep
+`WebTransport.ll`, `WebTransport.js`, `HttpWeb.ll`, `HttpFetch.js`,
+`JsonWeb.ll` and `JsonWeb.cpp` beside `duckc` when moving the toolchain. `file` and the
 `file.Remove`, `file.MakeFolder` and `file.List` functions work on the page's
 in-memory file system. Worker threads, native sockets, and the project test
 runner currently require the native target. External C functions need implementations built
@@ -92,7 +134,8 @@ build_dir = ".duck/build" # optional
 sources = ["src/core/**/*.dk"]
 
 [modules.app]
-sources = ["src/app/**/*.dk"]
+# {system} is Windows, Linux or Web: the target's system.
+sources = ["src/app/**/*.dk", "src/platform/{system}/*.dk"]
 depends = ["core"]
 
 [modules.editor]
@@ -104,6 +147,8 @@ enabled = false
 # [toolchain]
 # compiler = "duckc"
 # clang = "clang"
+# linux_sysroot = "../sysroots/x86_64-linux"       # for --target linux
+# linux_arm64_sysroot = "../sysroots/aarch64-linux" # for --target linux-arm64
 
 # Optional native link inputs; also allowed in individual module tables:
 # [link]
@@ -111,7 +156,10 @@ enabled = false
 # libraries = ["example", "native/support.lib"]
 ```
 
-Paths/globs are relative to the project file. Bare tool names resolve through
+Paths/globs are relative to the project file. `{system}` in a source pattern
+becomes the folder name of the target's system (`Windows`, `Linux` or `Web`),
+so one project file picks each system's own code, as with
+`Source/Platform/Native/{system}/Process.dk`. Bare tool names resolve through
 PATH; tool paths resolve relative to the project. `--compiler` and `--clang`
 override them, with relative paths interpreted from the working directory.
 Without settings the tool tries PATH, the build-tool executable's directory,

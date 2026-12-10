@@ -1,0 +1,1 @@
+inline constexpr char webJsonInterface[] = @NET_INTERFACE@;

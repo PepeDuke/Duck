@@ -141,7 +141,6 @@ Main() {
 # The task traps only after a delay, and output is flushed explicitly, so
 # printing before the join would be visible despite pipe buffering.
 trap_scheduled(task_trap_order [=[
-extern "C" int _flushall()
 int SlowDivide(int a, int b) {
  int spin = 0
  for int i = 0; i < 200000000; i++ { spin += i % 3 }
@@ -152,7 +151,7 @@ Main() {
  x : SlowDivide(1, 0)
  y : Divide(4, 2)
  Print(y)
- _flushall()
+ Print(null)
  Print(x)
 }
 ]=])

@@ -57,7 +57,7 @@ void freezeSources(bool frozen);
   X(Ivec4, "ivec4") X(Mat3, "mat3") X(Mat4, "mat4") X(Dmat3, "dmat3") X(Dmat4, "dmat4") X(Quat, "quat")         \
   X(Rot, "rot")                                                                                                  \
   /* Names the compiler looks for or generates: identifiers, not reserved words. */                              \
-  X(Main, "Main") X(Print, "Print") X(Exec, "Exec") X(Status, "Status") X(ThreadSlots, "ThreadSlots")            \
+  X(Main, "Main") X(Print, "Print") X(PrintErr, "PrintErr") X(Exec, "Exec") X(Status, "Status") X(ThreadSlots, "ThreadSlots")            \
   X(ThreadCount, "ThreadCount") X(Thread, "Thread") X(P, "P") X(T, "T") X(C, "C") X(Len, "Len")                  \
   X(Length, "Length") X(CodeUnitAt, "CodeUnitAt") X(IsOpen, "IsOpen") X(CountProperty, "Count") X(Min, "Min")    \
   X(Max, "Max") X(NameProperty, "Name") X(Value, "Value") X(ImplicitValue, "value") X(AreEqual, "AreEqual")      \
@@ -68,11 +68,13 @@ void freezeSources(bool frozen);
   X(AddDays, "AddDays") X(DateOf, "DateOf") X(Day, "Day") X(DayOfWeek, "DayOfWeek")                              \
   X(DaysBetween, "DaysBetween") X(Hour, "Hour") X(IsValid, "IsValid") X(Minute, "Minute") X(Month, "Month")      \
   X(Nanosecond, "Nanosecond") X(Second, "Second") X(TimeOf, "TimeOf") X(Year, "Year") X(TestFail, "$T.fail")     \
+  X(UtcNow, "UtcNow") X(Sleep, "Sleep") X(Environment, "Environment") X(NameFromBytes, "NameFromBytes") X(Bits, "Bits") X(FloatFromBits, "FloatFromBits") X(DoubleFromBits, "DoubleFromBits")     \
   X(TestShow, "$T.show") X(Clear, "Clear") X(CellAssign, "[...] =")                                              \
   X(Net, "Net") X(NetReceiveEvent, "NetReceiveEvent") X(NetReceiveSettings, "NetReceiveSettings")                \
   X(NetIncoming, "NetIncoming") X(WebTransportSession, "WebTransportSession")                                    \
   X(WebTransportStream, "WebTransportStream") X(TcpListener, "TcpListener") X(TcpConnection, "TcpConnection")    \
-  X(UdpSocket, "UdpSocket") X(UdpEndpoint, "UdpEndpoint")                                                     \
+  X(UdpSocket, "UdpSocket") X(UdpEndpoint, "UdpEndpoint") X(Crypto, "Crypto") X(CryptoHash, "CryptoHash")     \
+  X(DB, "DB") X(DbConnection, "DbConnection") X(DbRows, "DbRows") X(DbStatement, "DbStatement") X(DbError, "DbError") X(Sql, "SQL") X(Http, "Http") X(HttpRequest, "HttpRequest") X(HttpError, "HttpError") X(HttpServer, "HttpServer") X(HttpServerRequest, "HttpServerRequest") X(Json, "Json") X(JsonValue, "JsonValue") X(JsonDocument, "JsonDocument") X(JsonWriter, "JsonWriter") X(JsonKind, "JsonKind") \
   X(Task, "task") X(Stopping, "Stopping") X(Stop, "Stop") X(Join, "Join") X(Done, "Done")
 
 enum class Tok : std::uint16_t {

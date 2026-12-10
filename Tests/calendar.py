@@ -208,6 +208,27 @@ Main() {
 }''', '00:00:00\n07:05:03.000000120\n134530\n999\n1\n1\n1\n1\n2024-02-29T01:00:00\n'
       '2024-02-29\n01:00:00\n2056\n2024-03-07T01:00:00\n2025-03-01T09:00:00\n1\n')
 
+    def test_utc_now(self):
+        # Seconds since 1970 as Duck counts them, against the host's UTC clock.
+        _, ir = self.compile('''Main()
+{
+    now : UtcNow()
+    long days = DaysBetween(date(1970, 1, 1), DateOf(now))
+    Print(days * 86400 + (long)(Hour(now) * 3600 + Minute(now) * 60 + Second(now)))
+    Print(Nanosecond(now) >= 0)
+    later : UtcNow()
+    Print(DaysBetween(DateOf(now), DateOf(later)) >= 0)
+}''')
+        exe = self.root / 'now.exe'
+        self.command(options.clang, str(ir), '-o', str(exe))
+        before = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        lines = self.command(str(exe)).stdout.decode().split()
+        after = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        self.assertLessEqual(int(before) - 1, int(lines[0]))
+        self.assertLessEqual(int(lines[0]), after + 1)
+        self.assertEqual(lines[1:], ['1', '1'])
+        self.reject('Main() { Print(UtcNow(1)) }', "wrong argument count for 'UtcNow'")
+
     def test_user_functions_take_precedence(self):
         self.run_source('int Day(int n) { return n * 2 }\nMain() { Print(Day(21))\n'
                         'Print(Month(date(2024, 5, 1))) }', '42\n5\n')

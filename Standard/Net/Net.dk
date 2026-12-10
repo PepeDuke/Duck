@@ -10,11 +10,32 @@ DuckNetNative
     extern "C" int Endpoint(string address, int port, UdpEndpoint* endpoint) = "duck_udp_endpoint"
     extern "C" int SendTo(void* handle, byte* data, int size, UdpEndpoint* peer) = "duck_udp_send"
     extern "C" int ReceiveFrom(void* handle, byte* data, int size, UdpEndpoint* peer) = "duck_udp_receive"
+    extern "C" int ReceiveAt(void* handle, byte* data, int size, UdpEndpoint* peer, long& ticks) = "duck_udp_receive_at"
+    extern "C" int Buffers(void* handle, int receiveBytes, int sendBytes) = "duck_udp_buffers"
+    extern "C" long Ticks() = "duck_net_ticks"
+    extern "C" long Frequency() = "duck_net_frequency"
     extern "C" void Release(void* handle) = "duck_net_release"
     extern "C" int Watch(void* handle, int kind, DuckNetHandler* handler, void* copy, void* dispatch, void* drop) = "duck_net_watch"
     extern "C" void Copy(void* data, int offset, byte* buffer, int count) = "duck_net_copy"
     extern "C" void Settings(NetReceiveSettings* settings) = "duck_net_get_settings"
+    extern "C" void* ChannelCreate(int slots, int slotBytes) = "duck_channel_create"
+    extern "C" void ChannelRelease(void* channel) = "duck_channel_release"
+    extern "C" int ChannelPush(void* channel, byte* data, int size, UdpEndpoint* sender, long ticks) = "duck_channel_push_owned"
+    extern "C" void* ChannelNext(void* channel, int& size, UdpEndpoint* sender, long& ticks) = "duck_channel_next"
+    extern "C" int ChannelCount(void* channel) = "duck_channel_count"
+    extern "C" int ChannelCapacity(void* channel) = "duck_channel_capacity"
+    extern "C" long ChannelDropped(void* channel) = "duck_channel_dropped"
+    extern "C" long ChannelOversized(void* channel) = "duck_channel_oversized"
+    extern "C" int Deliver(void* handle, void* channel) = "duck_udp_deliver"
     extern "C" int Configure(NetReceiveSettings* settings) = "duck_net_set_settings"
+    extern "C" void* BatchCreate(int slots, int slotBytes) = "duck_udp_batch_create"
+    extern "C" void BatchRelease(void* batch) = "duck_udp_batch_release"
+    extern "C" int BatchAdd(void* batch, byte* data, int size, UdpEndpoint* destination) = "duck_udp_batch_add"
+    extern "C" void BatchClear(void* batch) = "duck_udp_batch_clear"
+    extern "C" int BatchCount(void* batch) = "duck_udp_batch_count"
+    extern "C" int BatchCapacity(void* batch) = "duck_udp_batch_capacity"
+    extern "C" long BatchFailed(void* batch) = "duck_udp_batch_failed"
+    extern "C" int SendBatch(void* handle, void* batch) = "duck_udp_send_batch"
 }
 
 // The owning field in each public type prevents copying the socket.
@@ -136,6 +157,179 @@ UdpSocket
         for i : 0; i < count; i++ { buffer[i] = packet[i] }
         return count
     }
+
+    // Sends size bytes straight from memory the caller owns, with no copy.
+    int SendRaw(byte* data, int size, UdpEndpoint& destination)
+    {
+        if size < 0 || (size > 0 && !data) { return -1 }
+        if size > 65527 { return -3 }
+        return DuckNetNative.SendTo(Socket.Value, data, size, &destination)
+    }
+
+    // Receives one datagram straight into memory the caller owns, with no
+    // copy. Results are as for ReceiveFrom. On success, ticks holds the
+    // Net.Ticks() time it was read.
+    int ReceiveRaw(byte* data, int capacity, UdpEndpoint& sender, long& ticks)
+    {
+        if capacity < 0 || (capacity > 0 && !data) { return -1 }
+        return DuckNetNative.ReceiveAt(Socket.Value, data, capacity, &sender, ticks)
+    }
+
+    // Calls handler for each datagram with the receive worker's own buffer:
+    // packet.Data is valid only during the call, so copy what is kept (see
+    // NetPacket.CopyTo). A socket has OnReceive or OnPacket, not both.
+    bool OnPacket(func (NetPacket&) handler)
+    {
+        if handler == null { return false }
+        DuckNetHandler entry()
+        entry.Packet = handler
+        return DuckNetEvents.Watch(Socket.Value, 5, entry)
+    }
+
+    // Stores every datagram in channel, on the receive worker, without
+    // running any Duck code there: the game thread reads them with
+    // channel.Next. A socket has one of OnReceive, OnPacket or DeliverTo, and
+    // a channel takes datagrams from one socket at most.
+    bool DeliverTo(NetChannel& channel)
+    {
+        if !channel.Handle { return false }
+        return DuckNetNative.Deliver(Socket.Value, channel.Handle) != 0
+    }
+
+    // Sends every datagram queued in batch, in order: one sendmmsg call per
+    // 64 datagrams on Linux, one sendto each on Windows. Gives the number
+    // sent. Sent datagrams leave the batch; at a full send buffer the rest
+    // stay queued for another call. A datagram whose destination fails is
+    // dropped and counted in batch.Failed(). -1 when the socket is closed or
+    // failed before any went out.
+    int SendBatch(UdpBatch& batch)
+    {
+        if !batch.Handle { return -1 }
+        return DuckNetNative.SendBatch(Socket.Value, batch.Handle)
+    }
+
+    // Sets the kernel receive and send buffer sizes in bytes. Zero keeps one.
+    bool SetBufferSizes(int receiveBytes, int sendBytes)
+    {
+        return DuckNetNative.Buffers(Socket.Value, receiveBytes, sendBytes) != 0
+    }
+}
+
+// One datagram as the receive worker read it. Data points into the worker's
+// buffer and is valid only for the duration of the OnPacket call.
+NetPacket
+{
+    byte* Data
+    int Size
+    UdpEndpoint Sender
+    // Net.Ticks() when the datagram was read from the socket.
+    long Ticks
+
+    // Copies count bytes starting at offset to destination. False when the
+    // range is outside the packet.
+    bool CopyTo(int offset, byte* destination, int count)
+    {
+        if offset < 0 || count < 0 || offset + count > Size || (count > 0 && !destination) { return false }
+        if count > 0 { DuckNetNative.Copy(Data, offset, destination, count) }
+        return true
+    }
+}
+
+// Hands datagrams from one thread to another without locks: a ring of
+// Slots fixed-size slots, filled by one producer (a socket through
+// DeliverTo, or Push) and emptied by one consumer, usually the game loop once
+// per frame:
+//
+//     while channel.Next(packet) { Handle(packet) }
+//
+// Neither side waits. When the ring is full a new datagram is dropped and
+// counted in Dropped(); one larger than SlotBytes is counted in Oversized().
+NetChannel
+{
+    void* Handle
+
+    NetChannel(int slots, int slotBytes) { Handle = DuckNetNative.ChannelCreate(slots, slotBytes) }
+    ~NetChannel() { DuckNetNative.ChannelRelease(Handle) }
+
+    // False when the sizes were out of range (1..1048576 slots of
+    // 1..65536 bytes, 1 GiB in all) or memory ran out.
+    bool IsReady() { return Handle != null }
+
+    // Producer side for Duck code: copies size bytes into a slot. False when
+    // the ring is full, the datagram is too large, or a socket feeds this
+    // channel (there is only ever one producer).
+    bool Push(byte* data, int size, UdpEndpoint& sender, long ticks)
+    {
+        if !Handle { return false }
+        return DuckNetNative.ChannelPush(Handle, data, size, &sender, ticks) != 0
+    }
+
+    // Consumer side: the oldest datagram, or false when there is none.
+    // packet.Data points into the ring and stays valid until the next call;
+    // that call hands the slot back to the producer.
+    bool Next(NetPacket& packet)
+    {
+        if !Handle { return false }
+        int size = 0
+        long ticks = 0
+        void* data = DuckNetNative.ChannelNext(Handle, size, &packet.Sender, ticks)
+        if !data { return false }
+        packet.Data = (byte*)data
+        packet.Size = size
+        packet.Ticks = ticks
+        return true
+    }
+
+    // Datagrams waiting. Exact on the consumer's thread.
+    int Count() { return Handle ? DuckNetNative.ChannelCount(Handle) | 0 }
+    int Capacity() { return Handle ? DuckNetNative.ChannelCapacity(Handle) | 0 }
+    // Datagrams lost because the ring was full, and because they were larger
+    // than a slot. Both only grow.
+    long Dropped() { return Handle ? DuckNetNative.ChannelDropped(Handle) | (long)0 }
+    long Oversized() { return Handle ? DuckNetNative.ChannelOversized(Handle) | (long)0 }
+}
+
+// Datagrams queued for one UdpSocket.SendBatch call. Add copies each one into
+// the batch's own slot, so the caller's buffer is free again at once. Keep a
+// batch for the life of the socket and reuse it: nothing is allocated after
+// construction.
+UdpBatch
+{
+    void* Handle
+
+    UdpBatch(int slots, int slotBytes) { Handle = DuckNetNative.BatchCreate(slots, slotBytes) }
+    ~UdpBatch() { DuckNetNative.BatchRelease(Handle) }
+
+    // False when the sizes were out of range (1..65536 slots of 1..65527
+    // bytes, 1 GiB in all) or memory ran out.
+    bool IsReady() { return Handle != null }
+
+    // Queues size bytes from data for destination. False when the batch is
+    // full, the datagram is larger than a slot, or size is negative.
+    bool AddRaw(byte* data, int size, UdpEndpoint& destination)
+    {
+        if !Handle { return false }
+        return DuckNetNative.BatchAdd(Handle, data, size, &destination) != 0
+    }
+
+    // As AddRaw, for the whole of data.
+    bool Add(byte []& data, UdpEndpoint& destination)
+    {
+        if !Handle { return false }
+        if data.Len == 0 { return DuckNetNative.BatchAdd(Handle, null, 0, &destination) != 0 }
+        byte [65527] packet
+        if data.Len > packet.Len { return false }
+        for i : 0; i < data.Len; i++ { packet[i] = data[i] }
+        return DuckNetNative.BatchAdd(Handle, &packet[0], (int)data.Len, &destination) != 0
+    }
+
+    // Drops every queued datagram.
+    Clear() { DuckNetNative.BatchClear(Handle) }
+
+    int Count() { return Handle ? DuckNetNative.BatchCount(Handle) | 0 }
+    int Capacity() { return Handle ? DuckNetNative.BatchCapacity(Handle) | 0 }
+    // Datagrams sends have dropped because of their destination. Only grows.
+    long Failed() { return Handle ? DuckNetNative.BatchFailed(Handle) | (long)0 }
 }
 
 NetReceiveSettings
@@ -149,6 +343,8 @@ NetReceiveEvent
     byte [] Data
     int Status
     UdpEndpoint Sender
+    // For UDP, Net.Ticks() when the datagram was read from the socket.
+    long Ticks
 }
 
 NetIncoming
@@ -156,11 +352,13 @@ NetIncoming
     TcpConnection* Connection :: null
 }
 
+// Keep the field count in sync with Handler.closures in Windows.cpp.
 DuckNetHandler
 {
     func (NetReceiveEvent&) Receive
     func (int) Connect
     func (NetIncoming&) Incoming
+    func (NetPacket&) Packet
 }
 
 // Only Duck assigns and releases the managed callback fields. The worker
@@ -172,6 +370,7 @@ DuckNetEvents
         target.Receive = source.Receive
         target.Connect = source.Connect
         target.Incoming = source.Incoming
+        target.Packet = source.Packet
     }
 
     Drop(DuckNetHandler* handler)
@@ -179,12 +378,22 @@ DuckNetEvents
         handler.Receive = null
         handler.Connect = null
         handler.Incoming = null
+        handler.Packet = null
     }
 
-    Dispatch(DuckNetHandler* handler, int kind, void* data, int size, UdpEndpoint* sender)
+    Dispatch(DuckNetHandler* handler, int kind, void* data, int size, UdpEndpoint* sender, long ticks)
     {
         if kind == 2 {
             handler.Connect(size)
+            return
+        }
+        if kind == 5 {
+            NetPacket packet()
+            packet.Data = (byte*)data
+            packet.Size = size > 0 ? size | 0
+            if sender { packet.Sender = *sender }
+            packet.Ticks = ticks
+            handler.Packet(packet)
             return
         }
         if kind == 3 {
@@ -195,6 +404,7 @@ DuckNetEvents
         }
         NetReceiveEvent event()
         event.Status = size
+        event.Ticks = ticks
         if sender { event.Sender = *sender }
         byte [512] chunk
         int offset = 0
@@ -235,6 +445,12 @@ Net
         UdpSocket* socket(handle)
         return ::socket
     }
+
+    // A high-resolution monotonic clock reading (the performance counter on
+    // Windows). Divide differences by ClockFrequency() for seconds.
+    long Ticks() { return DuckNetNative.Ticks() }
+
+    long ClockFrequency() { return DuckNetNative.Frequency() }
 
     UdpEndpoint UdpAddress(string address, int port)
     {

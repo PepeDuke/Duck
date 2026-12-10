@@ -1,0 +1,1 @@
+inline constexpr char webHttpInterface[] = @NET_INTERFACE@;

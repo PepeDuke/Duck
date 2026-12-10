@@ -1,3 +1,4 @@
+#include "DeterministicMath.h"
 #include "Literals.h"
 #include "Pipeline.h"
 #include "Unicode.h"
@@ -2049,6 +2050,31 @@ class Generator {
     if (value.type == Type::Char)
       value.type = Type::UInt32; // A scalar value is a nonnegative 21-bit integer.
 
+    if (managedText(target) && value.type != Type::Bool && (integral(value.type) || floating(value.type)) &&
+        !value.type.depth) {
+      usesTextRuntime = true;
+      mathImports["duck.number.text"] = numberTextRuntimeIR();
+      mathImports["snprintf"] = "declare i32 @snprintf(ptr, i64, ptr, ...)\n";
+      mathImports["strtod"] = "declare double @strtod(ptr, ptr)\n";
+      mathImports["strtof"] = "declare float @strtof(ptr, ptr)\n";
+      mathImports["llvm.fabs.f64"] = "declare double @llvm.fabs.f64(double)\n";
+      auto text = fresh();
+
+      if (floating(value.type)) {
+        const bool single = value.type == Type::Float;
+        value = convert(value, Type::Double);
+        emit(text + " = call ptr @duck.real.text(double " + value.value + ", i1 " + (single ? "true" : "false") +
+             ", i64 " + textWidth(target) + ")");
+      } else {
+        const bool isUnsigned = unsignedInteger(value.type);
+        value = convert(value, isUnsigned ? Type::UInt64 : Type::Long);
+        emit(text + " = call ptr @duck.integer.text(i64 " + value.value + ", i1 " + (isUnsigned ? "true" : "false") +
+             ", i64 " + textWidth(target) + ")");
+      }
+
+      return {target, text};
+    }
+
     if (floating(target) && needsWideOperation(value.type))
       value = convert(value, wideOperationType(value.type));
 
@@ -3344,8 +3370,28 @@ class Generator {
 
     if (op == Tok::Print || op == Tok::TestShow) return lowerPrint(e);
 
+    if (op == Tok::PrintErr) {
+      auto value = expression(*e.args[0]);
+
+      if (value.type == Type::Bool) value = convert(value, Type::Int); // 1 or 0, as Print writes it
+
+      const auto text = convert(value, Type::Name);
+      usesTextRuntime = true;
+      emit("call void @duck.print.error(ptr " + text.value + ")");
+      release(text);
+      return {Type::Void, ""};
+    }
+
     if (analysis.calendarCalls.count(&e))
       return calendarCall(e);
+
+    if (analysis.bitCasts.count(&e)) {
+      const auto value = expression(*e.args[0]);
+      const auto type = analysis.expressionTypes.at(&e);
+      auto id = fresh();
+      emit(id + " = bitcast " + irType(value.type) + " " + value.value + " to " + irType(type));
+      return {type, id};
+    }
 
     if (!analysis.callTargets.count(&e))
       return {analysis.expressionTypes.at(&e), defaultValue(analysis.expressionTypes.at(&e))};
@@ -4033,6 +4079,20 @@ class Generator {
     if (auto intrinsic = exact.find(name); intrinsic != exact.end())
       return {type, mathCall(intrinsic->second + suffix, type, {a})};
 
+    // Float transcendentals use Duck's own deterministic versions, defined in
+    // this module, so every target gives the same bits (DeterministicMath.h).
+    if (type == Type::Float && deterministicMathName(name)) {
+      const auto symbol = deterministicMathSymbol(name);
+      mathImports[symbol] = deterministicMathIR(name);
+      if (deterministicMathNeedsSqrt(name)) mathImports["llvm.sqrt.f64"] = "declare double @llvm.sqrt.f64(double)\n";
+      std::string arguments;
+      for (const auto &value : values)
+        arguments += (arguments.empty() ? "float " : ", float ") + convert(value, Type::Float).value;
+      auto id = fresh();
+      emit(id + " = call float @" + symbol + "(" + arguments + ")");
+      return {Type::Float, id};
+    }
+
     // The rest run at double and round once, the same result #-evaluation gets.
     static const std::map<std::string, std::string> inDouble{
         {"Sin", "llvm.sin.f64"},    {"Cos", "llvm.cos.f64"},     {"Exp", "llvm.exp.f64"},   {"Exp2", "llvm.exp2.f64"},
@@ -4070,7 +4130,15 @@ class Generator {
     }
 
     auto v = expression(*e.args[0]);
-
+    // The line is written under the C library's stdout lock, taken only now
+    // that the value is ready, so threads never mix their lines and computing
+    // the value can still wait for another thread that prints.
+    emit("call void @duck.print.begin()");
+    auto printed = printValue(v);
+    emit("call void @duck.print.end()");
+    return printed;
+  }
+  Value printValue(Value v) {
     if (nativeMath(v.type)) return printNative(v);
 
     if (bigInteger(v.type)) {
@@ -4330,7 +4398,8 @@ class Generator {
     if (auto function = analysis.functionValues.find(&e); function != analysis.functionValues.end())
       return functionClosure(function->second, analysis.expressionTypes.at(&e));
 
-    if (e.kind == ExprKind::Guard && e.args[0]->kind == ExprKind::Call) return guardedCall(e);
+    if (e.kind == ExprKind::Guard && (e.args[0]->kind == ExprKind::Call || analysis.properties.count(e.args[0].get())))
+      return guardedCall(e);
     if (e.kind == ExprKind::Guard) return readOrDefault(elementSlot(*e.args[0], true), analysis.expressionTypes.at(&e));
 
     // Reading an unwritten grid cell gives the default without storing it.
@@ -4407,7 +4476,17 @@ class Generator {
 
     if (auto property = analysis.properties.find(&e); property != analysis.properties.end()) {
       const auto &access = property->second;
-      const auto r = receiver(e.kind == ExprKind::Member ? e.args[0].get() : nullptr, e.token);
+      const bool indexed = e.kind == ExprKind::Index;
+      const auto r = receiver(e.kind == ExprKind::Member || indexed ? e.args[0].get() : nullptr, e.token);
+
+      if (indexed) {  // x[key] passes the key to the container's [] declaration
+        const auto key = expression(*e.args[1]);
+        auto v = accessorCall(r, access.owner, access.getter, access.getterPath, &key);
+        release(key);
+        releaseTemporary(r);
+        return v;
+      }
+
       auto v = accessorCall(r, access.owner, access.getter, access.getterPath);
       releaseTemporary(r);
       return v;
@@ -5085,6 +5164,37 @@ class Generator {
   Value calendarCall(const Expr &e) {
     usesCalendarRuntime = true;
     const TokenText &op = e.token.text;
+
+    if (op == Tok::UtcNow) {
+      auto id = fresh();
+      emit(id + " = call { i32, i64 } @duck.clock.utc()");
+      return {Type::DateTime, id};
+    }
+
+    if (op == Tok::Sleep) {
+      const auto seconds = convert(expression(*e.args[0]), Type::Double);
+      emit("call void @duck.clock.sleep(double " + seconds.value + ")");
+      return {Type::Void, ""};
+    }
+
+    if (op == Tok::Environment) {
+      usesTextRuntime = true;
+      const auto name = convert(expression(*e.args[0]), Type::String);
+      auto id = fresh();
+      emit(id + " = call ptr @duck.env.get(ptr " + name.value + ")");
+      release(name);
+      return {Type::String, id};
+    }
+
+    if (op == Tok::NameFromBytes) {
+      usesTextRuntime = true;
+      const auto data = expression(*e.args[0]);
+      const auto size = convert(expression(*e.args[1]), Type::Long);
+      auto id = fresh();
+      emit(id + " = call ptr @duck.text.fromBytes(ptr " + data.value + ", i64 " + size.value + ")");
+      return {Type::Name, id};
+    }
+
     auto value = expression(*e.args[0]);
     auto days = [&] { return value.type == Type::DateTime ? part(value, 0) : value.value; };
     auto nanos = [&] { return value.type == Type::DateTime ? part(value, 1) : value.value; };
@@ -5789,6 +5899,7 @@ class Generator {
 
     if (e.kind == ExprKind::Member || (e.kind == ExprKind::Unary && e.token.text == Tok::Star)) guardChain(*e.args[0], skip, links);
     else if (e.kind == ExprKind::Call && e.receiver) guardChain(*e.receiver, skip, links);
+    else if (e.kind == ExprKind::Index && analysis.properties.count(&e)) guardChain(*e.args[0], skip, links);  // a [] declaration
     else if (e.kind == ExprKind::Index) {
       // The guarded slot lookup walks any inner indexes itself.
       const Expr *root = &e;
@@ -5821,7 +5932,8 @@ class Generator {
     }
 
     std::vector<const Expr *> links;
-    guardChain(*call.receiver, skip, links);
+    // ?x[key] on a container's [] declaration checks x like a receiver.
+    guardChain(call.kind == ExprKind::Index ? *call.args[0] : *call.receiver, skip, links);
 
     if (auto indirect = analysis.indirectCalls.find(&call);
         indirect != analysis.indirectCalls.end() && call.receiver->addressable() &&

@@ -232,6 +232,44 @@ Main() {
                         'Print(Length(s))\nPrint(Length(n))\nPrint((string)n == s)\nPrint(s == (string)(name)s) }',
                         f'{len(text.encode("utf-16-le")) // 2}\n{len(text.encode("utf-8"))}\n1\n1\n')
 
+    def test_environment_and_name_from_bytes(self):
+        source = r"""
+extern "C" int Live()
+bool Same(name made, name expected) { return made == expected }
+Exercise()
+{
+    byte [12] raw = {255, 195, 192, 128, 237, 160, 128, 240, 159, 166, 134, 0}
+    for i : 0; i < 1000; i++
+    {
+        name a = NameFromBytes(&raw[7], 4)
+        string b = Environment("DUCK_TEXT_TEST")
+    }
+}
+Main()
+{
+    byte [12] raw = {255, 195, 192, 128, 237, 160, 128, 240, 159, 166, 134, 0}
+    Print(Same(NameFromBytes(&raw[0], 1), "\uFFFD"))
+    Print(Same(NameFromBytes(&raw[1], 1), "\uFFFD"))
+    Print(Same(NameFromBytes(&raw[2], 2), "\uFFFD\uFFFD"))
+    Print(Same(NameFromBytes(&raw[4], 3), "\uFFFD\uFFFD\uFFFD"))
+    Print(Same(NameFromBytes(&raw[7], 4), "\U0001F986"))
+    Print(Same(NameFromBytes(&raw[7], 3), "\uFFFD\uFFFD\uFFFD"))   // cut short: one per byte, as for program arguments
+    Print(Same(NameFromBytes(&raw[0], -5), ""))
+    Print(Environment("DUCK_TEXT_TEST") == "x \u017D \U0001F986")
+    name key = "DUCK_TEXT_TEST"
+    Print(Environment(key) == "x \u017D \U0001F986")
+    Print(Length(Environment("DUCK_TEXT_TEST_NOT_SET")) == 0)
+    Exercise()
+    Print(Live() == 0)
+}
+"""
+        os.environ["DUCK_TEXT_TEST"] = "x \u017D \U0001F986"
+        os.environ.pop("DUCK_TEXT_TEST_NOT_SET", None)
+        try:
+            self.run_source(source, "1\n" * 11, fixture=True)
+        finally:
+            del os.environ["DUCK_TEXT_TEST"]
+
     def test_ownership(self):
         self.run_source(OWNERSHIP, '1\n' * 10 + '0\n1\n0\n0\n1\n', fixture=True)
 

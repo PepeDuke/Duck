@@ -97,6 +97,73 @@ compiler with `--library` for non-entry modules and repeated
 bodies are not emitted into the importing module. The compiler continues to
 accept explicit files/options only and never reads project configuration.
 
+## Build and run on Linux
+
+Prerequisites: CMake 3.20+, a C++17 compiler, Python 3 for the tests, and
+LLVM's clang and lld. Distribution packages work; for the release the Windows
+builds use, apt.llvm.org installs `clang-NN` and `lld-NN`, which CMake and the
+build tool find under those names:
+
+```bash
+sudo apt install cmake ninja-build python3
+wget -qO llvm.sh https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 23
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+./build/duckc Examples/Bootstrap/01_Core.dk -o build/core.ll
+clang-23 -fuse-ld=lld build/core.ll -o build/core
+./build/core
+```
+
+Linux programs link with lld. ELF has no default libraries, so duckc names
+what a module needs (the C math library, the Net runtime) in the module
+itself, and lld reads those names; GNU ld ignores them. The build tool passes
+`-fuse-ld=lld` itself.
+
+duckc emits IR for the system it runs on; `--target windows` or `--target
+linux` emits for the other one. The IR names no CPU, so the same Linux IR
+builds for x86-64 and AArch64. Linking a Linux program elsewhere needs the
+target's C library, which a sysroot supplies, and a module that uses `Net`
+needs that system's Net runtime, named with `--net-runtime libduck_net.a`
+(one that uses `Crypto`, `--crypto-runtime libduck_crypto.a`, and one that
+uses `DB`, `--db-runtime libduck_db.a`; `Http`, `--http-runtime
+libduck_http.a`; `Json`, `--json-runtime libduck_json.a`).
+`duck build --target linux` (or `linux-arm64`) does all of this from Windows:
+see [Building for Linux](../BuildTool/README.md#building-for-linux). By hand:
+
+```powershell
+duckc --target linux --net-runtime build/Release/linux-x86_64/libduck_net.a server.dk -o server.ll
+clang --target=x86_64-linux-gnu --sysroot=C:/sysroots/x86_64-linux -fuse-ld=lld -Wno-override-module server.ll -o server -lm
+```
+
+What differs from Windows, all inside the runtime the compiler emits:
+
+- Threads are pthreads; `${ }` locks are pthread mutexes, with the
+  scheduler-wide lock a reader/writer lock that lets a waiting exclusive
+  block in before new shared ones. DUCK_WORKERS defaults to the processors in
+  the process's affinity mask, which a container's cpuset narrows.
+- Paths are converted to UTF-8 for `fopen`, `remove`, `mkdir` and `opendir`.
+- `Print` locks `stdout` with `flockfile`; `PrintErr` writes to descriptor 2.
+- `P.Stopping` watches SIGTERM, SIGINT and SIGHUP.
+- `UtcNow` reads `timespec_get`, `Sleep` calls `nanosleep`, and test timings
+  read `CLOCK_MONOTONIC`.
+- `Net` runs on POSIX sockets with one worker thread per subscribed socket,
+  waiting in `poll` for data or for an eventfd that wakes it. With one socket
+  per worker, `poll` on those two descriptors costs what `epoll` would, and
+  needs no extra descriptor. A UDP worker reads up to 16 datagrams per
+  `recvmmsg` call and delivers them in order, all stamped with the time of
+  that read. `SendBatch` sends up to 64 datagrams per `sendmmsg` call.
+  IPv6 sockets take only IPv6, as on Windows, and TCP listeners
+  set `SO_REUSEADDR` so a restarted server can listen at once. `Net.Ticks()`
+  counts nanoseconds of `CLOCK_MONOTONIC`, and `Net.ClockFrequency()` is
+  1000000000.
+- A native function declared with a `string` parameter gets UTF-16 units
+  (`const char16_t *`), as on Windows; it is not a `wchar_t *` there.
+
+The storage behind the locks is sized for glibc and musl on x86-64 and
+AArch64. `.github/workflows/linux.yml` builds and runs every test on both CPUs.
+
 ## Implemented subset
 
 - Top-level functions with explicit supported numeric or `bool` parameters and returns,
@@ -712,6 +779,14 @@ though Duck's length-aware operations preserve it. Native code must neither
 modify nor retain the pointer. Native text returns and mutable text references
 are rejected until copying/validation/lifetime rules are implemented.
 
+Text comes back from native code through `NameFromBytes(data, size)`: it copies
+`size` bytes at a raw pointer into a new `name`, so the native side keeps its
+buffer. Bytes that are not valid UTF-8 become U+FFFD, one for each byte of a
+broken sequence, so the result is always valid text; a negative size gives "".
+`Environment(variable)` returns an environment variable as a `string`, or ""
+when it is not set (`_wgetenv` on Windows, `getenv` read as UTF-8 elsewhere).
+Like the calendar built-ins, both give way to a user function of the same name.
+
 `cstring` remains a distinct, immutable UTF-8 literal-pointer interop type.
 It supports typed literal assignment, Duck parameters/returns and Print, but not
 managed text operations or casts to/from `string`/`name`. Its lack of ownership
@@ -1017,12 +1092,12 @@ container called `file` hides them.
 
 ### Targets
 
-Both targets run the same `file` and folder code. The native (Windows)
-runtime passes the UTF-16 paths straight to the wide C library (`_wfopen`,
+Every target runs the same `file` and folder code. The Windows runtime
+passes the UTF-16 paths straight to the wide C library (`_wfopen`,
 `_wremove`, `_wmkdir`, `_wfindfirst64`, with `_fseeki64` and `_ftelli64`).
-The wasm64 runtime converts each path to UTF-8 for emscripten's `fopen`,
-`remove`, `mkdir` and `opendir`, which work on the page's in-memory file
-system. The runtime is emitted into each module that uses files.
+The Linux and wasm64 runtimes convert each path to UTF-8 for `fopen`,
+`remove`, `mkdir` and `opendir`; on wasm64 they work on the page's in-memory
+file system. The runtime is emitted into each module that uses files.
 
 ## Arrays
 
@@ -1500,8 +1575,11 @@ Print(AddDays(meeting, 1))             // 2024-03-01T12:30:00
 
 All three are **civil (wall-clock) values without a timezone or UTC offset**. They
 never consult the host's local zone or daylight-saving rules, and two values
-compare by their fields alone. Zone- or offset-aware instants, the current
-clock, parsing, and formatting options remain future work.
+compare by their fields alone. `UtcNow()` reads the system clock and returns
+the current date and time in UTC as a `datetime`, with the clock's own
+resolution (100 ns on Windows). It uses C11 `timespec_get`, so it is the same
+call on Windows, Linux and wasm64. Zone- or offset-aware instants, local time,
+parsing, and formatting options remain future work.
 
 | Type | Range | Precision | Storage |
 | --- | --- | --- | --- |
@@ -1532,6 +1610,8 @@ clock, parsing, and formatting options remain future work.
   - `AddDays(value, long days)` returns a `date` or `datetime` of the same type,
     keeping the time of day. Leaving the supported range traps.
   - `DaysBetween(from, to)` returns `to - from` as a `long` number of days.
+  - `UtcNow()` reads the system clock; `Sleep(seconds)` pauses the thread. Both
+    stay in program order with output and files.
   These names are built-ins only when no user function or container of the same
   name is visible, so existing functions named, for example, `Day` keep working.
 - `Print` uses ISO 8601 extended format: `2024-02-29`, `12:30:00`, and

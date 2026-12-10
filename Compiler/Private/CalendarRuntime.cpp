@@ -7,8 +7,293 @@ namespace duck {
 //   datetime {i32, i64}    the date and time fields above
 // Constructors validate their fields and trap on invalid values. Like the text
 // helpers, these are emitted module-local so direct duckc -> clang builds work.
-std::string calendarRuntimeIR() {
-  return R"IR(
+// UtcNow: C11 timespec_get with TIME_UTC (1). The UCRT has it only as an inline
+// over _timespec64_get; glibc and emscripten export it under its own name.
+// tv_sec is 64-bit everywhere Duck runs; tv_nsec is 32-bit on Windows and 64-bit
+// elsewhere, so only its low 32 bits are read, which hold all of it (it is
+// below 10^9, and these targets are little-endian). If the call fails the
+// buffer stays zero and the result is 1970-01-01T00:00:00.
+static std::string clockIR(const std::set<std::string> &nativeSymbols, Target target) {
+  const std::string symbol = target == Target::Windows ? "_timespec64_get" : "timespec_get";
+  std::string ir;
+
+  if (!nativeSymbols.count(symbol)) ir += "declare i32 @" + symbol + "(ptr, i32)\n";
+
+  ir += R"IR(
+define internal { i32, i64 } @duck.clock.utc() {
+entry:
+  %spec = alloca [2 x i64], align 8
+  store [2 x i64] zeroinitializer, ptr %spec, align 8
+  %got = call i32 @)IR" + symbol + R"IR((ptr %spec, i32 1)
+  %seconds = load i64, ptr %spec, align 8
+  %fractionAt = getelementptr inbounds i8, ptr %spec, i64 8
+  %fraction32 = load i32, ptr %fractionAt, align 8
+  %fraction = zext i32 %fraction32 to i64
+  ; Floor division by a day, so a clock before 1970 still splits correctly.
+  %quotient = sdiv i64 %seconds, 86400
+  %remainder = srem i64 %seconds, 86400
+  %negative = icmp slt i64 %remainder, 0
+  %dayFix = select i1 %negative, i64 -1, i64 0
+  %secondFix = select i1 %negative, i64 86400, i64 0
+  %unixDay = add i64 %quotient, %dayFix
+  %second = add i64 %remainder, %secondFix
+  ; 1970-01-01 is day 719162 counted from 0001-01-01.
+  %day64 = add i64 %unixDay, 719162
+  %day = trunc i64 %day64 to i32
+  %secondNanos = mul i64 %second, 1000000000
+  %nanos = add i64 %secondNanos, %fraction
+  %withDay = insertvalue { i32, i64 } undef, i32 %day, 0
+  %result = insertvalue { i32, i64 } %withDay, i64 %nanos, 1
+  ret { i32, i64 } %result
+}
+)IR";
+  return ir;
+}
+
+// Sleep(seconds). Windows sleeps in whole milliseconds, rounded up so a sleep
+// is never shorter than asked; Linux in nanoseconds, resuming after a signal
+// handler (a stop request) interrupts it. Zero, negative and NaN return at
+// once; anything longer than about 24 days sleeps in 24-day steps.
+static std::string sleepIR(const std::set<std::string> &nativeSymbols, Target target) {
+  std::string ir;
+
+  if (target == Target::Windows) {
+    if (!nativeSymbols.count("Sleep")) ir += "declare void @Sleep(i32)\n";
+
+    return ir + R"IR(
+define internal void @duck.clock.sleep(double %seconds) {
+entry:
+  %positive = fcmp ogt double %seconds, 0.0
+  br i1 %positive, label %loop, label %done
+loop:
+  %left = phi double [ %seconds, %entry ], [ %rest, %step ]
+  %more = fcmp ogt double %left, 0.0
+  br i1 %more, label %step, label %done
+step:
+  %long = fcmp ogt double %left, 2073600.0
+  %chunk = select i1 %long, double 2073600.0, double %left
+  %millis = fmul double %chunk, 1000.0
+  %negated = fneg double %millis
+  %down = call double @llvm.floor.f64(double %negated)
+  %up = fneg double %down
+  %ms = fptoui double %up to i32
+  call void @Sleep(i32 %ms)
+  %rest = fsub double %left, %chunk
+  br label %loop
+done:
+  ret void
+}
+)IR";
+  }
+
+  if (!nativeSymbols.count("nanosleep")) ir += "declare i32 @nanosleep(ptr, ptr)\n";
+
+  return ir + R"IR(
+define internal void @duck.clock.sleep(double %seconds) {
+entry:
+  %positive = fcmp ogt double %seconds, 0.0
+  br i1 %positive, label %start, label %done
+start:
+  %ask = alloca [2 x i64], align 8
+  %remaining = alloca [2 x i64], align 8
+  %nanosAt = getelementptr inbounds i8, ptr %ask, i64 8
+  br label %loop
+loop:
+  %left = phi double [ %seconds, %start ], [ %rest, %slept ]
+  %more = fcmp ogt double %left, 0.0
+  br i1 %more, label %step, label %done
+step:
+  %long = fcmp ogt double %left, 2073600.0
+  %chunk = select i1 %long, double 2073600.0, double %left
+  %whole = call double @llvm.floor.f64(double %chunk)
+  %fraction = fsub double %chunk, %whole
+  %nanosFloat = fmul double %fraction, 1.0e9
+  %nanosNegated = fneg double %nanosFloat
+  %nanosDown = call double @llvm.floor.f64(double %nanosNegated)
+  %nanosUp = fneg double %nanosDown
+  %secs = fptoui double %whole to i64
+  %nanosRaw = fptoui double %nanosUp to i64
+  %carry = icmp uge i64 %nanosRaw, 1000000000
+  %secsFixed = add i64 %secs, 1
+  %secsUsed = select i1 %carry, i64 %secsFixed, i64 %secs
+  %nanosUsed = select i1 %carry, i64 0, i64 %nanosRaw
+  store i64 %secsUsed, ptr %ask, align 8
+  store i64 %nanosUsed, ptr %nanosAt, align 8
+  br label %again
+again:
+  store [2 x i64] zeroinitializer, ptr %remaining, align 8
+  %r = call i32 @nanosleep(ptr %ask, ptr %remaining)
+  %failed = icmp ne i32 %r, 0
+  %leftSeconds = load i64, ptr %remaining, align 8
+  %leftNanosAt = getelementptr inbounds i8, ptr %remaining, i64 8
+  %leftNanos = load i64, ptr %leftNanosAt, align 8
+  %leftAny = or i64 %leftSeconds, %leftNanos
+  %someLeft = icmp ne i64 %leftAny, 0
+  %interrupted = and i1 %failed, %someLeft
+  br i1 %interrupted, label %resume, label %slept
+resume:
+  ; A signal handler (a stop request) interrupted it: sleep what is left.
+  ; Any other failure leaves nothing in %remaining and ends the step.
+  call void @llvm.memmove.p0.p0.i64(ptr %ask, ptr %remaining, i64 16, i1 false)
+  br label %again
+slept:
+  %rest = fsub double %left, %chunk
+  br label %loop
+done:
+  ret void
+}
+)IR";
+}
+
+// Environment(name) and NameFromBytes(data, size). Windows reads the wide
+// environment with _wgetenv, so names and values keep every character; Linux
+// and wasm64 read getenv in UTF-8. A variable that is not set gives "".
+// NameFromBytes checks the bytes as the program-argument decoder does
+// (TextRuntime.cpp), so each malformed byte becomes U+FFFD: managed text must
+// always be valid, because @duck.text.decode does not check it.
+static std::string systemIR(const std::set<std::string> &nativeSymbols, Target target) {
+  std::string ir = R"IR(
+define internal ptr @duck.text.fromBytes(ptr %data, i64 %size) {
+entry:
+  %some = icmp sgt i64 %size, 0
+  %n = select i1 %some, i64 %size, i64 0
+  ; A terminated copy first: the checks below look one byte ahead, and the
+  ; zero after the last byte is never a continuation byte.
+  %raw = call ptr @duck.text.alloc(i64 %n, i64 1)
+  %native = getelementptr i8, ptr %raw, i64 16
+  call void @llvm.memcpy.p0.p0.i64(ptr %native, ptr %data, i64 %n, i1 false)
+  ; A malformed byte becomes U+FFFD, three bytes, so 3n bytes suffice.
+  %capacity = mul i64 %n, 3
+  %out = call ptr @duck.text.alloc(i64 %capacity, i64 1)
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%advance, %emit]
+  %written = phi i64 [0, %entry], [%after, %emit]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %lead, label %end
+lead:
+  %leadp = getelementptr i8, ptr %native, i64 %i
+  %lead8 = load i8, ptr %leadp
+  %first = zext i8 %lead8 to i32
+  %ascii = icmp ult i32 %first, 128
+  br i1 %ascii, label %plain, label %multi
+plain:
+  br label %emit
+multi:
+  %under = icmp ult i32 %first, 194
+  %over = icmp ugt i32 %first, 244
+  %badLead = or i1 %under, %over
+  br i1 %badLead, label %invalid, label %start
+start:
+  %two = icmp ult i32 %first, 224
+  %three = icmp ult i32 %first, 240
+  %largeNeed = select i1 %three, i64 2, i64 3
+  %need = select i1 %two, i64 1, i64 %largeNeed
+  %largeMask = select i1 %three, i32 15, i32 7
+  %mask = select i1 %two, i32 31, i32 %largeMask
+  %largeLeast = select i1 %three, i32 2048, i32 65536
+  %least = select i1 %two, i32 128, i32 %largeLeast
+  %initial = and i32 %first, %mask
+  br label %tail
+tail:
+  %k = phi i64 [1, %start], [%nextk, %accept]
+  %cp = phi i32 [%initial, %start], [%combined, %accept]
+  %complete = icmp ugt i64 %k, %need
+  br i1 %complete, label %check, label %continuation
+continuation:
+  %offset = add i64 %i, %k
+  %bytep = getelementptr i8, ptr %native, i64 %offset
+  %byte8 = load i8, ptr %bytep
+  %byte = zext i8 %byte8 to i32
+  %tag = and i32 %byte, 192
+  %follows = icmp eq i32 %tag, 128
+  %inside = icmp ult i64 %offset, %n
+  %usable = and i1 %follows, %inside
+  br i1 %usable, label %accept, label %invalid
+accept:
+  %bits = and i32 %byte, 63
+  %raised = shl i32 %cp, 6
+  %combined = or i32 %raised, %bits
+  %nextk = add i64 %k, 1
+  br label %tail
+check:
+  %small = icmp ult i32 %cp, %least
+  %large = icmp ugt i32 %cp, 1114111
+  %range = and i32 %cp, -2048
+  %surrogate = icmp eq i32 %range, 55296
+  %wrong = or i1 %small, %large
+  %rejected = or i1 %wrong, %surrogate
+  br i1 %rejected, label %invalid, label %valid
+valid:
+  %width = add i64 %need, 1
+  br label %emit
+invalid:
+  br label %emit
+emit:
+  %scalar = phi i32 [%first, %plain], [%cp, %valid], [65533, %invalid]
+  %length = phi i64 [1, %plain], [%width, %valid], [1, %invalid]
+  %after = call i64 @duck.text.encode(ptr %out, i64 %written, i32 %scalar, i64 1)
+  %advance = add i64 %i, %length
+  br label %loop
+end:
+  call void @duck.text.finish(ptr %out, i64 %written, i64 1)
+  call void @duck.text.release(ptr %raw)
+  ret ptr %out
+}
+)IR";
+
+  if (target == Target::Windows) {
+    if (!nativeSymbols.count("_wgetenv")) ir += "declare ptr @_wgetenv(ptr)\n";
+    if (!nativeSymbols.count("wcslen")) ir += "declare i64 @wcslen(ptr)\n";
+
+    return ir + R"IR(
+define internal ptr @duck.env.get(ptr %name) {
+entry:
+  %units = getelementptr i8, ptr %name, i64 16
+  %value = call ptr @_wgetenv(ptr %units)
+  %set = icmp ne ptr %value, null
+  br i1 %set, label %copy, label %empty
+copy:
+  %length = call i64 @wcslen(ptr %value)
+  %text = call ptr @duck.text.alloc(i64 %length, i64 2)
+  %to = getelementptr i8, ptr %text, i64 16
+  %bytes = mul i64 %length, 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %value, i64 %bytes, i1 false)
+  ret ptr %text
+empty:
+  %none = call ptr @duck.text.alloc(i64 0, i64 2)
+  ret ptr %none
+}
+)IR";
+  }
+
+  if (!nativeSymbols.count("getenv")) ir += "declare ptr @getenv(ptr)\n";
+  if (!nativeSymbols.count("strlen")) ir += "declare i64 @strlen(ptr)\n";
+
+  return ir + R"IR(
+define internal ptr @duck.env.get(ptr %name) {
+entry:
+  %utf8 = call ptr @duck.text.convert(ptr %name, i64 2, i64 1)
+  %bytes = getelementptr i8, ptr %utf8, i64 16
+  %value = call ptr @getenv(ptr %bytes)
+  call void @duck.text.release(ptr %utf8)
+  %set = icmp ne ptr %value, null
+  br i1 %set, label %copy, label %empty
+copy:
+  %length = call i64 @strlen(ptr %value)
+  %narrow = call ptr @duck.text.fromBytes(ptr %value, i64 %length)
+  %wide = call ptr @duck.text.convert(ptr %narrow, i64 1, i64 2)
+  call void @duck.text.release(ptr %narrow)
+  ret ptr %wide
+empty:
+  %none = call ptr @duck.text.alloc(i64 0, i64 2)
+  ret ptr %none
+}
+)IR";
+}
+
+std::string calendarRuntimeIR(const std::set<std::string> &nativeSymbols, Target target, bool withText) {
+  return clockIR(nativeSymbols, target) + sleepIR(nativeSymbols, target) + (withText ? systemIR(nativeSymbols, target) : "") + R"IR(
 @duck.calendar.dateFormat = private unnamed_addr constant [15 x i8] c"%04d-%02d-%02d\00"
 @duck.calendar.separator = private unnamed_addr constant [2 x i8] c"T\00"
 @duck.calendar.timeFormat = private unnamed_addr constant [15 x i8] c"%02d:%02d:%02d\00"

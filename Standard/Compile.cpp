@@ -5,9 +5,17 @@
 
 // Build the standard module with the same parser, interface writer and code
 // generator as application modules, before linking the user-facing compiler.
+// Usage: duck_std_compiler SOURCE.dk OUTPUT.ll OUTPUT.dki [wasm64|windows|linux]
 int main(int argc, char **argv) {
-    const bool web = argc == 5 && std::string(argv[4]) == "wasm64";
-    if (!web && argc != 4) return 1;
+    if (argc != 4 && argc != 5) return 1;
+    auto target = duck::HostTarget;
+    if (argc == 5) {
+        const std::string name = argv[4];
+        if (name == "wasm64") target = duck::Target::Wasm64;
+        else if (name == "windows") target = duck::Target::Windows;
+        else if (name == "linux") target = duck::Target::Linux;
+        else return 1;
+    }
     try {
         std::ifstream input(argv[1], std::ios::binary);
         if (!input) return 1;
@@ -17,7 +25,7 @@ int main(int argc, char **argv) {
         std::set<std::string> names;
         duck::collectContainerNames(tokens, names);
         auto unit = duck::parseKeeping(tokens, names, {});
-        auto ir = duck::compileModule(unit, {}, false, true, false, web ? duck::Target::Wasm64 : duck::Target::Native);
+        auto ir = duck::compileModule(unit, {}, false, true, false, target);
         auto interface = duck::writeInterface("", {duck::interfaceTokens(std::move(tokens), unit)});
         std::ofstream module(argv[2], std::ios::binary), header(argv[3], std::ios::binary);
         return !(module << ir).flush() || !(header << interface).flush();

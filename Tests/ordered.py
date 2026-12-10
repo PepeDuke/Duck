@@ -14,14 +14,55 @@ options, rest = parser.parse_known_args()
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
-THREADS = '''extern "C" void* CreateThread(void* security, long stack, void* start, void* argument, int flags, void* id)
+# Native threads and a one-shot event, started outside Duck's scheduler.
+if os.name == 'nt':
+    THREADS = '''extern "C" void* CreateThread(void* security, long stack, void* start, void* argument, int flags, void* id)
 extern "C" int WaitForSingleObject(void* handle, int milliseconds)
 extern "C" int CloseHandle(void* handle)
+extern "C" void* CreateEventA(void* security, int manual, int initial, void* label)
+extern "C" int SetEvent(void* event)
+void* Spawn(void* start, void* argument) { return CreateThread(null, 0, start, argument, 0, null) }
+Join(void* thread) {
+    WaitForSingleObject(thread, -1)
+    CloseHandle(thread)
+}
+void* MakeEvent() { return CreateEventA(null, 0, 0, null) }
+Signal(void* event) { SetEvent(event) }
+Await(void* event) {
+    WaitForSingleObject(event, -1)
+    CloseHandle(event)
+}
 Race(void* a, void* b) {
-    WaitForSingleObject(a, -1)
-    WaitForSingleObject(b, -1)
-    CloseHandle(a)
-    CloseHandle(b)
+    Join(a)
+    Join(b)
+}
+'''
+else:
+    THREADS = '''extern "C" int pthread_create(long& thread, void* attributes, void* start, void* argument)
+extern "C" int pthread_join(long thread, void* result)
+extern "C" int eventfd(int initial, int flags)
+extern "C" long write(int descriptor, long& value, long size)
+extern "C" long read(int descriptor, long& value, long size)
+extern "C" int close(int descriptor)
+void* Spawn(void* start, void* argument) {
+    long thread = 0
+    pthread_create(thread, null, start, argument)
+    return (void*)thread
+}
+Join(void* thread) { pthread_join((long)thread, null) }
+void* MakeEvent() { return (void*)(long)eventfd(0, 0) }
+Signal(void* event) {
+    long one = 1
+    write((int)(long)event, one, 8)
+}
+Await(void* event) {
+    long value = 0
+    read((int)(long)event, value, 8)
+    close((int)(long)event)
+}
+Race(void* a, void* b) {
+    Join(a)
+    Join(b)
 }
 '''
 
@@ -159,24 +200,20 @@ Main() {
         self.assertEqual(self.run_exe(exe, 2), (0, '2\n2\n'))
 
     def test_thread_inspection_lock_wait(self):
-        source = THREADS + '''extern "C" void* CreateEventA(void* security, int manual, int initial, void* label)
-extern "C" int SetEvent(void* event)
-extern "C" int abs(int n)
+        source = THREADS + '''extern "C" int abs(int n)
 int Observer(void* ready) {
-    ${ SetEvent(ready)
+    ${ Signal(ready)
        while P.Thread[0].Status != P.WaitingForLock {}
        Print(P.RunningThreads)
        Print(P.ThreadCount) }
     return 0
 }
 Main() {
-    ready : CreateEventA(null, 0, 0, null)
-    observer : CreateThread(null, 0, &Observer, ready, 0, null)
-    WaitForSingleObject(ready, -1)
+    ready : MakeEvent()
+    observer : Spawn(&Observer, ready)
+    Await(ready)
     ${ abs(1) }
-    WaitForSingleObject(observer, -1)
-    CloseHandle(observer)
-    CloseHandle(ready)
+    Join(observer)
     Print(P.Thread[0].Status == P.Running)
 }'''
         self.assertEqual(self.run_exe(self.build(source, '-O2'), 2), (0, '0\n1\n1\n'))
@@ -326,7 +363,19 @@ Main() { int total = 0
         self.example('Concurrency/09_ExitsReleaseLocks.dk', '3\n2\n8\n')
 
     def test_racing_example(self):
-        self.example('Concurrency/10_RacingThreads.dk', '40000\n')
+        if os.name == 'nt':
+            self.example('Concurrency/10_RacingThreads.dk', '40000\n')
+            return
+        # The example starts Win32 threads; run the same race on POSIX threads.
+        source = (REPOSITORY / 'Examples' / 'Concurrency' / '10_RacingThreads.dk').read_text(encoding='utf-8')
+        source = re.sub(r'(?m)^extern "C" .*\n', '', source)
+        source = source[:source.index('Main()')] + '''Main()
+{
+    Race(Spawn(&Worker, null), Spawn(&Worker, null))
+    Print(Shared.Total)
+}
+'''
+        self.check(THREADS + source, '40000\n')
 
     def test_size_hint_examples(self):
         self.example('Collections/06_SizeHints.dk', '100\n4950\n3\n1\n')
@@ -493,8 +542,8 @@ int Worker(void* unused) {
     return 0
 }
 Main() {
-    first : CreateThread(null, 0, &Worker, null, 0, null)
-    second : CreateThread(null, 0, &Worker, null, 0, null)
+    first : Spawn(&Worker, null)
+    second : Spawn(&Worker, null)
     Race(first, second)
     Print(Show())
 }''', expected)
@@ -518,8 +567,8 @@ int Blind(void* unused) { for i : 1...15000 { ${ int seen = abs(S.Total)
     S.Total = seen + 1 } }
     return 0 }
 Main() {
-    a : CreateThread(null, 0, &Named, null, 0, null)
-    b : CreateThread(null, 0, &Blind, null, 0, null)
+    a : Spawn(&Named, null)
+    b : Spawn(&Blind, null)
     Race(a, b)
     Print(S.Total)
 }''', '30000\n')

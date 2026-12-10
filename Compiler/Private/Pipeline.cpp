@@ -63,6 +63,90 @@ static bool taskFields(const Symbols &symbols) {
 
   return false;
 }
+// Print and PrintErr. Print writes each line under the C library's lock on
+// stdout and flushes it when stdout is not a terminal (a pipe, a file, a
+// service manager), so lines are whole and arrive at once. A terminal keeps
+// the faster buffered output. PrintErr writes its line in one unbuffered
+// write to stderr (descriptor 2).
+static std::string printRuntimeIR(const std::set<std::string> &nativeSymbols, Target target) {
+  // Linux and emscripten share the POSIX names; only Windows differs.
+  const bool wasm = target != Target::Windows;
+  const std::string lock = wasm ? "flockfile" : "_lock_file", unlock = wasm ? "funlockfile" : "_unlock_file";
+  const std::string isatty = wasm ? "isatty" : "_isatty", write = wasm ? "write" : "_write";
+  const std::string size = wasm ? "i64" : "i32";
+  std::string ir;
+  auto declare = [&](const std::string &symbol, const std::string &declaration) {
+    if (!nativeSymbols.count(symbol)) ir += declaration + "\n";
+  };
+
+  if (wasm) declare("stdout", "@stdout = external global ptr");
+  else declare("__acrt_iob_func", "declare ptr @__acrt_iob_func(i32)");
+
+  declare(lock, "declare void @" + lock + "(ptr)");
+  declare(unlock, "declare void @" + unlock + "(ptr)");
+  declare(isatty, "declare i32 @" + isatty + "(i32)");
+  declare(write, "declare " + size + " @" + write + "(i32, ptr, " + size + ")");
+  ir += "@duck.print.piped = internal global i8 -1\n";
+  ir += "define internal ptr @duck.print.stdout() {\nentry:\n";
+  ir += wasm ? "  %f = load ptr, ptr @stdout\n" : "  %f = call ptr @__acrt_iob_func(i32 1)\n";
+  ir += "  ret ptr %f\n}\n";
+  ir += "define internal void @duck.print.begin() {\nentry:\n  %f = call ptr @duck.print.stdout()\n"
+        "  call void @" + lock + "(ptr %f)\n  ret void\n}\n";
+  ir += R"IR(define internal void @duck.print.end() {
+entry:
+  %f = call ptr @duck.print.stdout()
+  %known = load i8, ptr @duck.print.piped
+  %unknown = icmp eq i8 %known, -1
+  br i1 %unknown, label %probe, label %decide
+probe:
+  %terminal = call i32 @)IR" + isatty + R"IR((i32 1)
+  %isPipe = icmp eq i32 %terminal, 0
+  %piped8 = zext i1 %isPipe to i8
+  store i8 %piped8, ptr @duck.print.piped
+  br label %decide
+decide:
+  %state = load i8, ptr @duck.print.piped
+  %flush = icmp eq i8 %state, 1
+  br i1 %flush, label %flushing, label %done
+flushing:
+  %ignored = call i32 @fflush(ptr %f)
+  br label %done
+done:
+  call void @)IR" + unlock + R"IR((ptr %f)
+  ret void
+}
+; %text is a name: {i64 references, i64 length, bytes}. One write of the
+; bytes and the newline, so lines from threads stay whole; a line beyond the
+; 4 KiB buffer is written in two parts.
+define internal void @duck.print.error(ptr %text) {
+entry:
+  %buffer = alloca [4096 x i8]
+  %lengthAt = getelementptr i8, ptr %text, i64 8
+  %length = load i64, ptr %lengthAt
+  %data = getelementptr i8, ptr %text, i64 16
+  %fits = icmp ult i64 %length, 4096
+  br i1 %fits, label %whole, label %parts
+whole:
+  call void @llvm.memmove.p0.p0.i64(ptr %buffer, ptr %data, i64 %length, i1 false)
+  %newlineAt = getelementptr i8, ptr %buffer, i64 %length
+  store i8 10, ptr %newlineAt
+  %total = add i64 %length, 1
+)IR";
+  const auto count = [&](const std::string &value, const std::string &name) {
+    return wasm ? "" : "  %" + name + " = trunc i64 " + value + " to i32\n";
+  };
+  const auto arg = [&](const std::string &value, const std::string &name) { return wasm ? value : "%" + name; };
+  ir += count("%total", "total32");
+  ir += "  %w1 = call " + size + " @" + write + "(i32 2, ptr %buffer, " + size + " " + arg("%total", "total32") + ")\n";
+  ir += "  ret void\nparts:\n";
+  ir += count("%length", "length32");
+  ir += "  %w2 = call " + size + " @" + write + "(i32 2, ptr %data, " + size + " " + arg("%length", "length32") + ")\n";
+  ir += "  store i8 10, ptr %buffer\n";
+  ir += "  %w3 = call " + size + " @" + write + "(i32 2, ptr %buffer, " + size + " 1)\n";
+  ir += "  ret void\n}\n";
+  return ir;
+}
+
 // Appends what assembleModule returns to `module`. The function bodies are
 // most of a module, often tens of megabytes, so the string grows once to
 // hold them and is never copied whole.
@@ -75,6 +159,7 @@ static void assembleModuleInto(std::string &module, const std::vector<FunctionIR
       "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
       "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n";
   if (!nativeSymbols.count("fflush")) module += "declare i32 @fflush(ptr)\n";
+  module += printRuntimeIR(nativeSymbols, target);
 
   // All entry points register slot zero, even when only an imported module
   // uses the scheduler. Native-created threads keep their null TLS slot.
@@ -124,13 +209,18 @@ $duck$thread.self = comdat any
   for (const auto &f : functions) needsHeap = needsHeap || f.usesHeapRuntime;
   const bool needsTasks =
       taskFields || std::any_of(functions.begin(), functions.end(), [](const auto &f) { return f.usesTaskRuntime; });
-  if (needsText || needsHeap || needsFunc || needsScope || needsTasks) {
+  const bool needsLocks = std::any_of(functions.begin(), functions.end(), [](const auto &f) { return f.usesLockRuntime; });
+  // The runtimes and the thread layer share one declaration of each.
+  auto runtimeSymbols = nativeSymbols;
+
+  if (needsText || needsHeap || needsFunc || needsScope || needsTasks || needsLocks) {
     if (!nativeSymbols.count("malloc")) module += "declare ptr @malloc(i64)\n";
     if (!nativeSymbols.count("free")) module += "declare void @free(ptr)\n";
+    runtimeSymbols.insert("malloc");
+    runtimeSymbols.insert("free");
   }
 
   // Scopes and tasks both register exit handlers: declare atexit once for both.
-  auto runtimeSymbols = nativeSymbols;
 
   if ((needsScope || (needsTasks && target != Target::Wasm64)) && !runtimeSymbols.count("atexit")) {
     module += "declare i32 @atexit(ptr)\n";
@@ -150,8 +240,6 @@ $duck$thread.self = comdat any
   if (needsFunc) module += funcRuntimeIR();
   if (needsMeta) module += metaRuntimeIR();
   if (needsHeap) module += heapRuntimeIR();
-
-  const bool needsLocks = std::any_of(functions.begin(), functions.end(), [](const auto &f) { return f.usesLockRuntime; });
 
   if (target == Target::Wasm64) {
     // One executing thread. The sequential lowering still validates branches
@@ -177,11 +265,18 @@ define internal void @duck.lock$exit(i32 %token) { ret void }
       if (f.definition.find("@duck.detached$") != std::string::npos)
         throw std::runtime_error("tasks started with P{ } are unavailable on the wasm64 target");
   } else {
-    if (needsTasks || needsLocks) module += lockRuntimeIR(nativeSymbols);
-    if (needsTasks) module += taskRuntimeIR(runtimeSymbols);
+    if (needsTasks || needsLocks) {
+      module += lockRuntimeIR(runtimeSymbols, target);
+      runtimeSymbols.insert("Sleep"); // The Windows thread layer declares it; Sleep(seconds) shares it.
+    }
+    if (needsTasks) {
+      module += taskRuntimeIR(runtimeSymbols);
+      // Declared there; later runtimes (the environment reader on Linux) reuse them.
+      runtimeSymbols.insert({"getenv", "atoi", "atexit"});
+    }
   }
   if (needsText) module += textRuntimeIR();
-  if (needsFile) module += fileRuntimeIR(nativeSymbols, target);
+  if (needsFile) module += fileRuntimeIR(runtimeSymbols, target);
   if (needsCollections) module += collectionRuntimeIR();
   if (needsMarkup) module += markupRuntimeIR();
   if (needsCollections && needsBig) module += collectionBigKeyIR();
@@ -189,7 +284,7 @@ define internal void @duck.lock$exit(i32 %token) { ret void }
   bool needsCalendar = false;
 
   for (const auto &f : functions) needsCalendar = needsCalendar || f.usesCalendarRuntime;
-  if (needsCalendar) module += calendarRuntimeIR();
+  if (needsCalendar) module += calendarRuntimeIR(runtimeSymbols, target, needsText);
 
   bool needsWide = needsBig;
 
@@ -231,6 +326,56 @@ std::string assembleModule(const std::vector<FunctionIR> &functions,
   std::string module;
   assembleModuleInto(module, functions, entry, nativeSymbols, mainArguments, fileFields, target, taskFields);
   return module;
+}
+void addDependentLibrary(std::string &module, const std::string &library) {
+  static const std::string node = "!llvm.dependent-libraries = !{";
+  std::string escaped;
+
+  for (const char c : library) {
+    if (c == '"' || c == '\\') {
+      static const char digits[] = "0123456789ABCDEF";
+      escaped += '\\';
+      escaped += digits[(c >> 4) & 15];
+      escaped += digits[c & 15];
+    } else escaped += c;
+  }
+
+  // LLVM reads one such node per module, so later libraries join it. Their
+  // numbers start far above anything else in the module.
+  const auto at = module.find(node);
+  const auto close = at == std::string::npos ? at : module.find('}', at);
+  const size_t count = at == std::string::npos ? 0 : 1 + std::count(module.begin() + at, module.begin() + close, ',');
+  const auto number = "!" + std::to_string(1000000 + count);
+
+  if (at == std::string::npos) module += node + number + "}\n";
+  else module.insert(close, ", " + number);
+
+  module += number + " = !{!\"" + escaped + "\"}\n";
+}
+
+void addLinkerOption(std::string &module, const std::string &option) {
+  static const std::string node = "!llvm.linker.options = !{";
+  std::string escaped;
+
+  for (const char c : option) {
+    if (c == '"' || c == '\\') {
+      static const char digits[] = "0123456789ABCDEF";
+      escaped += '\\';
+      escaped += digits[(c >> 4) & 15];
+      escaped += digits[c & 15];
+    } else escaped += c;
+  }
+
+  // As with dependent libraries: one node, numbered far above the module's own.
+  const auto at = module.find(node);
+  const auto close = at == std::string::npos ? at : module.find('}', at);
+  const size_t count = at == std::string::npos ? 0 : 1 + std::count(module.begin() + at, module.begin() + close, ',');
+  const auto number = "!" + std::to_string(2000000 + count);
+
+  if (at == std::string::npos) module += node + number + "}\n";
+  else module.insert(close, ", " + number);
+
+  module += number + " = !{!\"" + escaped + "\"}\n";
 }
 static std::atomic<bool> keepStateUntilExit{false};
 void keepCompileStateUntilExit(bool keep) { keepStateUntilExit = keep; }
@@ -424,7 +569,8 @@ static void closeCleanupSets(const Symbols &symbols, std::set<std::string> &clea
     }
   }
 }
-static std::string buildTestRunner(const Program &program, const std::set<std::string> &nativeSymbols) {
+static std::string buildTestRunner(const Program &program, const std::set<std::string> &nativeSymbols,
+                                   Target target) {
   // Sorted so output order does not depend on the order of the input files.
   std::vector<std::pair<std::string, std::string>> cases;
 
@@ -432,7 +578,7 @@ static std::string buildTestRunner(const Program &program, const std::set<std::s
     if (!function.testName.empty()) cases.emplace_back(function.testName, "@duck." + function.name.text);
 
   std::sort(cases.begin(), cases.end());
-  return testRunnerIR(cases, nativeSymbols);
+  return testRunnerIR(cases, nativeSymbols, target);
 }
 std::string compileModule(const Program &program, const Program &imports,
                           bool entry, bool parallel, bool tests, Target target) {
@@ -651,7 +797,7 @@ std::string compileModule(const Program &program, const Program &imports,
     helperIR += definition;
   }
 
-  const std::string runner = tests ? buildTestRunner(program, nativeSymbols) : std::string();
+  const std::string runner = tests ? buildTestRunner(program, nativeSymbols, target) : std::string();
   // Built in one string: each part is appended in place, the function bodies
   // included, so the module is not copied on the way out.
   std::string module = emitRecords(symbols);
@@ -670,6 +816,9 @@ std::string compileModule(const Program &program, const Program &imports,
   module.insert(0, emitNativeMathTypes(symbols, module));
   phase("emit native math types");
   if (target == Target::Wasm64) module.insert(0, "target triple = \"wasm64-unknown-emscripten\"\n");
+  // ELF has no default libraries: the module names the C math library, which
+  // lld reads from the object (GNU ld needs -lm instead).
+  if (target == Target::Linux) addDependentLibrary(module, "m");
 
   if (keepStateUntilExit) {
     // Deliberately never freed (see keepCompileStateUntilExit): moving these

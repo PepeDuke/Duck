@@ -1862,6 +1862,72 @@ reject(property_read_only "${property}Main() { P p()\np.Two = 3 }" "property 'Tw
 reject(property_write_only "P { int W }\n={ int Code: W = value }\nMain() { P p()\nPrint(p.Code) }" "property 'Code' of 'P' has no getter")
 reject(property_untyped_setter "P { int W }\n={ Code: W = value }\nMain() {}" "setter of property 'Code' needs a type")
 reject(property_types_disagree "P { int W }\n@{ W2: W }\n={ long W2: W = 1 }\nMain() {}" "the getter and setter of property 'W2' disagree on its type: int and long")
+
+# [] declarations: `T [K key] { ... }` says what x[key] gives, one per key type.
+set(indexer [=[
+Table
+{
+    int Base = 10
+    int [4] Cells
+
+    int [name key]
+    {
+        if key == "gold"
+            return Base + 5
+        return 0
+    }
+
+    Table [int index]
+    {
+        Table t
+        t.Base = Base * 100 + index
+        return t
+    }
+}
+
+Big : Table
+{
+}
+
+Holder
+{
+    Table* Inner()
+}
+
+int Twice(Table& t)
+{
+    return t["gold"] * 2
+}
+]=])
+run_program(indexer_reads "${indexer}
+Main()
+{
+    Table t
+    Print(t[\"gold\"])
+    Print(t[\"silver\"])
+    Print(t[3][\"gold\"])
+    Print(t[1][2][\"gold\"])
+    name k = \"gold\"
+    Print(t[k] + t[k])
+    p :: Table()
+    Print(p[\"gold\"])
+    Print(Twice(t))
+    Big b
+    Print(b[\"gold\"])
+    t.Cells[1] = 7
+    Print(t.Cells[1])
+    Table [2] many
+    Print(many[1][\"gold\"])
+    Holder h()
+    Print(?h.Inner[\"gold\"])
+    h.Inner = null
+    Print(?h.Inner[\"gold\"])
+}
+" "15\n0\n1008\n100107\n30\n15\n30\n15\n7\n15\n15\n0\n")
+reject(indexer_write "${indexer}Main() {\nTable t\nt[1] = t\n}" "'Table' can only be read with \\[\\]")
+reject(indexer_key_type "${indexer}Main() {\nTable t\nPrint(t[1.5])\n}" "'Table' has no \\[\\] taking float; its \\[\\] declarations take int, name")
+reject(indexer_duplicate "T\n{\n    int [int i]\n    {\n        return i\n    }\n\n    int [int j]\n    {\n        return j\n    }\n}\nMain() {}" "'T' already has a \\[\\] taking int")
+reject(indexer_reference_key "T\n{\n    int [int& i]\n    {\n        return i\n    }\n}\nMain() {}" "a \\[\\] key is passed by value")
 reject(property_public_field "P { int W }\n@{ W: W }\nMain() {}" "property 'W' has the name of a public field of 'P'")
 reject(property_method "P\n{\n    int W\n    X() {}\n}\n@{ X: W }\nMain() {}" "property 'X' has the name of a method of 'P'")
 reject(property_reference "${property}Use(int& x) {}\nMain() { P p()\nUse(p.A) }" "'A' is a property, not storage")

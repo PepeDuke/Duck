@@ -41,15 +41,18 @@ and native text arguments; see the
 
 ### Compiler-supported targets/platforms
 
-| Capability | Windows x64 | Browser wasm64 |
-|---|---|---|
-| Parallel execution | Automatic tasks and explicit `P` branches can use workers. | One thread runs the branches. The compiler still checks conflicting accesses and preserves joins. |
-| Built-in `file` API | Opens, reads, and writes local files. | The compiler rejects use of the built-in file runtime. |
-| TCP and UDP sockets | Connect or listen on TCP, bind UDP, and receive socket callbacks. | Browser pages cannot bind a listening port or open raw TCP/UDP sockets. Duck exposes WebTransport sessions, streams, and datagrams through `Net.ConnectWebTransport`. |
-| Platform interop | Link x64 Windows libraries and call Win32 APIs. | External functions need a wasm64 implementation or a JavaScript binding. Windowing and other OS-specific calls require browser equivalents. |
-| Running Duck unit tests | `duck test` and `duckc --test` build native test runners. | The Duck test runner is unavailable. Browser integration fixtures build and execute applications in Chromium. |
+| Capability | Windows x64 | Linux x86-64 and AArch64 | Browser wasm64 |
+|---|---|---|---|
+| Parallel execution | Automatic tasks and explicit `P` branches can use workers. | The same, on pthreads. | One thread runs the branches. The compiler still checks conflicting accesses and preserves joins. |
+| Built-in `file` API | Opens, reads, and writes local files. | The same, with UTF-8 paths. | The compiler rejects use of the built-in file runtime. |
+| TCP and UDP sockets | Connect or listen on TCP, bind UDP, and receive socket callbacks. | The same `Net` API, on POSIX sockets. | Browser pages cannot bind a listening port or open raw TCP/UDP sockets. Duck exposes WebTransport sessions, streams, and datagrams through `Net.ConnectWebTransport`. |
+| Stop requests | `P.Stopping` on Ctrl+C, Ctrl+Break, console close, logoff, shutdown. | `P.Stopping` on SIGTERM, SIGINT, SIGHUP. | Not applicable. |
+| Platform interop | Link x64 Windows libraries and call Win32 APIs. | Link ELF libraries and call the C library and POSIX APIs. `string` arrives as UTF-16 (`char16_t*`). | External functions need a wasm64 implementation or a JavaScript binding. Windowing and other OS-specific calls require browser equivalents. |
+| Running Duck unit tests | `duck test` and `duckc --test` build native test runners. | The same. | The Duck test runner is unavailable. Browser integration fixtures build and execute applications in Chromium. |
 
 - [Build and run on Windows x64](Compiler/README.md#build-and-run-on-windows)
+- [Build and run on Linux](Compiler/README.md#build-and-run-on-linux)
+- [Build Linux programs from Windows](BuildTool/README.md#building-for-linux)
 - [Build for browser wasm64](BuildTool/README.md#building-for-a-browser)
 
 stages
@@ -600,6 +603,40 @@ Floating-to-unsigned casts also floor and check the target's range; negative
 floored values trap. See [compiler numeric rules](Compiler/README.md) for
 literal inference and mixed signed/unsigned conversions.
 Explicit casts between `string` (UTF-16) and `name` (UTF-8) transcode text.
+
+Numbers convert to text with the same casts. Integers up to 64 bits give plain
+decimal. A float or double gives the fewest digits that read back as exactly the
+same value, laid out like JavaScript's number-to-text: plain notation while the
+decimal exponent is between -7 and 21, and `d.ddde+XX` outside it. The text is
+the same on every platform.
+
+``` c++
+int hits = 3
+float ratio = 0.75
+Print("hits " + (string)hits + ", ratio " + (string)ratio)   // hits 3, ratio 0.75
+(string)0.1            // "0.1", not 0.100000001
+(string)100.0          // "100"
+(name)-0.0             // "-0"
+(string)0.00000015     // "1.5e-7"
+(string)(1.0 / 0.0)    // "inf"; NaN gives "nan"
+```
+
+`bool` and integers wider than 64 bits don't convert to text yet.
+
+A cast converts a number's value. To get a float's IEEE bits instead, for
+hashing or packing it, use the bit casts, which keep every bit (NaN payloads,
+the sign of zero) and also work in compile-time expressions:
+
+``` c++
+uint32 bits = Bits(1.5)              // 1069547520 (0x3FC00000)
+uint64 wide = Bits(0.1)              // a double gives uint64
+float back = FloatFromBits(bits)     // 1.5
+double tenth = DoubleFromBits(wide)
+```
+
+`Bits` takes a `float` or `double`; `FloatFromBits` takes a `uint32` and
+`DoubleFromBits` a `uint64`. Like the calendar functions, they are built-ins
+only when no user function of the same name is visible.
 Casts involving objects, pointers, `cstring`, and `void` are not implemented. Implicit narrowing remains rejected; write an
 explicit cast when conversion is intended.
 
@@ -1675,11 +1712,86 @@ Game.Mode mode = Game.Mode.Play
 `Print(null)` flushes buffered output immediately and writes no characters or
 newline.
 
+### Output for services
+
+`Print` writes to standard output and `PrintErr` to standard error, one line
+per call:
+
+``` c++
+Print("listening on port " + (string)port)
+PrintErr("ledger unreachable")
+```
+
+- Each line is written whole, even when several threads print at once.
+- When standard output is a pipe or a file (a service manager, a container, a
+  log collector), every `Print` line is flushed as it is written, so it arrives
+  at once and is not lost if the program crashes. In a terminal, output stays
+  buffered, which is faster.
+- `PrintErr` takes text, a `char`, a number or a `bool`, and is never buffered.
+  Numbers are written as their text casts write them, so a float gives its
+  shortest exact form (`PrintErr(0.1)` writes `0.1`); `Print` writes six
+  significant digits.
+
+### Stopping a service
+
+`P.Stopping` also works in `Main`: it becomes true when the process is asked to
+stop, and in every task too. A server loop checks it once per tick and shuts
+down in its own time:
+
+``` c++
+Main()
+{
+    while !P.Stopping
+        Tick()               // finish the tick, then leave the loop
+    SaveEverything()
+    Print("stopped")
+}
+```
+
+- On Windows the request is Ctrl+C, Ctrl+Break, closing the console window,
+  logging off or shutting down. For the last three Windows allows only a few
+  seconds before it ends the process.
+- A second request ends the process at once, so a program stuck in a loop can
+  still be stopped.
+- The handler is installed the first time any code reads `P.Stopping`. A
+  program that never reads it keeps the default: Ctrl+C ends it.
+- On Linux the request is `SIGTERM` (what `systemctl stop`, `docker stop` and
+  `kill` send), `SIGINT` (Ctrl+C) or `SIGHUP` (the terminal closed). A signal
+  the program was started with ignored stays ignored, so a server started
+  with `nohup` keeps running when its terminal closes.
+- A `Sleep` that the request interrupts still sleeps its full time; check
+  `P.Stopping` after it.
+
+### Sleeping
+
+`Sleep(seconds)` pauses the calling thread for a number of seconds, given as
+any number: `Sleep(0.016)`, `Sleep(2)`. Zero or less returns at once.
+
+``` c++
+while !P.Stopping
+{
+    Tick()
+    Sleep(0.05)              // about 20 ticks a second
+}
+```
+
+- It never returns early. On Windows it sleeps in whole milliseconds, rounded
+  up, and the system timer usually makes it a little longer; on Linux it
+  sleeps to the nanosecond the system allows.
+- It stays in program order with output, files and `UtcNow`, so the
+  scheduler never moves work across it.
+- Like the calendar built-ins, it is a built-in only when no function of the
+  same name is visible.
+
 ## TCP networking
 
-On Windows, Duck provides `Net`, `TcpListener`, and `TcpConnection`. The compiler
-links the networking runtime automatically. Keep `duck_net.lib` beside `duckc.exe`
-when moving the toolchain.
+On Windows and Linux, Duck provides `Net`, `TcpListener`, and `TcpConnection`. The
+compiler links the networking runtime automatically. Keep `duck_net.lib` beside
+`duckc.exe` (Windows) or `libduck_net.a` beside `duckc` (Linux) when moving the
+toolchain. On Linux the program must link with lld (`clang -fuse-ld=lld`; the
+build tool does this), which reads the runtime's path from the object. A Linux
+program built from Windows links `linux-<cpu>/libduck_net.a` beside duckc
+instead ([Building for Linux](BuildTool/README.md#building-for-linux)).
 
 ```c++
 listener : Net.ListenTcp("127.0.0.1", 0)
@@ -1740,6 +1852,98 @@ an IPv6 `ScopeId`. Family zero indicates a parse failure. Use a destination
 of the same family as the bound socket. Call `Close()` to release the socket
 early, or let its owner go out of scope.
 
+A "port unreachable" report about an earlier send (a peer that has gone
+away) does not count as a receive error: the socket keeps receiving from
+every other peer. This matters for a server talking to many clients.
+
+For high-rate traffic such as game packets, the raw calls skip the copy
+through a dynamic array:
+
+```c++
+byte [1200] out
+byte [1500] into
+UdpEndpoint from()
+long ticks = 0
+socket.SendRaw(&out[0], 1200, peer)
+int n = socket.ReceiveRaw(&into[0], 1500, from, ticks)
+```
+
+`SendRaw(data, size, destination)` and `ReceiveRaw(data, capacity, sender,
+ticks)` return the same results as `SendTo` and `ReceiveFrom`. A negative
+size or a null pointer with a nonzero size gives -1. On success
+`ReceiveRaw` also sets `ticks` to the `Net.Ticks()` time it read the
+datagram. `Net.Ticks()` is a monotonic high-resolution clock (the
+performance counter on Windows); divide a difference by
+`Net.ClockFrequency()` for seconds. `SetBufferSizes(receiveBytes, sendBytes)`
+sets the kernel socket buffers; zero keeps a size unchanged.
+
+A server that sends many datagrams each tick (one snapshot per client) can
+queue them in a `UdpBatch` and send them with one call:
+
+```c++
+UdpBatch batch(64, 1400)      // once: 64 datagrams of up to 1400 bytes
+// every tick:
+for i : 0; i < clientCount; i++
+{
+    int size = WriteSnapshot(i, out)
+    batch.AddRaw(&out[0], size, clients[i])
+}
+int sent = socket.SendBatch(batch)
+batch.Clear()
+```
+
+`AddRaw(data, size, destination)` and `Add(bytes, destination)` copy the
+datagram into the batch, so the buffer is free again at once. They return
+false when the batch is full or the datagram is larger than a slot.
+`SendBatch(batch)` sends the queue in order: on Linux one `sendmmsg` system
+call per 64 datagrams, on Windows one `sendto` each, as Winsock has no batch
+send. It returns the number sent, and sent datagrams leave the batch. When the
+socket's send buffer fills, the rest stay queued for another call; `Clear()`
+drops them. A datagram whose destination fails (an invalid endpoint, an
+unreachable host) is dropped and counted in `Failed()` without stopping the
+others. `SendBatch` returns -1 when the socket is closed or failed before any
+datagram went out. `Count()` and `Capacity()` give the queued and the most
+datagrams. A batch allocates its slots once, at construction: `IsReady()` is
+false when the sizes were out of range (1 to 65536 slots of 1 to 65527 bytes,
+1 GiB in all).
+
+## Packet channels
+
+Callbacks run on the receive worker, beside the game thread. A game usually
+wants its datagrams on the game thread instead, read at a fixed point in the
+frame. A `NetChannel` does that without locks and without running any Duck code
+on the worker: the socket stores each datagram in a ring of fixed-size slots,
+and the game drains it.
+
+```c++
+socket : Net.BindUdp("0.0.0.0", 9000)
+NetChannel inbox(4096, 1400)        // 4096 slots of up to 1400 bytes
+socket.DeliverTo(inbox)
+
+// Once per frame, on the game thread:
+NetPacket packet
+while inbox.Next(packet)
+{
+    // packet.Data, packet.Size, packet.Sender, packet.Ticks (arrival time)
+}
+```
+
+- `NetChannel(slots, slotBytes)` takes 1 to 1048576 slots of 1 to 65536 bytes,
+  1 GiB in all; `IsReady()` is false if the sizes were out of range.
+- `Next(packet)` gives the oldest datagram, or false when there is none.
+  `packet.Data` points into the ring and stays valid until the next `Next`,
+  which hands the slot back; draining until false hands back every slot.
+- Neither side waits for the other. A datagram that finds the ring full is
+  dropped and counted in `Dropped()`; one larger than a slot is counted in
+  `Oversized()`. `Count()` and `Capacity()` give the fill.
+- There is one producer and one consumer. The producer is the socket after
+  `DeliverTo`, or Duck code calling `Push(data, size, sender, ticks)`, which is
+  refused while a socket feeds the channel. A channel takes one socket, and a
+  socket with `DeliverTo` has no `OnReceive` or `OnPacket`. Call `Next` from one
+  thread only.
+- The socket's worker keeps the ring alive, so the channel and the socket may
+  be dropped in either order.
+
 ## Networking callbacks
 
 Register a handler on a socket to start its standard-library receive worker.
@@ -1766,18 +1970,23 @@ socket.OnReceive(@ (NetReceiveEvent& packet) {
 | `connection.OnConnect(handler)` | `int status` | Once, with 1 on success or -1 on failure. Works when registered after the connection has completed. |
 | `listener.OnConnect(handler)` | `NetIncoming& incoming` | Once per accepted connection. Use `client :: incoming.Connection` to transfer ownership if the connection should outlive the handler. |
 | `connection.OnReceive(handler)` | `NetReceiveEvent& packet` | Each available TCP chunk. A final status of 0 means peer shutdown and -1 means failure. |
-| `socket.OnReceive(handler)` on UDP | `NetReceiveEvent& packet` | One datagram, including empty datagrams. `packet.Sender` holds its endpoint. A negative status ends delivery. |
+| `socket.OnReceive(handler)` on UDP | `NetReceiveEvent& packet` | One datagram, including empty datagrams. `packet.Sender` holds its endpoint and `packet.Ticks` the `Net.Ticks()` time it was read. A negative status ends delivery. |
+| `socket.OnPacket(handler)` on UDP | `NetPacket& packet` | One datagram, without copying it into a dynamic array. `packet.Data` points into the worker's buffer, `packet.Size` counts its bytes, and `packet.Sender` and `packet.Ticks` are as above. Use `packet.CopyTo(offset, destination, count)` to keep bytes; `Data` is only valid during the call. |
 
 `packet.Data` is a dynamic byte array and `packet.Status` gives the number of
 bytes on a successful receive. Callback arguments are valid for the duration of
 the call. Registration returns a boolean. A closed socket, null handler,
 duplicate registration, or failure to start the worker returns false.
+A UDP socket takes one of `OnReceive`, `OnPacket` or `DeliverTo` (below).
 A registered receive or accept handler owns that operation until close.
 Writes and UDP sends can still be made from another thread.
 
 `Net.ReceiveSettings()` returns a snapshot of the process-wide settings.
 `Net.SetReceiveSettings(settings)` applies both fields together and returns
-false for an invalid value. `SleepMs` controls the idle retry interval
+false for an invalid value. An idle worker on a connected TCP socket, a
+listener or a UDP socket sleeps until data arrives, so delivery doesn't
+wait for a retry. `SleepMs` is the retry interval for what can only be
+polled: a TCP connection still being looked up or established
 (default 5 ms, range 1 to 60000). `TcpChunkBytes` controls the largest TCP callback
 payload (default 4096, range 1 to 65536). Workers read the settings on their
 next iteration and drain available data before sleeping.
@@ -1825,6 +2034,374 @@ acceptance. Datagram delivery can be lost or reordered.
 `Close()` and owner destruction cancel subsequent callbacks. The active handler
 may close or release its own handle. Closing a session also closes its streams.
 Callback data is valid during the call.
+
+## Cryptography
+
+On Windows and Linux, the `Crypto` namespace provides what networked games
+need to protect their traffic: random keys, key exchange, encrypted packets,
+signed tokens and hashes. It is built on [Monocypher](https://monocypher.org)
+4.0.3 (CC0 or 2-clause BSD, vendored in `Standard/Crypto/vendor`), which is
+audited and runs in constant time on secrets. As with `Net`, the compiler links
+the Crypto runtime automatically into programs that use it; keep
+`duck_crypto.lib` (Windows) or `libduck_crypto.a` (Linux) beside duckc when
+moving the toolchain.
+
+```c++
+// The client makes a key pair and sends the public half.
+byte [32] secret
+byte [32] mine
+if !Crypto.Random(&secret[0], 32) { return }
+Crypto.PublicKey(&mine[0], &secret[0])
+
+// With the server's public key it gets one key per direction; the server
+// calls ServerSessionKeys and gets the same two the other way round.
+byte [32] receiveKey
+byte [32] sendKey
+if !Crypto.ClientSessionKeys(&receiveKey[0], &sendKey[0], &secret[0], &mine[0], &serverPublic[0]) { return }
+Crypto.Wipe(&secret[0], 32)
+
+// Seal what it sends, Open what it receives. A packet counter in the nonce
+// keeps every nonce new.
+byte [16] tag
+Crypto.Seal(&packet[0], size, &tag[0], &sendKey[0], &nonce[0], &header[0], 8)
+if !Crypto.Open(&reply[0], replySize, &replyTag[0], &receiveKey[0], &replyNonce[0], &replyHeader[0], 8) { return }
+```
+
+Every call takes pointers to memory the caller owns, like `SendRaw`. Keys,
+nonces, tags and signatures have fixed sizes, given as constants
+(`Crypto.KeyBytes` and so on); data comes with a byte count. A call returns
+false for a negative size or a null pointer with a nonzero size.
+
+| Call | What it does |
+|---|---|
+| `Random(data, size)` | Fills `size` bytes from the system's cryptographic source (`BCryptGenRandom`, `getrandom`). False if the system could not; do not use the bytes then. |
+| `PublicKey(public, secret)` | X25519: the 32-byte public key for a 32-byte random secret key. |
+| `ClientSessionKeys(receiveKey, sendKey, clientSecret, clientPublic, serverPublic)`, `ServerSessionKeys(receiveKey, sendKey, serverSecret, serverPublic, clientPublic)` | X25519 key exchange giving one 32-byte key per direction: the client's send key is the server's receive key and the reverse, so the two directions never share a nonce space. The same keys as libsodium's `crypto_kx`. False for a malicious public key. |
+| `SharedKey(shared, secret, theirPublic)` | X25519: the raw 32-byte secret both sides compute, for protocols of your own. False for a malicious public key. Hash it with both public keys before use; the session-key calls above do this for you. |
+| `DeriveKey(key, size, secret, secretSize, salt, saltSize, info, infoSize)` | HKDF-SHA-512 (RFC 5869): `size` bytes (1 to 16320) of key from a secret. `info` is a label, so keys for different uses made from one secret differ; `salt` may be null with 0. |
+| `Seal(data, size, tag, key, nonce, extra, extraSize)` | XChaCha20-Poly1305: encrypts in place and writes a 16-byte tag. `extra` (a packet header) is authenticated but stays readable. The 32-byte key and 24-byte nonce must never repeat together; a packet counter in the nonce is the usual way. |
+| `Open(data, size, tag, key, nonce, extra, extraSize)` | Checks the tag, then decrypts in place. False, with `data` unchanged, when anything was altered. |
+| `SigningKeys(signingKey, public, seed)` | Ed25519 (RFC 8032): a 64-byte signing key and its 32-byte public key from 32 random bytes. The seed is wiped. |
+| `Sign(signature, signingKey, data, size)` | Ed25519: a 64-byte signature. |
+| `Verify(signature, public, data, size)` | True only for a signature made over exactly these bytes with the matching signing key. |
+| `Hash(digest, digestSize, data, size)` | BLAKE2b, 1 to 64 bytes of digest (`Crypto.HashBytes`, 32, is a good default). |
+| `KeyedHash(digest, digestSize, key, keySize, data, size)` | BLAKE2b with a key of up to 64 bytes: a MAC, or a key derived from another secret. |
+| `Sha512(digest, data, size)`, `HmacSha512(mac, key, keySize, data, size)` | SHA-512 and HMAC-SHA-512 (64 bytes), for services that expect them. |
+| `PasswordHash(hash, hashSize, password, passwordSize, salt, saltSize, memoryKiB, passes)` | Argon2id (RFC 9106) for storing passwords: slow and memory-hungry on purpose. Use `Crypto.PasswordSaltBytes` (16) random bytes of salt per password, `PasswordHashBytes` (32) of hash, and the defaults `PasswordMemoryKiB` (64 MiB) and `PasswordPasses` (3), and store the salt and both settings beside the hash so you can raise them later. False if out of range (salt of 8 bytes or more, 8 KiB to 4 GiB, 1 to 1000 passes) or the memory is not available. |
+| `PasswordCheck(hash, hashSize, password, passwordSize, salt, saltSize, memoryKiB, passes)` | Hashes again with the stored salt and settings and compares in constant time. |
+| `RandomLong(value)`, `RandomBelow(limit, value)` | A random 64-bit `long`, or one from 0 to `limit - 1` without the bias of `%`, for session ids and the like. |
+| `Equal(a, b, size)` | Compares in time that depends only on `size`. Use it for tags, MACs and tokens. |
+| `Wipe(data, size)` | Overwrites secrets with zeros in a way the optimizer keeps. |
+
+`CryptoHash` computes BLAKE2b over data that arrives in pieces, giving the
+same digest as `Hash` or `KeyedHash` over the pieces joined:
+
+```c++
+CryptoHash state
+state.Start(32)                         // or StartKeyed(32, &key[0], 32)
+state.Add(&chunk[0], chunkBytes)        // as many times as needed
+state.Finish(&digest[0])                // ends it; Start begins the next
+```
+
+`Add` and `Finish` return false when no digest was started.
+
+Ed25519 signatures interoperate with other languages' Ed25519 (libsodium,
+Go's `crypto/ed25519`, Python's `cryptography`), so a service written in one
+of them can verify tokens a Duck server signs, and the reverse. The browser
+target has no `Crypto` yet; duckc reports an error there.
+
+## Databases
+
+On Windows and Linux, the `DB` namespace connects to SQLite or Postgres. The
+connection string names the database, and every statement is written in MySQL
+syntax: duckc's DB runtime translates it for the database it runs on, so the
+same queries work on both. SQLite is built in. Postgres needs the libpq client
+library on the machine, which the runtime loads when a program first connects
+(`libpq.dll` on Windows, `libpq.so.5` on Linux; set `DUCK_LIBPQ` to use
+another file). duckc links the runtime into programs that use `DB`.
+
+```c++
+db :: DB.Open("sqlite:game.db")          // or "postgres://user:pass@host/game"
+if !db.IsOpen()
+{
+    Print(db.Error())
+    return
+}
+db.Migrate("Schema")                     // runs Schema/001_players.sql and so on, once each
+
+add :: db.Prepare(SQL"INSERT INTO players (name, gold) VALUES (?, ?) ON DUPLICATE KEY UPDATE gold = gold + VALUES(gold)")
+add.AddText("ann")
+add.AddLong(10)
+if add.Execute() < 0
+    Print(db.Error())
+
+top :: db.Prepare(SQL"SELECT name, gold FROM players
+    WHERE gold > ?
+    ORDER BY gold DESC LIMIT 10")
+top.AddLong(5)
+rows :: top.Query()
+while rows.Next()
+{
+    Print(rows.GetText(0))
+    Print(rows.GetLong(1))
+}
+if rows.Failed()
+    Print(rows.Error())
+
+moved : db.Transaction(@ bool()
+{
+    if db.Execute("UPDATE players SET gold = gold - 5 WHERE name = 'ann'") != 1
+        return false                     // rolls back
+    return db.Execute("UPDATE players SET gold = gold + 5 WHERE name = 'bob'") == 1
+})
+```
+
+| Call | Result |
+| --- | --- |
+| `DB.Open(url)` | A `DbConnection*`, always: check `IsOpen()`. `sqlite:path` (a file, made when missing), `sqlite::memory:`, or `postgres://...` (any libpq URI). |
+| `db.Execute(sql)` | Runs one statement or several separated by `;`, without parameters. The rows they changed, or -1. |
+| `db.Query(sql)` | A `DbRows*` for the last statement's rows. |
+| `db.Prepare(sql)` | A `DbStatement*` for SQL with `?` parameters. `IsReady()` is false when the SQL does not translate or the database refuses it, so a mistake shows before the first run. |
+| `statement.AddLong`, `AddDouble`, `AddBool`, `AddText` (`name`), `AddString` (`string`), `AddBytes(data, size)`, `AddDateTime`, `AddNull` | One value per `?`, in order. |
+| `statement.Execute()`, `statement.Query()` | Run with the values added since the last run, then clear them. |
+| `rows.Next()` | Moves to the next row; false at the end or on failure. |
+| `rows.GetLong`, `GetInt`, `GetDouble`, `GetBool`, `GetText` (`name`), `GetString`, `GetBytes(column, data, size)`, `GetDateTime(column, value)`, `IsNull`, `Columns()` | Columns count from 0. NULL reads as 0, false or "". `GetBytes` returns the column's length, which is more than `size` when the buffer was too small. |
+| `rows.Failed()`, `LastError()`, `Error()` | Whether and why the query failed. |
+| `db.Transaction(work)` | Runs `func bool()` in a transaction: commits when it returns true, rolls back when false, and runs it again (up to 5 times) when the database asks for a retry. Inside another transaction it becomes a savepoint. True when it committed. |
+| `db.Migrate(folder)` | Runs the folder's `.sql` files whose names start with a version number, in version order, each once and in its own transaction; table `duck_migrations` records them. |
+| `db.LastError()`, `Error()`, `ErrorCode()`, `ErrorLine()`, `ErrorColumn()` | The last call's failure: a `DbError`, the message, the database's own code (an SQLite result code or a Postgres SQLSTATE), and for a translation error its line and column in the SQL. |
+
+Write queries as `SQL"..."` literals. duckc translates each one for every
+database while it compiles, so a query that would be refused is a compile
+error at its place in the literal, before the program ever runs:
+
+```text
+server.dk:12:48: error: SQL: UPDATE and DELETE cannot use LIMIT: select the rows' keys in a WHERE clause
+   12 |     db.Execute(SQL"UPDATE players SET gold = 0 LIMIT 1")
+      |                                                ^~~~~
+```
+
+An `SQL"..."` literal is ordinary text otherwise, so it goes wherever text
+does. It may span lines. Its escapes are Duck's, so SQL's own backslash, as in
+`LIKE 'a\\_%'` for SQL's `'a\_%'`, is written twice. Text built at run time is checked when
+it runs instead, and the schema (which table has which unique key) is only
+known then too. `SQL` followed by anything but `"` is an ordinary name.
+
+`DbError` is `None`, `Retry` (a deadlock, serialization failure or busy
+database: running the transaction again usually works), `Duplicate`,
+`ForeignKey`, `NotNull`, `Check`, `Connection`, `Syntax` or `Other`, the same
+on both databases. SQL never includes values directly: use `?`.
+
+The dialect is MySQL's with a few rules both databases can keep: names are
+case-insensitive, text compares case-sensitively, `/` divides exactly,
+`DATETIME` holds UTC with milliseconds, and a condition must be a comparison
+(`x <> 0`, not `x`). Anything that cannot run the same way everywhere is
+refused with its line and column. [Standard/DB/README.md](Standard/DB/README.md)
+lists what is translated and what is refused. A connection serializes its
+calls, so tasks may share one; the browser target has no `DB`.
+
+## HTTP
+
+`Http` makes HTTP and HTTPS requests. A request runs on a worker thread, so
+starting one never blocks: check `Done()` each frame, or `Wait()` where
+blocking is fine, as in a server or a tool.
+
+```c++
+login :: Http.Post("https://login.example.com/session", body, "application/json")
+// each frame:
+if login.Done()
+{
+    if login.Status() == 200
+        token : login.Response()
+    else if !login.Succeeded()
+        Print(login.Error())        // no response at all: login.LastError() says why
+}
+```
+
+`Http.Get(url)` and `Http.Post(url, body, contentType)` start at once.
+`Http.Request(method, url)` gives one to build first:
+
+```c++
+put :: Http.Request("PUT", url)
+put.Header("Authorization", "Bearer " + token)
+put.Text(json, "application/json")  // or Bytes(data, size, contentType)
+put.Timeout(5000)                   // the whole request, in ms; 30000 unless set
+put.MaxSize(1048576)                // the largest response body; 64 MB unless set
+put.Start()
+```
+
+| Response | |
+| --- | --- |
+| `Done()`, `Wait()`, `WaitFor(ms)` | Whether it finished; block until it does, or for at most `ms` (true when done). `Wait` starts a request not yet started. |
+| `Succeeded()`, `Status()` | A response arrived, and its HTTP status. A 404 or 500 is still a response. |
+| `LastError()`, `Error()` | Why there is no response, as an `HttpError` (`None`, `BadUrl`, `Connect`, `Tls`, `Timeout`, `TooLarge`, `Canceled`, `Unavailable`, `Other`), and the system's explanation. |
+| `Response()`, `Length()`, `CopyResponse(data, size)` | The body as text, its size, or its bytes copied out. |
+| `ResponseHeader(key)` | A header's value, ignoring case; `""` when missing. |
+| `Cancel()` | Stops it, with `Canceled`. Dropping a running request does too. |
+
+Certificates are always checked against the system's authorities.
+`request.Trust("ca.pem")` accepts only certificates signed by one in that PEM
+file instead: for a development server or a private service. Such a request
+does not follow redirects; others follow up to 10, and compressed responses
+arrive decoded.
+
+Windows uses WinHTTP, part of the system. Linux uses libcurl, loaded when the
+first request runs (`apt install libcurl4`; `DUCK_LIBCURL` names another
+file), so a program that never makes a request does not need it; without it a
+request fails with `Unavailable`. At most 16 requests run at once, and more
+wait their turn.
+
+### Http in a browser
+
+On `wasm64` the same `Http` requests run over the browser's `fetch` (and
+Node's, outside a browser), so a game's login code is the same in every
+build. The browser makes some of the choices native code makes:
+
+- It decides which certificates it trusts: `Trust(file)` returns false.
+- Redirects are followed, and compressed responses arrive decoded.
+- A request to another origin succeeds only when that server allows the page
+  through CORS (`Access-Control-Allow-Origin`). Otherwise it fails with
+  `Connect`, and the browser does not say why, so its message mentions CORS.
+  `ResponseHeader` reads only the headers the server exposes
+  (`Access-Control-Expose-Headers`), besides the usual ones such as
+  `Content-Type`.
+- The browser chooses some headers itself, and drops some you add, such as
+  `Host` and `Cookie`.
+- `Done()` works in every build, so poll it each frame. `Wait()` and
+  `WaitFor(ms)` block only in a build linked with `-sJSPI` (or Asyncify),
+  where they suspend Duck code while the page goes on; without either they
+  cannot block the page and return at once.
+
+`Http.Serve` and `Http.ServeHttps` give a server that is not listening, since
+a page cannot accept connections. `Error()` says why.
+
+### Serving HTTP
+
+`Http.ServeHttps(address, port, certificate, key)` starts an HTTPS server, and
+`Http.Serve(address, port)` a plain HTTP one. Both speak HTTP/1.1 and HTTP/2.
+A thread of its own accepts connections and reads requests, so the program
+takes whole requests when it is ready, and a game or service loop never blocks
+on a slow client:
+
+```c++
+server :: Http.ServeHttps("0.0.0.0", 443, "fullchain.pem", "privkey.pem")
+if !server.IsListening()
+    Print(server.Error())
+while server.Wait(1000)                     // or server.Waiting() each frame
+{
+    request :: server.Next()
+    if request.Method() == "GET" && request.Path() == "/status"
+        request.Reply(200, "{\"ok\": true}", "application/json")
+    else
+        request.Reply(404, "no such page", "text/plain")
+}
+```
+
+| Request | |
+| --- | --- |
+| `Method()`, `Path()`, `Target()` | `"POST"`; the path, %-decoded; path and query as sent. |
+| `Protocol()` | `"HTTP/1.1"`, `"HTTP/1.0"` or `"HTTP/2"`. |
+| `Query(key)`, `HasQuery(key)` | A query value, %-decoded (`+` is a space); `""` when missing. |
+| `Header(key)` | A request header, ignoring case. |
+| `Body()`, `Length()`, `CopyBody(data, size)` | The body as text, its size, or its bytes. Chunked bodies arrive whole. |
+| `Address()` | The client's IP; behind a proxy, read `Header("X-Forwarded-For")`. |
+| `ReplyHeader(key, value)`, `Reply(status, body, type)`, `ReplyBytes(...)` | Answer once; headers first. A line break in a header is refused. |
+
+A request can be answered later: keep it in an owning field and `Reply` once
+the database answers. One dropped without a reply gets a 500, so no client
+waits forever. HTTP/1.1 answers the requests on one connection in order;
+HTTP/2 answers each as soon as it is replied to.
+
+The server is strict, because it faces the internet. It refuses malformed
+requests (400), bodies over `MaxBody(bytes)` (413, 1 MiB at first), headers
+over 16 KiB (431), a `Content-Length` together with chunked encoding, and
+requests that take longer than the request timeout to arrive (408).
+`Timeouts(request, idle)` sets that timeout and how long an idle keep-alive
+connection stays open, in milliseconds (30000 and 60000 at first). It holds at
+most 1024 connections, and more wait to be accepted. An HTTP/2 connection
+takes at most 100 requests at once, and one that floods the server with
+resets or control frames is closed.
+
+**HTTPS.** The certificate file is a PEM chain with the server's own
+certificate first, and the key a PEM private key (PKCS#8, `BEGIN PRIVATE KEY`:
+`openssl pkey -in key.pem -out key8.pem` converts others), such as Let's
+Encrypt's `fullchain.pem` and `privkey.pem`. A certificate that cannot be used
+leaves the server not listening, and `Error()` says why. Renewing is outside
+Duck: after certbot or another ACME client renews, `server.Certificate(chain,
+key)` loads the new files for new connections without a restart. HTTP/2 is
+chosen through ALPN when the client offers it.
+
+Windows uses SChannel, part of the system: TLS 1.2, and TLS 1.3 where Windows
+offers it for servers (Windows 11 and Server 2022). SChannel reads keys only
+from a key store, so the key is stored there, under a name of its own, while
+the certificate is loaded. Linux uses OpenSSL, loaded when the first
+certificate is (`apt install libssl3`; `DUCK_LIBSSL` names another file): TLS
+1.2 and 1.3. TLS 1.0 and 1.1 are refused.
+
+A plain server takes HTTP/2 from a client that starts with it (prior
+knowledge), as a proxy such as Caddy can be told to use. HTTP/3 (QUIC) is not
+offered yet; to give clients HTTP/3, put Caddy in front.
+
+`Stop()`, or dropping the server, finishes writing replies already given (for
+up to two seconds) and closes every connection.
+
+## JSON
+
+`Json.Parse(text)` reads JSON, and `[]` walks it: `doc["player"]["gold"]`,
+`items[0]`. A value becomes a Duck value through the method named after its
+type: `Long()`, `Int()`, `Double()`, `Bool()`, `Name()` and `String()`.
+
+```c++
+doc :: Json.Parse(reply.Response())
+if doc.Failed()
+    Print(doc.Error())               // "expected , or }" at doc.ErrorLine(), doc.ErrorColumn()
+
+player : doc["player"]
+gold : player["gold"].Long()
+title : player["name"].Name()
+items : player["items"]
+for i : 0; i < items.Count(); i++
+    Print(items[i]["id"].Long())
+```
+
+- A missing key, an index out of range, or a value of another kind reads as
+  the type's default (0, `false`, `""`), so a chain never traps.
+  `Has("key")`, `Exists()`, `IsNull()` and `Kind()` (a `JsonKind`: `Missing`,
+  `Null`, `Bool`, `Number`, `String`, `Array`, `Object`) tell a missing value
+  from a zero.
+- `Long()` and `Int()` give whole numbers that fit, and 0 for anything else,
+  `2.5` included; `Double()` gives any number.
+- `Count()` is an array's length or an object's number of members. On an
+  object, `KeyAt(i)` and `[i]` give its members in the order written. When a
+  key repeats, the last one wins.
+- Values copy freely. One that outlives its document reads as `Missing`.
+- Parsing is strict (RFC 8259): no comments, no trailing commas, valid UTF-8,
+  at most 512 levels deep. The error's column counts characters.
+
+`JsonWriter` builds JSON and writes the quotes and escapes itself:
+
+```c++
+JsonWriter w
+w.Object()
+w.Key("player")
+w.Name(playerName)
+w.Key("gold")
+w.Long(gold)
+w.Key("items")
+w.Array()
+w.Long(7)
+w.End()
+w.End()
+body : w.Result()                    // {"player":"Ann","gold":1500,"items":[7]}
+```
+
+Values are `Name`, `String`, `Long`, `Int`, `Double`, `Bool` and `Null`. A
+mistake, such as a value in an object without a `Key`, a missing `End`, or a
+NaN, makes `Failed()` true, and `Result()` is `""` until the JSON is one
+complete value, so broken JSON never goes out. `Clear()` starts over.
+
+`Json` works the same on Windows, Linux and `wasm64`. For the browser,
+`duck build` has emcc compile Json's C side when it links.
 
 ## Files in Duck
 `file` is a built-in type for reading and writing files on disk. A file starts closed, cannot be copied, and closes itself when it goes away, so `Close()` is only needed to finish early.
@@ -1885,6 +2462,53 @@ p.Age = 25
 Print(p.Age)     // prints 25 
 ``` 
 
+## Indexing your own containers in Duck
+
+A container says what `x[key]` gives with a `[]` declaration: a result type,
+the key's type and name in brackets, and a body. It may declare one for each
+key type, so the same container can be read by text and by number:
+
+```c++
+Inventory
+{
+    -name, int pair Counts
+    -int [8] Slots
+
+    int [name item]
+    {
+        return ?Counts[item]
+    }
+
+    int [int slot]
+    {
+        return ?Slots[slot]
+    }
+
+    Add(name item, int count, int slot)
+    {
+        Counts += item : count
+        Slots[slot] = count
+    }
+}
+
+Inventory bag
+bag.Add("arrows", 30, 2)
+Print(bag["arrows"])  // 30: calls the [name] declaration
+Print(bag[2])         // 30: calls the [int] one
+Print(bag[99])        // 0
+```
+
+- The key picks the declaration by its type. A text literal fits a `name` or
+  `string` key, and an integer literal an `int` or `long` one. Otherwise the
+  usual conversions apply, so a `long` does not narrow to an `int` key.
+- Results chain like method calls: `doc["player"]["items"][0]`.
+- `?x[key]` skips the read when `x` is a null reference, giving the result
+  type's default, as `?p.Foo()` does.
+- Declarations are inherited like methods, and a `-` in front makes one
+  protected.
+- `[]` only reads for now: `x[key] = value` is an error. The key is passed by
+  value.
+
 ## Bitwise and shift operators in Duck
 Similar to c++ or C#, Duck is using standard ~, <<, >>, &, |, and ^ symbols for work with bits.
 The bootstrap implements these operators for integers, together with `&=`,
@@ -1929,6 +2553,21 @@ All operands take one common type and the result has that type, so
 that need a fraction turn integer operands into double, or into float when the
 result is assigned to a float. `Round` rounds halves away from zero, and integer
 `Abs` wraps on the most negative value like other integer arithmetic.
+
+On float, the functions from `Cbrt` to `Tanh` in the table, plus `Pow`, `Atan2`
+and `Hypot`, are deterministic: Duck compiles its own code for them from plain
+IEEE arithmetic, so every platform, every optimization level and compile-time
+evaluation give the same bits (tested on Windows, Linux x86-64 and AArch64,
+and wasm64 in Node). A multiplayer simulation can call them on
+machines that must agree. The built-in vector, quaternion, rotation and
+matrix methods (`Length`, `Normalize`, `FromEuler`, `Rotate`, `Slerp`,
+`ToEuler`, `Inverse` and the rest) are deterministic too: they use only
+`+ - * /` in a fixed order, `Sqrt` and these float functions. They are at most 1 ulp from the correctly rounded
+result. `Sin`, `Cos` and `Tan` are that accurate for magnitudes below 2^20; up to
+2^30 they are still deterministic but less accurate, and beyond that, or for
+infinity, they give NaN. `Sqrt`, `Floor`, `Ceil`, `Round`, `Trunc` and `Mod` are
+exact by nature. On double, the functions call the platform's math library,
+which is fast and accurate but may differ in the last bit between systems.
 
 A vector is any container whose fields are exactly
 `X`, `Y` and optionally `Z` and `W`, all float or all double. `Cross` needs all
@@ -2166,7 +2805,7 @@ Main()
 }
 ```
 
-When the handle goes away, at the end of its scope, with its container, or when another task is assigned over it, the task is asked to stop and then waited for. Tasks still running when the program ends, including those held in static fields and those started without keeping the handle, are stopped and waited for then. Stopping is a request: the body must check `P.Stopping`.
+When the handle goes away, at the end of its scope, with its container, or when another task is assigned over it, the task is asked to stop and then waited for. Tasks still running when the program ends, including those held in static fields and those started without keeping the handle, are stopped and waited for then. Stopping is a request: the body must check `P.Stopping`. When the process itself is asked to stop, `P.Stopping` is true in every task as well (see [Stopping a service](#stopping-a-service)).
 
 A task can outlive the code that started it, so its body cannot use that code's locals, parameters, or `this`. It works through static fields. A static field a task shares with other code needs `${ }` around every access to it, in the task and outside it, and the compiler reports one that does not; a static only the task uses needs nothing. See [the runnable task example](Examples/Concurrency/12_Tasks.dk) and [the compiler's rules](Compiler/README.md#tasks).
 

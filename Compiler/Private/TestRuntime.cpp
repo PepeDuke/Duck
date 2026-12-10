@@ -27,7 +27,7 @@ std::string constant(const std::string &symbol, const std::string &value) {
 // bad usage or filters that select nothing. A trapping test ends the process
 // with the platform's own status; its RUN line is already flushed.
 std::string testRunnerIR(const std::vector<std::pair<std::string, std::string>> &tests,
-                         const std::set<std::string> &nativeSymbols) {
+                         const std::set<std::string> &nativeSymbols, Target target) {
   std::string ir;
   const std::pair<const char *, const char *> imports[] = {{"strcmp", "declare i32 @strcmp(ptr, ptr)\n"},
                                                            {"strstr", "declare ptr @strstr(ptr, ptr)\n"}};
@@ -35,8 +35,8 @@ std::string testRunnerIR(const std::vector<std::pair<std::string, std::string>> 
   for (const auto &[symbol, declaration] : imports)
     if (!nativeSymbols.count(symbol)) ir += declaration;
 
-  // The compiler emits for its own host, so the host picks the clock.
-#ifdef _WIN32
+  // Windows reads the performance counter, other systems the monotonic clock.
+  if (target == Target::Windows) {
   const std::pair<const char *, const char *> clocks[] = {
       {"QueryPerformanceCounter", "declare i32 @QueryPerformanceCounter(ptr)\n"},
       {"QueryPerformanceFrequency", "declare i32 @QueryPerformanceFrequency(ptr)\n"}};
@@ -62,7 +62,7 @@ entry:
   ret i64 %nanos
 }
 )IR";
-#else
+} else {
 
   if (!nativeSymbols.count("clock_gettime")) ir += "declare i32 @clock_gettime(i32, ptr)\n";
 
@@ -80,7 +80,7 @@ entry:
   ret i64 %nanos
 }
 )IR";
-#endif
+}
   ir += "@duck$test.failed = internal global i1 false\n";
   ir += constant("@duck$test.case", "--case");
   ir += constant("@duck$test.list", "--list");

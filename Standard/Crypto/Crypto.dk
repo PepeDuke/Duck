@@ -1,0 +1,236 @@
+DuckCryptoNative
+#{
+    extern "C" int Random(byte* data, int size) = "duck_crypto_random"
+    extern "C" int Equal(byte* a, byte* b, int size) = "duck_crypto_equal"
+    extern "C" void Wipe(byte* data, int size) = "duck_crypto_wipe"
+    extern "C" int PublicKey(byte* publicKey, byte* secretKey) = "duck_crypto_public_key"
+    extern "C" int SharedKey(byte* shared, byte* secretKey, byte* theirPublicKey) = "duck_crypto_shared_key"
+    extern "C" int Seal(byte* data, int size, byte* tag, byte* key, byte* nonce, byte* extra, int extraSize) = "duck_crypto_seal"
+    extern "C" int Open(byte* data, int size, byte* tag, byte* key, byte* nonce, byte* extra, int extraSize) = "duck_crypto_open"
+    extern "C" int Hash(byte* digest, int digestSize, byte* key, int keySize, byte* data, int size) = "duck_crypto_hash"
+    extern "C" int Sha512(byte* digest, byte* data, int size) = "duck_crypto_sha512"
+    extern "C" int HmacSha512(byte* mac, byte* key, int keySize, byte* data, int size) = "duck_crypto_hmac_sha512"
+    extern "C" int SigningKeys(byte* signingKey, byte* publicKey, byte* seed) = "duck_crypto_signing_keys"
+    extern "C" int Sign(byte* signature, byte* signingKey, byte* data, int size) = "duck_crypto_sign"
+    extern "C" int Verify(byte* signature, byte* publicKey, byte* data, int size) = "duck_crypto_verify"
+    extern "C" int RandomLong(long& value) = "duck_crypto_random_long"
+    extern "C" int RandomBelow(long limit, long& value) = "duck_crypto_random_below"
+    extern "C" int ClientSessionKeys(byte* receiveKey, byte* sendKey, byte* clientSecret, byte* clientPublic, byte* serverPublic) = "duck_crypto_client_session_keys"
+    extern "C" int ServerSessionKeys(byte* receiveKey, byte* sendKey, byte* serverSecret, byte* serverPublic, byte* clientPublic) = "duck_crypto_server_session_keys"
+    extern "C" int DeriveKey(byte* key, int size, byte* secret, int secretSize, byte* salt, int saltSize, byte* info, int infoSize) = "duck_crypto_derive_key"
+    extern "C" void* HashCreate() = "duck_crypto_hash_create"
+    extern "C" void HashRelease(void* hash) = "duck_crypto_hash_release"
+    extern "C" int HashStart(void* hash, int digestSize, byte* key, int keySize) = "duck_crypto_hash_start"
+    extern "C" int HashAdd(void* hash, byte* data, int size) = "duck_crypto_hash_add"
+    extern "C" int HashFinish(void* hash, byte* digest) = "duck_crypto_hash_finish"
+    extern "C" int PasswordHash(byte* hash, int hashSize, byte* password, int passwordSize, byte* salt, int saltSize, int memoryKiB, int passes) = "duck_crypto_password_hash"
+    extern "C" int PasswordCheck(byte* hash, int hashSize, byte* password, int passwordSize, byte* salt, int saltSize, int memoryKiB, int passes) = "duck_crypto_password_check"
+}
+
+// Cryptography for networked games, on Monocypher. Every call takes pointers
+// to memory the caller owns, like UdpSocket.SendRaw: keys, nonces, tags and
+// signatures are fixed sizes (the constants below), data has a byte count.
+// Calls return false for a negative size or a null pointer with a nonzero
+// size; Open and Verify also return false when the check fails.
+Crypto
+#{
+    #int KeyBytes = 32           // X25519 secret, public and shared keys; Seal/Open keys
+    #int NonceBytes = 24         // Seal/Open nonce: never reuse one with the same key
+    #int TagBytes = 16           // Seal/Open authentication tag
+    #int SigningKeyBytes = 64    // Ed25519 signing key (keep secret)
+    #int SignatureBytes = 64     // Ed25519 signature
+    #int Sha512Bytes = 64        // Sha512 digest and HmacSha512 result
+    #int HashBytes = 32          // a good default Hash digest size (1 to 64 allowed)
+    #int PasswordSaltBytes = 16  // PasswordHash salt: random, stored beside the hash
+    #int PasswordHashBytes = 32  // PasswordHash result
+    #int PasswordMemoryKiB = 65536   // PasswordHash default memory: 64 MiB
+    #int PasswordPasses = 3          // PasswordHash default passes over that memory
+
+    // Fills size bytes from the system's cryptographic random source.
+    // False if the system could not supply them: do not use the buffer then.
+    bool Random(byte* data, int size)
+    {
+        return DuckCryptoNative.Random(data, size) != 0
+    }
+
+    // Compares size bytes in constant time. Use it for tags, MACs and tokens,
+    // where == would reveal how many leading bytes matched.
+    bool Equal(byte* a, byte* b, int size)
+    {
+        return DuckCryptoNative.Equal(a, b, size) != 0
+    }
+
+    // Overwrites size bytes with zeros in a way the optimizer keeps. Wipe
+    // secret keys once they are no longer needed.
+    Wipe(byte* data, int size)
+    {
+        DuckCryptoNative.Wipe(data, size)
+    }
+
+    // X25519: the public key (32 bytes) for a secret key (32 random bytes).
+    bool PublicKey(byte* publicKey, byte* secretKey)
+    {
+        return DuckCryptoNative.PublicKey(publicKey, secretKey) != 0
+    }
+
+    // X25519: the 32-byte secret both sides compute from their own secret key
+    // and the other's public key. False when their key is malicious (the
+    // result would be zero). The result is raw: hash it with both public keys
+    // (Hash with a key, or Sha512) to make the session keys.
+    bool SharedKey(byte* shared, byte* secretKey, byte* theirPublicKey)
+    {
+        return DuckCryptoNative.SharedKey(shared, secretKey, theirPublicKey) != 0
+    }
+
+    // XChaCha20-Poly1305: encrypts size bytes at data in place and writes
+    // the 16-byte tag. extra (extraSize bytes, may be null with 0) is
+    // authenticated but stays readable, for a packet header.
+    bool Seal(byte* data, int size, byte* tag, byte* key, byte* nonce, byte* extra, int extraSize)
+    {
+        return DuckCryptoNative.Seal(data, size, tag, key, nonce, extra, extraSize) != 0
+    }
+
+    // Checks the tag and decrypts in place. False, with data left as it was,
+    // when the data, tag or extra bytes were changed or the key or nonce
+    // differ.
+    bool Open(byte* data, int size, byte* tag, byte* key, byte* nonce, byte* extra, int extraSize)
+    {
+        return DuckCryptoNative.Open(data, size, tag, key, nonce, extra, extraSize) != 0
+    }
+
+    // BLAKE2b: a digestSize-byte digest (1 to 64) of size bytes at data.
+    bool Hash(byte* digest, int digestSize, byte* data, int size)
+    {
+        return DuckCryptoNative.Hash(digest, digestSize, null, 0, data, size) != 0
+    }
+
+    // BLAKE2b keyed with keySize bytes (0 to 64): a MAC, or a key derived
+    // from another secret.
+    bool KeyedHash(byte* digest, int digestSize, byte* key, int keySize, byte* data, int size)
+    {
+        return DuckCryptoNative.Hash(digest, digestSize, key, keySize, data, size) != 0
+    }
+
+    // SHA-512 (64 bytes), for services that expect it.
+    bool Sha512(byte* digest, byte* data, int size)
+    {
+        return DuckCryptoNative.Sha512(digest, data, size) != 0
+    }
+
+    // HMAC-SHA-512 (64 bytes) with a key of keySize bytes.
+    bool HmacSha512(byte* mac, byte* key, int keySize, byte* data, int size)
+    {
+        return DuckCryptoNative.HmacSha512(mac, key, keySize, data, size) != 0
+    }
+
+    // Ed25519 (RFC 8032): a 64-byte signing key and its 32-byte public key
+    // from 32 random bytes in seed. The seed is wiped.
+    bool SigningKeys(byte* signingKey, byte* publicKey, byte* seed)
+    {
+        return DuckCryptoNative.SigningKeys(signingKey, publicKey, seed) != 0
+    }
+
+    // Ed25519: the 64-byte signature of size bytes at data.
+    bool Sign(byte* signature, byte* signingKey, byte* data, int size)
+    {
+        return DuckCryptoNative.Sign(signature, signingKey, data, size) != 0
+    }
+
+    // Ed25519: true only when signature was made over exactly these bytes
+    // with the signing key that belongs to publicKey.
+    bool Verify(byte* signature, byte* publicKey, byte* data, int size)
+    {
+        return DuckCryptoNative.Verify(signature, publicKey, data, size) != 0
+    }
+
+    // A uniformly random 64-bit value, for session ids and the like. False
+    // if the system's random source failed.
+    bool RandomLong(long& value)
+    {
+        return DuckCryptoNative.RandomLong(value) != 0
+    }
+
+    // A uniformly random value from 0 to limit - 1, without the bias of
+    // RandomLong % limit. False if limit is not positive.
+    bool RandomBelow(long limit, long& value)
+    {
+        return DuckCryptoNative.RandomBelow(limit, value) != 0
+    }
+
+    // Session keys for the client: one 32-byte key to Open what the server
+    // sends, one to Seal what it sends, from the client's X25519 key pair and
+    // the server's public key. The server's ServerSessionKeys gives the same
+    // two keys the other way round. Compatible with libsodium's crypto_kx.
+    // False when the server's key is malicious.
+    bool ClientSessionKeys(byte* receiveKey, byte* sendKey, byte* clientSecret, byte* clientPublic, byte* serverPublic)
+    {
+        return DuckCryptoNative.ClientSessionKeys(receiveKey, sendKey, clientSecret, clientPublic, serverPublic) != 0
+    }
+
+    // Session keys for the server, from its key pair and the client's public
+    // key: receiveKey opens what the client sends, sendKey seals replies.
+    bool ServerSessionKeys(byte* receiveKey, byte* sendKey, byte* serverSecret, byte* serverPublic, byte* clientPublic)
+    {
+        return DuckCryptoNative.ServerSessionKeys(receiveKey, sendKey, serverSecret, serverPublic, clientPublic) != 0
+    }
+
+    // HKDF-SHA-512 (RFC 5869): size bytes (1 to 16320) of key from a secret.
+    // salt may be null with 0; info is a label, so keys for different uses
+    // made from one secret differ.
+    bool DeriveKey(byte* key, int size, byte* secret, int secretSize, byte* salt, int saltSize, byte* info, int infoSize)
+    {
+        return DuckCryptoNative.DeriveKey(key, size, secret, secretSize, salt, saltSize, info, infoSize) != 0
+    }
+
+    // Argon2id (RFC 9106): hashSize bytes (4 to 1024) for storing a password.
+    // Use PasswordSaltBytes random bytes of salt per password, and store the
+    // salt and both settings with the hash. Slow and memory-hungry on
+    // purpose: memoryKiB KiB (8 to 4 GiB) and passes (1 to 1000). False if
+    // out of range or the memory is not available.
+    bool PasswordHash(byte* hash, int hashSize, byte* password, int passwordSize, byte* salt, int saltSize, int memoryKiB, int passes)
+    {
+        return DuckCryptoNative.PasswordHash(hash, hashSize, password, passwordSize, salt, saltSize, memoryKiB, passes) != 0
+    }
+
+    // True when password, hashed with the stored salt and settings, gives
+    // the stored hash. Compares in constant time.
+    bool PasswordCheck(byte* hash, int hashSize, byte* password, int passwordSize, byte* salt, int saltSize, int memoryKiB, int passes)
+    {
+        return DuckCryptoNative.PasswordCheck(hash, hashSize, password, passwordSize, salt, saltSize, memoryKiB, passes) != 0
+    }
+}
+
+// BLAKE2b over data that arrives in pieces: Start, Add each piece, Finish.
+// Gives the same digest as Crypto.Hash (or KeyedHash) over the pieces joined.
+// Reuse one for many digests: Finish ends a digest, Start begins the next.
+CryptoHash
+{
+    void* Handle
+
+    CryptoHash() { Handle = DuckCryptoNative.HashCreate() }
+    ~CryptoHash() { DuckCryptoNative.HashRelease(Handle) }
+
+    // Begins a digest of digestSize bytes (1 to 64).
+    bool Start(int digestSize)
+    {
+        return DuckCryptoNative.HashStart(Handle, digestSize, null, 0) != 0
+    }
+
+    // Begins a keyed digest (a MAC), with a key of up to 64 bytes.
+    bool StartKeyed(int digestSize, byte* key, int keySize)
+    {
+        return DuckCryptoNative.HashStart(Handle, digestSize, key, keySize) != 0
+    }
+
+    // False before Start or after Finish.
+    bool Add(byte* data, int size)
+    {
+        return DuckCryptoNative.HashAdd(Handle, data, size) != 0
+    }
+
+    // Writes the digest and ends it. False when no digest was started.
+    bool Finish(byte* digest)
+    {
+        return DuckCryptoNative.HashFinish(Handle, digest) != 0
+    }
+}

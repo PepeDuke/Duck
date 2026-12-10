@@ -1,0 +1,488 @@
+DuckHttpNative
+#{
+    extern "C" void* Create(name method, long methodSize, name url, long urlSize) = "duck_http_create"
+    extern "C" int AddHeader(void* request, name key, long keySize, name value, long valueSize) = "duck_http_add_header"
+    extern "C" int SetBody(void* request, byte* data, long size) = "duck_http_set_body"
+    extern "C" int SetText(void* request, name text, long size) = "duck_http_set_text"
+    extern "C" void SetTimeout(void* request, int milliseconds) = "duck_http_set_timeout"
+    extern "C" void SetMaxSize(void* request, long bytes) = "duck_http_set_max_size"
+    extern "C" int SetTrust(void* request, name path, long size) = "duck_http_set_trust"
+    extern "C" int Start(void* request) = "duck_http_start"
+    extern "C" int Done(void* request) = "duck_http_done"
+    extern "C" int Wait(void* request, int milliseconds) = "duck_http_wait"
+    extern "C" void Cancel(void* request) = "duck_http_cancel"
+    extern "C" void Release(void* request) = "duck_http_release"
+    extern "C" int Status(void* request) = "duck_http_status"
+    extern "C" int Error(void* request) = "duck_http_error"
+    extern "C" void* Message(void* request, long& size) = "duck_http_message"
+    extern "C" void* Body(void* request, long& size) = "duck_http_body"
+    extern "C" long CopyBody(void* request, byte* data, long size) = "duck_http_copy_body"
+    extern "C" void* Header(void* request, name key, long keySize, long& size) = "duck_http_header"
+
+    // The server: Server.cpp.
+    extern "C" void* ServerStart(name address, long addressSize, int port) = "duck_http_server_start"
+    extern "C" void* ServerStartTls(name address, long addressSize, int port, name certificate, long certificateSize, name key, long keySize) = "duck_http_server_start_tls"
+    extern "C" int ServerCertificate(void* server, name certificate, long certificateSize, name key, long keySize) = "duck_http_server_certificate"
+    extern "C" void ServerStop(void* server) = "duck_http_server_stop"
+    extern "C" void ServerRelease(void* server) = "duck_http_server_release"
+    extern "C" int ServerListening(void* server) = "duck_http_server_listening"
+    extern "C" void* ServerMessage(void* server, long& size) = "duck_http_server_message"
+    extern "C" int ServerPort(void* server) = "duck_http_server_port"
+    extern "C" void ServerMaxBody(void* server, long bytes) = "duck_http_server_max_body"
+    extern "C" void ServerTimeouts(void* server, int request, int idle) = "duck_http_server_timeouts"
+    extern "C" int ServerWait(void* server, int milliseconds) = "duck_http_server_wait"
+    extern "C" void* ServerNext(void* server) = "duck_http_server_next"
+    extern "C" void IncomingRelease(void* request) = "duck_http_request_release"
+    extern "C" void* IncomingMethod(void* request, long& size) = "duck_http_request_method"
+    extern "C" void* IncomingProtocol(void* request, long& size) = "duck_http_request_protocol"
+    extern "C" void* IncomingTarget(void* request, long& size) = "duck_http_request_target"
+    extern "C" void* IncomingPath(void* request, long& size) = "duck_http_request_path"
+    extern "C" void* IncomingQuery(void* request, name key, long keySize, int& found, long& size) = "duck_http_request_query"
+    extern "C" void* IncomingHeader(void* request, name key, long keySize, long& size) = "duck_http_request_header"
+    extern "C" void* IncomingBody(void* request, long& size) = "duck_http_request_body"
+    extern "C" long IncomingCopyBody(void* request, byte* data, long size) = "duck_http_request_copy_body"
+    extern "C" void* IncomingAddress(void* request, long& size) = "duck_http_request_address"
+    extern "C" int IncomingReplied(void* request) = "duck_http_request_replied"
+    extern "C" int IncomingAddHeader(void* request, name key, long keySize, name value, long valueSize) = "duck_http_request_add_header"
+    extern "C" int IncomingReply(void* request, int status, byte* data, long size, name type, long typeSize) = "duck_http_request_reply"
+    extern "C" int IncomingReplyText(void* request, int status, name body, long size, name type, long typeSize) = "duck_http_request_reply_text"
+}
+
+// Why a request got no response. An HTTP status that reports a problem (404,
+// 500) is still a response: Error is None and Status says what the server
+// meant.
+HttpError : int
+#@{
+    None, BadUrl, Connect, Tls, Timeout, TooLarge, Canceled, Unavailable, Other
+}
+
+// One HTTP request and, once it is done, its response. Build it, Start it,
+// then check Done each frame (or Wait, off the game thread), and read the
+// response. The request runs on a worker thread, so starting one never
+// blocks. Dropping a request that is still running cancels it.
+HttpRequest
+{
+    -void* Handle
+
+    HttpRequest(void* handle)
+    {
+        Handle = handle
+    }
+
+    ~HttpRequest()
+    {
+        DuckHttpNative.Release(Handle)
+    }
+
+    // Before Start. A header the request already has is sent twice: give
+    // each once. False when the name or value cannot be a header (a line
+    // break in it), or the request has started.
+    bool Header(name key, name value)
+    {
+        return DuckHttpNative.AddHeader(Handle, key, Length(key), value, Length(value)) != 0
+    }
+
+    // The body to send, as text with its Content-Type, such as
+    // "application/json".
+    bool Text(name body, name contentType)
+    {
+        if DuckHttpNative.SetText(Handle, body, Length(body)) == 0
+            return false
+        return Header("Content-Type", contentType)
+    }
+
+    // The body to send, as `size` bytes from `data`.
+    bool Bytes(byte* data, long size, name contentType)
+    {
+        if DuckHttpNative.SetBody(Handle, data, size) == 0
+            return false
+        return Header("Content-Type", contentType)
+    }
+
+    // How long the whole request may take, in milliseconds; 30000 unless set.
+    Timeout(int milliseconds)
+    {
+        DuckHttpNative.SetTimeout(Handle, milliseconds)
+    }
+
+    // The largest response body accepted, in bytes; 64 MB unless set. A
+    // larger one fails with TooLarge.
+    MaxSize(long bytes)
+    {
+        DuckHttpNative.SetMaxSize(Handle, bytes)
+    }
+
+    // Accept only servers whose certificate is signed by one in this PEM
+    // file, instead of the system's authorities: for a development server or
+    // a private service. Such a request does not follow redirects.
+    bool Trust(name certificateFile)
+    {
+        return DuckHttpNative.SetTrust(Handle, certificateFile, Length(certificateFile)) != 0
+    }
+
+    // Sends it. Later changes to the request are ignored.
+    Start()
+    {
+        DuckHttpNative.Start(Handle)
+    }
+
+    // True once the response arrived or the request failed.
+    bool Done()
+    {
+        return DuckHttpNative.Done(Handle) != 0
+    }
+
+    // Starts the request if needed and blocks until it is done. Not for the
+    // game thread.
+    Wait()
+    {
+        DuckHttpNative.Start(Handle)
+        DuckHttpNative.Wait(Handle, -1)
+    }
+
+    // Like Wait, but gives up after `milliseconds`; true when it is done.
+    bool WaitFor(int milliseconds)
+    {
+        DuckHttpNative.Start(Handle)
+        return DuckHttpNative.Wait(Handle, milliseconds) != 0
+    }
+
+    // Stops the request; it is then done, with Canceled.
+    Cancel()
+    {
+        DuckHttpNative.Cancel(Handle)
+    }
+
+    // True when the request is done and a response arrived, whatever its
+    // status.
+    bool Succeeded()
+    {
+        return Done() && DuckHttpNative.Error(Handle) == 0
+    }
+
+    // The response's HTTP status, such as 200; 0 without a response.
+    int Status()
+    {
+        return DuckHttpNative.Status(Handle)
+    }
+
+    // Why there is no response; None when there is one or it is not done.
+    HttpError LastError()
+    {
+        return (HttpError)DuckHttpNative.Error(Handle)
+    }
+
+    // LastError's explanation, from the system.
+    name Error()
+    {
+        long size = 0
+        text : DuckHttpNative.Message(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The response body as text.
+    name Response()
+    {
+        long size = 0
+        text : DuckHttpNative.Body(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The response body's size in bytes.
+    long Length()
+    {
+        return DuckHttpNative.CopyBody(Handle, null, 0)
+    }
+
+    // Copies up to `size` bytes of the response body to `data`; returns the
+    // body's full size.
+    long CopyResponse(byte* data, long size)
+    {
+        return DuckHttpNative.CopyBody(Handle, data, size)
+    }
+
+    // A response header's value, such as ResponseHeader("Content-Type");
+    // names ignore case. "" when the response has no such header.
+    name ResponseHeader(name key)
+    {
+        long size = 0
+        text : DuckHttpNative.Header(Handle, key, Length(key), size)
+        return NameFromBytes(text, size)
+    }
+}
+
+// A request a HttpServer received. Answer it with Reply, now or later; one
+// dropped without a reply is answered 500, so no client waits forever.
+HttpServerRequest
+{
+    -void* Handle
+
+    HttpServerRequest(void* handle)
+    {
+        Handle = handle
+    }
+
+    ~HttpServerRequest()
+    {
+        DuckHttpNative.IncomingRelease(Handle)
+    }
+
+    // "GET", "POST" and so on, as sent.
+    name Method()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingMethod(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // "HTTP/1.1", "HTTP/1.0" or "HTTP/2".
+    name Protocol()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingProtocol(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The path, before any ?, %-decoded: "/players/ann".
+    name Path()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingPath(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The path and query as sent, still %-encoded: "/list?page=2".
+    name Target()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingTarget(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // A query value, %-decoded: Query("page") gives "2" for /list?page=2,
+    // and "" when there is no such key.
+    name Query(name key)
+    {
+        int found = 0
+        long size = 0
+        text : DuckHttpNative.IncomingQuery(Handle, key, Length(key), found, size)
+        return NameFromBytes(text, size)
+    }
+
+    bool HasQuery(name key)
+    {
+        int found = 0
+        long size = 0
+        DuckHttpNative.IncomingQuery(Handle, key, Length(key), found, size)
+        return found != 0
+    }
+
+    // A request header's value; names ignore case. "" when there is none.
+    name Header(name key)
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingHeader(Handle, key, Length(key), size)
+        return NameFromBytes(text, size)
+    }
+
+    // The body as text.
+    name Body()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingBody(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The body's size in bytes.
+    long Length()
+    {
+        return DuckHttpNative.IncomingCopyBody(Handle, null, 0)
+    }
+
+    // Copies up to `size` bytes of the body to `data`; returns its full size.
+    long CopyBody(byte* data, long size)
+    {
+        return DuckHttpNative.IncomingCopyBody(Handle, data, size)
+    }
+
+    // The client's IP address. Behind a proxy that is the proxy's: read the
+    // address it forwards, such as Header("X-Forwarded-For").
+    name Address()
+    {
+        long size = 0
+        text : DuckHttpNative.IncomingAddress(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    bool Replied()
+    {
+        return DuckHttpNative.IncomingReplied(Handle) != 0
+    }
+
+    // A response header, before Reply, such as ReplyHeader("Cache-Control",
+    // "no-store"). Content-Length and Connection are the server's own.
+    bool ReplyHeader(name key, name value)
+    {
+        return DuckHttpNative.IncomingAddHeader(Handle, key, Length(key), value, Length(value)) != 0
+    }
+
+    // Answers with a status and a text body, such as Reply(200, body,
+    // "application/json"). Only the first Reply counts.
+    bool Reply(int status, name body, name contentType)
+    {
+        return DuckHttpNative.IncomingReplyText(Handle, status, body, Length(body), contentType, Length(contentType)) != 0
+    }
+
+    // Answers with `size` bytes from `data`.
+    bool ReplyBytes(int status, byte* data, long size, name contentType)
+    {
+        return DuckHttpNative.IncomingReply(Handle, status, data, size, contentType, Length(contentType)) != 0
+    }
+}
+
+// An HTTP server: HTTP/1.1 and HTTP/2, and HTTPS with Http.ServeHttps. A
+// thread of its own accepts connections and reads requests, so the program
+// takes whole requests when it is ready:
+//   server :: Http.Serve("127.0.0.1", 8080)
+//   while server.Waiting()
+//   {
+//       request :: server.Next()
+//       request.Reply(200, "hello", "text/plain")
+//   }
+// Dropping the server stops it.
+HttpServer
+{
+    -void* Handle
+
+    HttpServer(void* handle)
+    {
+        Handle = handle
+    }
+
+    ~HttpServer()
+    {
+        DuckHttpNative.ServerRelease(Handle)
+    }
+
+    // False when it could not listen; Error says why.
+    bool IsListening()
+    {
+        return DuckHttpNative.ServerListening(Handle) != 0
+    }
+
+    name Error()
+    {
+        long size = 0
+        text : DuckHttpNative.ServerMessage(Handle, size)
+        return NameFromBytes(text, size)
+    }
+
+    // The port it listens on: the one asked for, or the one picked for 0.
+    int Port()
+    {
+        return DuckHttpNative.ServerPort(Handle)
+    }
+
+    // Loads a new certificate and key (PEM files) for connections from now
+    // on, as after a renewal; the old one stays when these cannot be used,
+    // and Error says why. Only for a server started with ServeHttps.
+    bool Certificate(name certificate, name key)
+    {
+        return DuckHttpNative.ServerCertificate(Handle, certificate, Length(certificate), key, Length(key)) != 0
+    }
+
+    // The largest request body it takes; larger ones get 413. 1 MiB at first.
+    MaxBody(long bytes)
+    {
+        DuckHttpNative.ServerMaxBody(Handle, bytes)
+    }
+
+    // How long a request may take to arrive (408 after that), or a response
+    // to be read, and how long an idle connection stays open, in
+    // milliseconds. 30000 and 60000 at first.
+    Timeouts(int request, int idle)
+    {
+        DuckHttpNative.ServerTimeouts(Handle, request, idle)
+    }
+
+    // True when a request is waiting for Next. Never blocks.
+    bool Waiting()
+    {
+        return DuckHttpNative.ServerWait(Handle, 0) != 0
+    }
+
+    // Waits up to `milliseconds` for a request, and says whether one is
+    // waiting. For a service with nothing else to do; never on a game thread.
+    bool Wait(int milliseconds)
+    {
+        return DuckHttpNative.ServerWait(Handle, milliseconds) != 0
+    }
+
+    // The oldest waiting request, now yours to answer; null when none waits.
+    HttpServerRequest* Next()
+    {
+        handle : DuckHttpNative.ServerNext(Handle)
+        if !handle
+            return null
+        request :: HttpServerRequest(handle)
+        return ::request
+    }
+
+    // Stops listening and closes every connection. Requests already taken
+    // stay readable, but their replies go nowhere.
+    Stop()
+    {
+        DuckHttpNative.ServerStop(Handle)
+    }
+}
+
+// HTTP and HTTPS requests. Certificates are always checked.
+//   req :: Http.Get("https://example.com/status")
+//   req :: Http.Post(url, body, "application/json")
+//   req :: Http.Request("PUT", url)    // add headers and a body, then Start
+Http
+#{
+    // A request to build: add headers, a body and limits, then Start it.
+    HttpRequest* Request(name method, name url)
+    {
+        request :: HttpRequest(DuckHttpNative.Create(method, Length(method), url, Length(url)))
+        return ::request
+    }
+
+    // A GET request, started.
+    HttpRequest* Get(name url)
+    {
+        request :: Request("GET", url)
+        request.Start()
+        return ::request
+    }
+
+    // A server speaking plain HTTP on `address` and `port`: "127.0.0.1"
+    // behind a proxy on the same machine, "0.0.0.0" or "::" for every
+    // network, and port 0 for any free one. Check IsListening.
+    HttpServer* Serve(name address, int port)
+    {
+        server :: HttpServer(DuckHttpNative.ServerStart(address, Length(address), port))
+        return ::server
+    }
+
+    // A server speaking HTTPS, with a PEM certificate chain (the server's
+    // own certificate first) and its PEM private key, such as Let's
+    // Encrypt's fullchain.pem and privkey.pem. HTTP/2 when the client
+    // offers it. Check IsListening: a certificate that cannot be used stops
+    // it, and Error says why.
+    HttpServer* ServeHttps(name address, int port, name certificate, name key)
+    {
+        server :: HttpServer(DuckHttpNative.ServerStartTls(address, Length(address), port, certificate, Length(certificate), key, Length(key)))
+        return ::server
+    }
+
+    // A POST request with a text body, started.
+    HttpRequest* Post(name url, name body, name contentType)
+    {
+        request :: Request("POST", url)
+        request.Text(body, contentType)
+        request.Start()
+        return ::request
+    }
+}

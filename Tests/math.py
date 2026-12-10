@@ -196,6 +196,41 @@ Main() {
         self.reject('Math #{ int Count = 1 }\nMain() {}', message)
         self.reject('Outer #{ Math #{ int F() { return 1 } } }\nMain() {}', message)
 
+    def test_bit_casts(self):
+        # Expected values from Python's struct module: IEEE single and double bits.
+        import struct
+        f = lambda v: str(struct.unpack('<I', struct.pack('<f', v))[0])
+        d = lambda v: str(struct.unpack('<Q', struct.pack('<d', v))[0])
+        self.run_source('''
+Consts
+#{
+    uint32 OneBits = #Bits(1.0)
+}
+uint32 Twice(uint32 bits)
+{
+    return bits * (uint32)2
+}
+Main(string [] args)
+{
+    float f = 1.5 + (float)args.Len
+    Print(Bits(f))
+    Print(Bits(-0.0))
+    double tenth = 0.1
+    Print(Bits(tenth))
+    Print(Bits(Math.Sqrt(-1.0)) != (uint32)0)
+    Print(FloatFromBits(Bits(f)))
+    Print(FloatFromBits((uint32)0x7F800000))
+    Print(FloatFromBits((uint32)1) > 0.0)
+    Print(DoubleFromBits(Bits(tenth)) (0.0)== tenth)
+    Print(#Bits(1.0))
+    Print(#FloatFromBits((uint32)1069547520))
+    Print(Consts.OneBits)
+    Print(#Twice(#Bits(2.0)))
+    Print(#Bits(-0.0) == Bits(-0.0))
+}
+''', [f(1.5), f(-0.0), d(0.1), '1', '1.5', 'inf', '1', '1', f(1.0), '1.5', f(1.0), str(2 * 0x40000000), '1'])
+        self.run_source('int Bits(float f) { return 7 }\nMain() { Print(Bits(1.0)) }', ['7'])
+
     def test_rejected_calls(self):
         vectors = 'A { float X\n float Y\n float Z }\nB { float X\n float Y\n float Z }\nP { float X\n float Y }\n'
         self.reject('Main() { Print(Math.Missing(1)) }', "the Math namespace has no function 'Missing'")
@@ -206,6 +241,10 @@ Main() {
         self.reject(vectors + 'Main() { A a\n B b\n Print(Math.Dot(a, b)) }', "requires both vectors")
         self.reject(vectors + 'Main() { P p\n P q\n P r = Math.Cross(p, q) }', 'with the fields X, Y and Z')
         self.reject('Mixed { float X\n int Y }\nMain() { Mixed m\n Print(Math.Length(m)) }', 'does not qualify')
+        self.reject('Main() { Print(Bits(5)) }', 'Bits requires a float or double, got int')
+        self.reject('Main() { int i = 1\n Print(FloatFromBits(i)) }', 'expected uint32, got int')
+        self.reject('Main() { Print(DoubleFromBits(1.0)) }', 'expected uint64')
+        self.reject('Main() { Print(Bits(1.0, 2.0)) }', "wrong argument count for 'Bits'")
 
 
 if __name__ == '__main__':

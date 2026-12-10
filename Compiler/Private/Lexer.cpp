@@ -1,6 +1,7 @@
 #include "Literals.h"
 #include "Pipeline.h"
 #include "Unicode.h"
+#include "Sql.h"
 #include <atomic>
 #include <algorithm>
 #include <cctype>
@@ -226,6 +227,9 @@ class Lexer {
     text.assign(start, p);
     Token t = tokenAt(start, cache.intern(text));
 
+    // SQL"..." is a text literal of DB SQL, checked as it is read.
+    if (t.text == Tok::Sql && *p == '"') return sqlLiteral();
+
     if (t.text == Tok::Struct || t.text == Tok::Class)
       fail(t, "'" + text + "' is reserved in Duck. Use the container name directly");
 
@@ -354,6 +358,93 @@ class Lexer {
     }
 
     out.push_back(std::move(t));
+  }
+
+  // SQL"...": a string literal that may span lines and must be SQL the DB
+  // runtime accepts (Standard/DB/Sql.cpp), on every database it supports. A
+  // statement the translator refuses is a compile error at the place inside
+  // the literal, so a bad query never reaches a running server. Line breaks
+  // are part of the text and start no statement; escapes are Duck's, so SQL's
+  // own backslash (LIKE 'a\_b') is written twice.
+  void sqlLiteral() {
+    // The token sits on the opening quote, where diagnostics expect a string.
+    Token t = tokenAt(p);
+    t.string = true;
+    text.clear();
+    std::vector<std::pair<int, int>> where; // The source line and column of each byte of text.
+    ++p;
+
+    for (;;) {
+      const char c = *p;
+
+      if (c == '"') break;
+
+      if (c == '\0' && p == end) failAt(t, TokenText(Tok::Sql).str(), "unterminated SQL literal");
+
+      const std::pair<int, int> here{line, static_cast<int>(p - lineStart) + 1};
+
+      if (c == '\\') {
+        ++p;
+        escapeSequence(t);
+        where.resize(text.size(), here);
+      } else if (c == '\r') {
+        ++p;
+      } else {
+        text += c;
+        where.push_back(here);
+        ++p;
+
+        if (c == '\n') {
+          lineStart = p;
+          ++line;
+        }
+      }
+    }
+
+    ++p;
+    const bool ascii = std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+
+    if (!ascii) decodeUTF8(t);
+
+    checkSql(t, where);
+    t.text = cache.intern(text);
+    out.push_back(std::move(t));
+  }
+
+  // Translates the literal for each database and reports the first refusal.
+  void checkSql(const Token &literal, const std::vector<std::pair<int, int>> &where) {
+    for (const int target : {DUCK_SQL_SQLITE, DUCK_SQL_POSTGRES}) {
+      DuckSqlOutput result;
+
+      if (duck_sql_translate(text.data(), text.size(), target, nullptr, nullptr, &result)) {
+        duck_sql_release(&result);
+        continue;
+      }
+
+      // The translator counts lines and byte columns in the decoded text.
+      size_t at = 0;
+
+      for (int l = 1; l < result.line && at < text.size(); ++at)
+        if (text[at] == '\n') ++l;
+
+      at += static_cast<size_t>(result.column > 0 ? result.column - 1 : 0);
+      Token place = literal;
+      place.string = false;
+
+      if (at < where.size()) {
+        place.line = where[at].first;
+        place.column = where[at].second;
+      }
+
+      // The source line printer underlines the token's text: the word there.
+      size_t length = 0;
+
+      while (at + length < text.size() && length < 40 && !std::isspace(static_cast<unsigned char>(text[at + length])))
+        ++length;
+
+      failAt(place, at < text.size() ? text.substr(at, length ? length : 1) : std::string("\""),
+             std::string("SQL: ") + result.error);
+    }
   }
 
 public:
