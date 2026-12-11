@@ -1,0 +1,67 @@
+// EXPECT: loaded level1, loaded level2, loaded level3, 3, 0, 1.
+// `T channel` is a queue that tasks and other code share. It synchronizes
+// itself, so a static channel needs no ${ }: send with `ch += v` (or
+// ch.Send(v)), and take with ch.Take(x), which waits for an element, or
+// ch.TryTake(x), which does not. Both give false, and set x to its default,
+// when there is nothing to take. Take also gives false once the channel is
+// closed and empty, or when the task is asked to stop.
+
+Request
+{
+    int Level
+    float Priority
+}
+
+Loader
+#{
+    Request channel Requests
+    string channel Done
+    int channel Counts
+}
+
+Serve()
+{
+    Request request
+    int served = 0
+    while Loader.Requests.Take(request)
+    {
+        Loader.Done += "loaded level" + Text(request.Level)
+        served++
+    }
+    Loader.Counts += served
+}
+
+string Text(int level)
+{
+    if level == 1
+        return "1"
+    if level == 2
+        return "2"
+    return "3"
+}
+
+Main()
+{
+    worker : P{ Serve() }
+    for level : 1...3
+    {
+        Request request = {Level: level, Priority: 1.0}
+        Loader.Requests += request
+    }
+
+    string line
+    for i : 1...3
+        if Loader.Done.Take(line)
+            Print(line)
+
+    Loader.Requests.Close()
+    worker.Join()
+
+    int served = 0
+    Loader.Counts.TryTake(served)
+    Print(served)
+    Print(Loader.Requests.Count)
+
+    int missing = 7
+    Print(!Loader.Counts.TryTake(missing) && missing == 0)
+}

@@ -204,6 +204,27 @@ destroy:
 done:
   ret void
 }
+; Text another thread can own: literals and null as they are, and a copy of
+; dynamic text, whose count is not atomic and so cannot be shared.
+define internal ptr @duck.text.own(ptr %p, i64 %width) {
+entry:
+  %nil = icmp eq ptr %p, null
+  br i1 %nil, label %keep, label %read
+read:
+  %rc = load i64, ptr %p
+  %literal = icmp eq i64 %rc, -1
+  br i1 %literal, label %keep, label %copy
+keep:
+  ret ptr %p
+copy:
+  %length = call i64 @duck.text.length(ptr %p)
+  %q = call ptr @duck.text.alloc(i64 %length, i64 %width)
+  %from = getelementptr i8, ptr %p, i64 16
+  %to = getelementptr i8, ptr %q, i64 16
+  %bytes = mul i64 %length, %width
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 %bytes, i1 false)
+  ret ptr %q
+}
 define internal i64 @duck.text.length(ptr %p) {
   %address = getelementptr i8, ptr %p, i64 8
   %length = load i64, ptr %address

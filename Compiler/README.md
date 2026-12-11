@@ -1866,8 +1866,9 @@ pins each tracked object it dereferences until the statement ends; a statement
 that cannot run code has nothing that could release the object, and stays a
 plain load. A local owner is not pinned, and so takes no control block. A
 statement pinning an owner held in a field promotes that owner to a control
-block. Worker tasks do not receive heap references yet, so the atomic paths are
-only exercised on one thread today.
+block. Worker tasks do not receive heap references, and an owner moves into a
+`P[::x]{ }` task only when nothing aliases it, so the atomic paths are only
+exercised on one thread today.
 
 ### Typed pointers and window state
 
@@ -2023,19 +2024,96 @@ does a task waiting for itself. A `task` is passed by reference (`task&`), can
 be returned from a function, and can be a container field, a static, or a
 local. Tasks are unavailable on wasm64.
 
-The body shares nothing with the code that starts it, since the task can
-outlive that frame: it may not use locals, parameters, or `this`, and reaches
-shared state through statics. A static that a task and other code both touch
-is shared, and every access to it, in the task and outside it, must be inside
-`${ }`; a lock taken on one side alone orders nothing. A static only a task
-touches needs no block. `#` constants are exempt. The check covers the
-module: functions that only task bodies call (directly or through each other)
-count as part of the task, and two tasks touching one static are checked the
-same way. Accesses the compiler cannot see, through pointers or native code,
-are not checked, nor does it know whether one task body is started twice.
-`${ }` blocks in a task body name their locks like a function's, instead of
-taking the scheduler-wide exclusion other lambdas' blocks take. See
-[the runnable task example](../Examples/Concurrency/12_Tasks.dk).
+The body shares no storage with the code that starts it, since the task can
+outlive that frame and runs beside it. It gets data in three ways: copies of
+locals, locals moved into it, and statics. It may not use `this`, reference
+parameters, or heap aliases.
+
+**Copies.** The body may name a local or parameter of the starting code that
+holds a plain value: a number, `bool`, enum, vector, `string` or `name`, or a
+container or fixed array built only from plain values. Each one is copied
+into a box of the task's own when `P{ }` runs, so the caller can keep
+changing its local. Text is copied, not shared, because its reference count
+is not atomic. Writing a copy in the body is an error, since it would not
+change the caller's value. A local that only tasks capture is not boxed in
+the caller. See [13_TaskCaptures.dk](../Examples/Concurrency/13_TaskCaptures.dk).
+
+**Moves.** `P[::a, ::b]{ body }` moves the locals `a` and `b` into the task,
+which owns them from then on. The caller's locals are left empty, as after
+`::`: an empty collection or array, a null owner, task, or channel. The task
+frees what it still holds when it ends. Only what is reachable through the
+local alone can move: channels and task handles, collections and dynamic
+arrays of plain values, and owners of containers whose fields are all plain
+values. An owner must also be unaliased when it moves: `@duck.heap$transfer`
+traps if its control block has a reference other than the owner's, or an
+active use, and otherwise frees the block, so the task receives the plain
+payload address. See [16_TaskMoveIn.dk](../Examples/Concurrency/16_TaskMoveIn.dk).
+
+**Statics.** A static that a task and other code both touch is shared. Every
+access to it, in the task and outside it, must be inside `${ }`, since a lock
+taken on one side alone orders nothing. There is one exception, described
+below. A static only a task touches needs no block. `#` constants are exempt.
+The check covers the module: functions that only task bodies call (directly
+or through each other) count as part of the task, and two tasks touching one
+static are checked the same way. Accesses the compiler cannot see, through
+pointers or native code, are not checked, nor does it know whether one task
+body is started twice. A module that imports the static is not checked
+either. `${ }` blocks in a task body name their locks like a function's,
+instead of taking the scheduler-wide exclusion other lambdas' blocks take.
+See [the runnable task example](../Examples/Concurrency/12_Tasks.dk).
+
+#### Atomic statics
+
+A shared static of one machine word (`bool`, an integer of 1, 2, 4, or 8
+bytes, `float`, `double`, or an enum) may instead be used outside `${ }`
+everywhere, as long as no statement outside `${ }` touches it twice and no
+call takes it by reference. Then `checkTaskStatics` returns it rather than
+failing, and every access to it in the module becomes atomic, including those
+inside `${ }`, because mixing plain and atomic accesses would race:
+
+- a read is `load atomic ... seq_cst`, and `x = v` is `store atomic`
+  (`makeStaticsAtomic` rewrites the lowered IR, and a `bool` goes through
+  `i8`);
+- `x += v`, `x++`, and every other compound assignment is a compare-and-swap
+  loop (`atomicUpdate`), with `v` evaluated once before it, so no update is
+  lost.
+
+`x = x + 1` touches `x` twice, so it is not atomic, and the diagnostic
+suggests `x += 1`. Atomic accesses rule out torn values and lost updates.
+They do not make a check and the update it guards one step: `if x > 0 { x-- }`
+can still interleave, and needs `${ }` on every side. A `${ }` block elsewhere
+does not protect a static that is used bare. See
+[14_AtomicStatics.dk](../Examples/Concurrency/14_AtomicStatics.dk).
+
+#### Channels
+
+`T channel` is a queue that tasks and other code share. It can be a static, a
+field, or a local, and is move-only (`T channel&` parameters). Elements cross
+threads by value, so `T` is what a task may copy: plain values, text, and
+containers or fixed arrays of plain values. Text is copied on send.
+
+```c++
+Loader #{ string channel Requests }
+Loader.Requests += "level1.dat"     // or Loader.Requests.Send(v); never waits
+string path
+Loader.Requests.Take(path)          // waits for an element
+Loader.Requests.TryTake(path)       // does not wait
+Loader.Requests.Close()             // later sends are dropped; waiting takes give false once empty
+Print(Loader.Requests.Count)        // a snapshot
+```
+
+`Take` and `TryTake` give `true` with the oldest element, or `false` with the
+type's default when there is none. `Take` also gives `false` once the channel
+is closed and empty, or when its task (or the process) is asked to stop. It
+waits on a condition variable and checks `P.Stopping` every 50 ms. A channel
+synchronizes itself, so its accesses are exempt from the `${ }` rule, and for
+automatic tasks every channel operation is an unknown effect, like `Stop` and
+`Join`. The slot starts null: the first operation creates the channel and
+publishes it with compare-and-swap. Static channels live until the program
+exits, and field and local channels free themselves and the elements they
+still hold. The runtime is part of the task runtime (`@duck.channel$*`), with
+condition waits on Windows (`SleepConditionVariableSRW`) and Linux
+(`pthread_cond_timedwait`). See [15_Channels.dk](../Examples/Concurrency/15_Channels.dk).
 
 ### Thread inspection
 

@@ -17,8 +17,10 @@ namespace duck {
 // happens exactly once.
 //
 // Only an owner supplies the cleanup, which releases managed fields and runs
-// the destructor. Promotion writes the owner's word and is not atomic: worker
-// tasks never receive heap references, so only the owning thread promotes.
+// the destructor. Promotion writes the owner's word and is not atomic: only
+// the owning thread promotes. An owner moves to another thread only through
+// `P[::x]{ }`, and only while nothing aliases it (heap$transfer), so the task
+// that receives it is then the only thread that can reach it.
 std::string heapRuntimeIR() {
   return R"IR(
 %duck.heap.block = type { ptr, i64, i64, ptr }
@@ -162,6 +164,45 @@ finish:
   br label %done
 done:
   ret void
+}
+
+; An owner word that moves into a task: the payload address, after checking
+; that no alias or active use can reach the object from the thread it leaves.
+; A word with a control block whose only reference is the owner's gives up
+; the block. An aliased, in-use, or borrowed object traps.
+define internal ptr @duck.heap$transfer(ptr %word) {
+entry:
+  %nil = icmp eq ptr %word, null
+  br i1 %nil, label %direct, label %classify
+direct:
+  ret ptr %word
+classify:
+  %bits = ptrtoint ptr %word to i64
+  %flag = and i64 %bits, 3
+  %plain = icmp eq i64 %flag, 0
+  br i1 %plain, label %direct, label %tagged
+tagged:
+  %lent = and i64 %bits, 2
+  %borrowed = icmp ne i64 %lent, 0
+  br i1 %borrowed, label %trap, label %check
+check:
+  %address = and i64 %bits, -4
+  %block = inttoptr i64 %address to ptr
+  %rc = getelementptr %duck.heap.block, ptr %block, i32 0, i32 1
+  %uses = getelementptr %duck.heap.block, ptr %block, i32 0, i32 2
+  %references = load atomic i64, ptr %rc seq_cst, align 8
+  %active = load atomic i64, ptr %uses seq_cst, align 8
+  %alone = icmp eq i64 %references, 1
+  %idle = icmp eq i64 %active, 0
+  %free = and i1 %alone, %idle
+  br i1 %free, label %unwrap, label %trap
+unwrap:
+  %payload = load ptr, ptr %block
+  call void @free(ptr %block)
+  ret ptr %payload
+trap:
+  call void @llvm.trap()
+  unreachable
 }
 
 define internal void @duck.heap$drop(ptr %slot, i1 %owner, ptr %cleanup) {

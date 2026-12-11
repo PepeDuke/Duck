@@ -4,6 +4,7 @@ conditions. Duck heap allocations are counted, so each scenario also proves
 that it releases every payload and control block."""
 import argparse
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -637,8 +638,66 @@ Branch {
         result, ir = self.compile(source)
         self.assertEqual(result.returncode, 0, result.stderr)
         text = ir.read_text()
-        start = text.index('define i32 @' + symbol + '(')
+        start = re.search(r'^define [^@\n]*@' + re.escape(symbol) + r'\(', text, re.M).start()
         return text[start:text.index('\n}\n', start)]
+
+    WIDE = '''
+Wide
+{
+    int [1500] Cells
+    string Tag = "wide"
+    ~Wide() { Print(Tag) }
+}
+'''
+
+    def test_local_with_many_scalars_lives_on_the_heap(self):
+        # SROA splits a stack local into one value per scalar, and a server
+        # record with 51,672 of them kept clang -O2 busy for many minutes. A
+        # record with thousands goes on the heap, and building or replacing it
+        # copies it as one block of memory, never as one huge value.
+        body = self.WIDE + '''
+Scenario() {
+ Wide w
+ w.Cells[1499] = 7
+ w.Tag = "first"
+ Print(w.Cells[1499])
+ w = Wide()
+ Print(w.Cells[1499])
+}'''
+        self.check(body, 7, 'first', 0, 'wide')
+        scenario = self.function_ir(PRELUDE + body + ENTRY, 'duck.Scenario')
+        self.assertIn('heap$alloc', scenario)
+        self.assertNotIn('load %struct.Wide', scenario)
+
+    def test_record_local_is_released_by_one_helper_on_every_exit(self):
+        # Each return releases the local's references. Writing every field out
+        # at each exit multiplied a large record by the number of exits, so
+        # they all call one helper per record.
+        body = '''
+Names
+{
+    string A = "a"
+    string B = "b"
+    string C = "c"
+    string D = "d"
+}
+int Pick(int k) {
+ Names n
+ if k == 0 { return 1 }
+ if k == 1 { return 2 }
+ if k == 2 { return 3 }
+ Print(n.B)
+ return 4
+}
+Scenario() {
+ Print(Pick(0))
+ Print(Pick(3))
+}'''
+        self.check(body, 1, 'b', 4)
+        pick = self.function_ir(PRELUDE + body + ENTRY, 'duck.Pick')
+        self.assertIn('@"duck$release.Names"', pick)
+        # The one left releases the text Print(n.B) read, not the local.
+        self.assertEqual(pick.count('@duck.text.release'), 1)
 
     def test_release_free_recursion_reads_fields_directly(self):
         body = self.TREE + '''

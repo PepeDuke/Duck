@@ -43,11 +43,24 @@ static std::string threadSystemIR(const std::set<std::string> &nativeSymbols, Ta
         {"CloseHandle", "declare i32 @CloseHandle(ptr)\n"},
         {"GetActiveProcessorCount", "declare i32 @GetActiveProcessorCount(i16)\n"},
         {"SetConsoleCtrlHandler", "declare i32 @SetConsoleCtrlHandler(ptr, i32)\n"},
+        {"SleepConditionVariableSRW", "declare i32 @SleepConditionVariableSRW(ptr, ptr, i32, i32)\n"},
+        {"WakeAllConditionVariable", "declare void @WakeAllConditionVariable(ptr)\n"},
         {"Sleep", "declare void @Sleep(i32)\n"}};
     declare(imports);
     return ir + R"IR(
 %duck.os.lock = type { ptr }
+%duck.os.cond = type { ptr }
 %duck.os.rwlock = type { ptr }
+
+; Waits on a condition with the lock held, for at most %ms milliseconds.
+define internal void @duck.os$condWait(ptr %cond, ptr %lock, i32 %ms) {
+  %woken = call i32 @SleepConditionVariableSRW(ptr %cond, ptr %lock, i32 %ms, i32 0)
+  ret void
+}
+define internal void @duck.os$condWakeAll(ptr %cond) {
+  call void @WakeAllConditionVariable(ptr %cond)
+  ret void
+}
 
 define internal void @duck.os$lock(ptr %l) alwaysinline {
   call void @AcquireSRWLockExclusive(ptr %l)
@@ -135,6 +148,8 @@ hold:
       {"pthread_cond_wait", "declare i32 @pthread_cond_wait(ptr, ptr)\n"},
       {"pthread_cond_signal", "declare i32 @pthread_cond_signal(ptr)\n"},
       {"pthread_cond_broadcast", "declare i32 @pthread_cond_broadcast(ptr)\n"},
+      {"pthread_cond_timedwait", "declare i32 @pthread_cond_timedwait(ptr, ptr, ptr)\n"},
+      {"clock_gettime", "declare i32 @clock_gettime(i32, ptr)\n"},
       {"pthread_create", "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n"},
       {"pthread_join", "declare i32 @pthread_join(i64, ptr)\n"},
       {"sched_getaffinity", "declare i32 @sched_getaffinity(i32, i64, ptr)\n"},
@@ -155,6 +170,30 @@ define internal void @duck.os$lock(ptr %l) alwaysinline {
 }
 define internal void @duck.os$unlock(ptr %l) alwaysinline {
   %r = call i32 @pthread_mutex_unlock(ptr %l)
+  ret void
+}
+; Waits on a condition with the lock held, for at most %ms milliseconds of
+; CLOCK_REALTIME (0), which pthread_cond_timedwait measures by default.
+define internal void @duck.os$condWait(ptr %cond, ptr %lock, i32 %ms) {
+  %ts = alloca { i64, i64 }
+  %got = call i32 @clock_gettime(i32 0, ptr %ts)
+  %sp = getelementptr { i64, i64 }, ptr %ts, i32 0, i32 0
+  %np = getelementptr { i64, i64 }, ptr %ts, i32 0, i32 1
+  %s = load i64, ptr %sp
+  %n = load i64, ptr %np
+  %ms64 = zext i32 %ms to i64
+  %more = mul i64 %ms64, 1000000
+  %total = add i64 %n, %more
+  %carry = udiv i64 %total, 1000000000
+  %rest = urem i64 %total, 1000000000
+  %later = add i64 %s, %carry
+  store i64 %later, ptr %sp
+  store i64 %rest, ptr %np
+  %waited = call i32 @pthread_cond_timedwait(ptr %cond, ptr %lock, ptr %ts)
+  ret void
+}
+define internal void @duck.os$condWakeAll(ptr %cond) {
+  %r = call i32 @pthread_cond_broadcast(ptr %cond)
   ret void
 }
 define internal void @duck.os$rwShared(ptr %l) {
@@ -906,6 +945,261 @@ wait:
   br label %find
 finished:
   call void @duck.os$unlock(ptr @duck.detached.lock)
+  ret void
+}
+)IR" R"IR(
+; `T channel`: a queue threads share. Every operation takes its lock, so no
+; access races; a Take with nothing to take waits on its condition.
+; { lock, cond, i64 element size, ptr element cleanup, ptr ring buffer,
+;   i64 capacity, i64 head, i64 count, i32 closed }
+; A channel's slot starts null. The first operation creates the channel and
+; publishes it with compare-and-swap, so two threads never make two.
+%duck.channel = type { %duck.os.lock, %duck.os.cond, i64, ptr, ptr, i64, i64, i64, i32 }
+
+define internal ptr @duck.channel$get(ptr %slot, i64 %size, ptr %cleanup) {
+entry:
+  %have = load atomic ptr, ptr %slot acquire, align 8
+  %exists = icmp ne ptr %have, null
+  br i1 %exists, label %done, label %make
+done:
+  ret ptr %have
+make:
+  %bytes = ptrtoint ptr getelementptr (%duck.channel, ptr null, i32 1) to i64
+  %c = call ptr @malloc(i64 %bytes)
+  %failed = icmp eq ptr %c, null
+  br i1 %failed, label %trap, label %init
+trap:
+  call void @llvm.trap()
+  unreachable
+init:
+  call void @llvm.memset.p0.i64(ptr %c, i8 0, i64 %bytes, i1 false)
+  %sizeSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 2
+  store i64 %size, ptr %sizeSlot
+  %cleanupSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 3
+  store ptr %cleanup, ptr %cleanupSlot
+  %pair = cmpxchg ptr %slot, ptr null, ptr %c acq_rel acquire
+  %won = extractvalue { ptr, i1 } %pair, 1
+  br i1 %won, label %mine, label %lost
+mine:
+  ret ptr %c
+lost:
+  call void @free(ptr %c)
+  %winner = extractvalue { ptr, i1 } %pair, 0
+  ret ptr %winner
+}
+
+; Doubles the ring (at least 8 elements), unwrapping it to start at 0.
+define internal void @duck.channel$grow(ptr %c, i64 %size) {
+entry:
+  %capSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 5
+  %headSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 6
+  %countSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 7
+  %bufSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 4
+  %cap = load i64, ptr %capSlot
+  %head = load i64, ptr %headSlot
+  %count = load i64, ptr %countSlot
+  %buf = load ptr, ptr %bufSlot
+  %doubled = shl i64 %cap, 1
+  %small = icmp ult i64 %doubled, 8
+  %newCap = select i1 %small, i64 8, i64 %doubled
+  %bytes = mul i64 %newCap, %size
+  %new = call ptr @malloc(i64 %bytes)
+  %failed = icmp eq ptr %new, null
+  br i1 %failed, label %trap, label %loop
+trap:
+  call void @llvm.trap()
+  unreachable
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %copy ]
+  %more = icmp ult i64 %i, %count
+  br i1 %more, label %copy, label %finish
+copy:
+  %position = add i64 %head, %i
+  %wrapped = urem i64 %position, %cap
+  %fromOffset = mul i64 %wrapped, %size
+  %from = getelementptr i8, ptr %buf, i64 %fromOffset
+  %toOffset = mul i64 %i, %size
+  %to = getelementptr i8, ptr %new, i64 %toOffset
+  call void @llvm.memmove.p0.p0.i64(ptr %to, ptr %from, i64 %size, i1 false)
+  %next = add i64 %i, 1
+  br label %loop
+finish:
+  call void @free(ptr %buf)
+  store ptr %new, ptr %bufSlot
+  store i64 %newCap, ptr %capSlot
+  store i64 0, ptr %headSlot
+  ret void
+}
+
+; Moves the element at %value into the channel. A closed channel takes
+; nothing: the element is cleaned up instead.
+define internal void @duck.channel$send(ptr %slot, i64 %size, ptr %cleanup, ptr %value) {
+entry:
+  %c = call ptr @duck.channel$get(ptr %slot, i64 %size, ptr %cleanup)
+  call void @duck.os$lock(ptr %c)
+  %closedSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 8
+  %closed = load i32, ptr %closedSlot
+  %isClosed = icmp ne i32 %closed, 0
+  br i1 %isClosed, label %discard, label %room
+discard:
+  call void @duck.os$unlock(ptr %c)
+  %none = icmp eq ptr %cleanup, null
+  br i1 %none, label %out, label %clean
+clean:
+  call void %cleanup(ptr %value)
+  br label %out
+out:
+  ret void
+room:
+  %capSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 5
+  %countSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 7
+  %count = load i64, ptr %countSlot
+  %cap = load i64, ptr %capSlot
+  %full = icmp eq i64 %count, %cap
+  br i1 %full, label %grow, label %put
+grow:
+  call void @duck.channel$grow(ptr %c, i64 %size)
+  br label %put
+put:
+  %bufSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 4
+  %headSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 6
+  %buf = load ptr, ptr %bufSlot
+  %head = load i64, ptr %headSlot
+  %cap2 = load i64, ptr %capSlot
+  %sum = add i64 %head, %count
+  %at = urem i64 %sum, %cap2
+  %offset = mul i64 %at, %size
+  %to = getelementptr i8, ptr %buf, i64 %offset
+  call void @llvm.memmove.p0.p0.i64(ptr %to, ptr %value, i64 %size, i1 false)
+  %grown = add i64 %count, 1
+  store i64 %grown, ptr %countSlot
+  call void @duck.os$unlock(ptr %c)
+  %cond = getelementptr %duck.channel, ptr %c, i32 0, i32 1
+  call void @duck.os$condWakeAll(ptr %cond)
+  ret void
+}
+
+; Moves the oldest element to %out and gives true. With nothing to take it
+; gives false at once, unless %wait, when it waits until an element comes,
+; the channel closes, or the task (or process) is asked to stop. The wait
+; looks again every 50 ms, since a stop request does not signal the channel.
+define internal i1 @duck.channel$take(ptr %slot, i64 %size, ptr %cleanup, ptr %out, i1 %wait) {
+entry:
+  %c = call ptr @duck.channel$get(ptr %slot, i64 %size, ptr %cleanup)
+  %countSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 7
+  call void @duck.os$lock(ptr %c)
+  br label %check
+check:
+  %count = load i64, ptr %countSlot
+  %some = icmp ne i64 %count, 0
+  br i1 %some, label %pop, label %empty
+pop:
+  %bufSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 4
+  %headSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 6
+  %capSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 5
+  %buf = load ptr, ptr %bufSlot
+  %head = load i64, ptr %headSlot
+  %cap = load i64, ptr %capSlot
+  %offset = mul i64 %head, %size
+  %from = getelementptr i8, ptr %buf, i64 %offset
+  call void @llvm.memmove.p0.p0.i64(ptr %out, ptr %from, i64 %size, i1 false)
+  %after = add i64 %head, 1
+  %wrapped = urem i64 %after, %cap
+  store i64 %wrapped, ptr %headSlot
+  %left = sub i64 %count, 1
+  store i64 %left, ptr %countSlot
+  call void @duck.os$unlock(ptr %c)
+  ret i1 1
+empty:
+  %closedSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 8
+  %closed = load i32, ptr %closedSlot
+  %isClosed = icmp ne i32 %closed, 0
+  %noWait = xor i1 %wait, true
+  %give = or i1 %isClosed, %noWait
+  br i1 %give, label %fail, label %stopped
+stopped:
+  %stopping = call i1 @duck.detached$stopping()
+  br i1 %stopping, label %fail, label %sleep
+sleep:
+  %cond = getelementptr %duck.channel, ptr %c, i32 0, i32 1
+  call void @duck.os$condWait(ptr %cond, ptr %c, i32 50)
+  br label %check
+fail:
+  call void @duck.os$unlock(ptr %c)
+  ret i1 0
+}
+
+; Close: later sends are dropped, and waiting takes give false once empty.
+define internal void @duck.channel$close(ptr %slot, i64 %size, ptr %cleanup) {
+  %c = call ptr @duck.channel$get(ptr %slot, i64 %size, ptr %cleanup)
+  call void @duck.os$lock(ptr %c)
+  %closedSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 8
+  store i32 1, ptr %closedSlot
+  call void @duck.os$unlock(ptr %c)
+  %cond = getelementptr %duck.channel, ptr %c, i32 0, i32 1
+  call void @duck.os$condWakeAll(ptr %cond)
+  ret void
+}
+
+; How many elements wait in the channel; another thread may change it at once.
+define internal i64 @duck.channel$count(ptr %slot) {
+entry:
+  %c = load atomic ptr, ptr %slot acquire, align 8
+  %none = icmp eq ptr %c, null
+  br i1 %none, label %zero, label %read
+zero:
+  ret i64 0
+read:
+  call void @duck.os$lock(ptr %c)
+  %countSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 7
+  %count = load i64, ptr %countSlot
+  call void @duck.os$unlock(ptr %c)
+  ret i64 %count
+}
+
+; Frees a channel and the elements still in it, when its owner goes away.
+define internal void @duck.channel$free(ptr %c) {
+entry:
+  %none = icmp eq ptr %c, null
+  br i1 %none, label %done, label %start
+start:
+  %sizeSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 2
+  %cleanupSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 3
+  %bufSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 4
+  %capSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 5
+  %headSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 6
+  %countSlot = getelementptr %duck.channel, ptr %c, i32 0, i32 7
+  %size = load i64, ptr %sizeSlot
+  %cleanup = load ptr, ptr %cleanupSlot
+  %buf = load ptr, ptr %bufSlot
+  %cap = load i64, ptr %capSlot
+  %head = load i64, ptr %headSlot
+  %count = load i64, ptr %countSlot
+  %plain = icmp eq ptr %cleanup, null
+  br i1 %plain, label %release, label %loop
+loop:
+  %i = phi i64 [ 0, %start ], [ %next, %clean ]
+  %more = icmp ult i64 %i, %count
+  br i1 %more, label %clean, label %release
+clean:
+  %position = add i64 %head, %i
+  %wrapped = urem i64 %position, %cap
+  %offset = mul i64 %wrapped, %size
+  %element = getelementptr i8, ptr %buf, i64 %offset
+  call void %cleanup(ptr %element)
+  %next = add i64 %i, 1
+  br label %loop
+release:
+  call void @free(ptr %buf)
+  call void @free(ptr %c)
+  br label %done
+done:
+  ret void
+}
+define internal void @duck.channel$dropSlot(ptr %slot) {
+  %c = load ptr, ptr %slot
+  call void @duck.channel$free(ptr %c)
+  store ptr null, ptr %slot
   ret void
 }
 )IR";

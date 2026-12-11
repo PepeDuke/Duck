@@ -1,0 +1,50 @@
+// EXPECT: 0, 1, 1, 15, 12.
+// `P[::x]{ body }` moves the local x into the task, which then owns it: the
+// caller's x is left empty (null for an owner), and the task frees it when it
+// ends. What moves must be reachable only through x: channels and task
+// handles, collections and dynamic arrays of plain values, and owners of
+// containers built only from plain values. An owner that something still
+// aliases traps when it moves, since another thread could reach it.
+
+Grid
+{
+    int Width
+    int Height
+}
+
+Results
+#{
+    int channel Sums
+}
+
+Main()
+{
+    int [] numbers = {1, 2, 3, 4, 5}
+    grid :: Grid()
+    grid.Width = 3
+    grid.Height = 4
+
+    sum : P[::numbers]{
+        int total = 0
+        for n : numbers
+            total += n
+        numbers += 100              // the task owns it, so it may change it
+        Results.Sums += total
+    }
+    area : P[::grid]{
+        Results.Sums += grid.Width * grid.Height
+    }
+
+    Print(numbers.Len)              // moved out: empty
+    Print(grid == null)             // moved out: null
+    Print(numbers.Len == 0)
+
+    sum.Join()
+    area.Join()
+    int first = 0
+    int second = 0
+    Results.Sums.Take(first)
+    Results.Sums.Take(second)
+    Print(Math.Max(first, second))
+    Print(Math.Min(first, second))
+}

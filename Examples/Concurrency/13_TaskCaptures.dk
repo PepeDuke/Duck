@@ -1,0 +1,65 @@
+// EXPECT: 28, 6, 1, 7.
+// A task can read the locals and parameters of the code that starts it when
+// they hold plain values: numbers, bool, enums, vectors, text, and containers
+// or fixed arrays built only from those. Each one is copied when the task
+// starts, so the task has its own and nothing is shared. Writing a copy is an
+// error, because it would not change the caller's value.
+
+Settings
+{
+    int Steps
+    float Scale
+}
+
+Results
+#{
+    int Total = 0
+    float Length = 0.0
+    bool SawName = false
+    int Last = 0
+}
+
+Sum(int count)
+{
+    int total = 0
+    for i : 1...count
+        total += i
+    ${ Results.Total = total }
+}
+
+Start(int steps, vec2 direction, string label, Settings settings)
+{
+    first : P{ Sum(steps) }
+    second : P{
+        ${ Results.Length = direction.Length() * settings.Scale }
+        ${ Results.SawName = label == "worker" }
+    }
+    first.Join()
+    second.Join()
+}
+
+Main()
+{
+    Settings settings = {Steps: 7, Scale: 1.2}
+    Start(settings.Steps, vec2(3.0, 4.0), "worker", settings)
+
+    int seen = settings.Steps
+    t : P{ ${ Results.Last = seen } }
+    seen = 99                       // the task already has its own copy, 7
+    t.Join()
+
+    int total = 0
+    float length = 0.0
+    bool sawName = false
+    int last = 0
+    ${
+        total = Results.Total
+        length = Results.Length
+        sawName = Results.SawName
+        last = Results.Last
+    }
+    Print(total)                    // 1 + 2 + ... + 7
+    Print(length)                   // 5 * 1.2
+    Print(sawName)
+    Print(last)
+}

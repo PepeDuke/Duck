@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -32,7 +33,7 @@ enum MemberField { MemberName, MemberNameBytes, MemberSignature, MemberDeclaring
 std::string irType(Type t) {
   if (funcValue(t)) return "ptr";
   if (fixedArray(t)) return "[" + std::to_string(t.extent) + " x " + irType(*t.element) + "]";
-  if (collectionValue(t) || dynamicArray(t) || fileValue(t) || taskValue(t)) return "ptr";
+  if (collectionValue(t) || dynamicArray(t) || fileValue(t) || taskValue(t) || channelValue(t)) return "ptr";
 
   if (integral(t))
     return "i" + std::to_string(integerWidth(t));
@@ -727,6 +728,10 @@ class Generator {
     size_t length;                   // Of the memmove line.
   };
   std::vector<CopiedRecord> copiedRecords;
+  // The temporary slots constructRecord builds records in. Only the record's
+  // own construction sees their address, and Duck cannot keep a reference to
+  // a value record, so nothing a destroy runs later can change them.
+  std::set<std::string> constructionSlots;
   void releaseHeldLoad() {
     if (!holding) return;
 
@@ -758,6 +763,29 @@ class Generator {
         code << line;
         holding = false;
         return;
+      }
+
+      // A large local's storage is allocated between the load of its value
+      // and the store into it, and an assignment destroys and releases the old
+      // value of its target there. A fresh allocation cannot touch the loaded record,
+      // and a destroy cannot touch a record just built in its own temporary
+      // slot, so they go first and the pair can still become a memmove.
+      if (static constexpr std::string_view allocMark = " = call ptr @duck.heap$alloc(i64 ",
+                                            destroyMark = "call void @duck$destroy.",
+                                            releaseMark = "call void @\"duck$release.";
+          s.find('\n') == std::string::npos && s.find(heldLoad.value()) == std::string::npos) {
+        const auto space = s.find(' ');
+        const bool allocates = space != std::string::npos && s.compare(space, allocMark.size(), allocMark) == 0;
+        const bool destroysOther = (s.compare(0, destroyMark.size(), destroyMark) == 0 ||
+                                    s.compare(0, releaseMark.size(), releaseMark) == 0) &&
+                                   (constructionSlots.count(std::string(heldLoad.source())) ||
+                                    heldLoad.source().substr(0, 14) == "@duck$default.") &&
+                                   s.find("(ptr " + std::string(heldLoad.source()) + ")") == std::string::npos;
+
+        if (allocates || destroysOther) {
+          code << "  " << s << '\n';
+          return;
+        }
       }
 
       releaseHeldLoad();
@@ -876,40 +904,55 @@ class Generator {
       }
     }
   }
-  // Like eachManaged, for a record in memory at address: it loads only the
-  // managed fields. Loading the whole record as one value would make LLVM
-  // expand the copy into every scalar in it, and a local of a large container
-  // released on each exit path multiplied that into gigabytes of compile memory.
-  void eachManagedAt(const std::string &address, const Type &type, const std::string &runtime) {
-    const auto &fields = functions.records.at(type.record).fields;
+  // Releases the references of a record in memory through one helper per
+  // record. It loads only the managed fields: loading the whole record as one
+  // value makes LLVM expand the copy into every scalar in it, which took
+  // gigabytes of compile memory. It is a helper because a local is released
+  // on every path out of its scope: written out at each, a large record in a
+  // function with many returns grew a server Main to 60,000 release calls and
+  // clang -O2 ran for many minutes. LLVM still inlines it where it is small.
+  std::string releaseHelper(const Type &type) {
+    const std::string name = "@\"duck$release." + type.record + "\"";
 
-    for (size_t i = 0; i < fields.size(); ++i) {
-      const auto &field = fields[i];
+    if (helpers.count(name)) return name;
 
-      if (!functions.managed(field.type)) continue;
+    helpers[name] = "";
+    std::string body = "define internal void " + name + "(ptr %self) {\nentry:\n";
+    int next = 0;
+    std::function<void(const std::string &, const Type &)> fieldsAt = [&](const std::string &address, const Type &t) {
+      const auto &fields = functions.records.at(t.record).fields;
 
-      auto at = fresh();
-      emit(at + " = getelementptr " + irType(type) + ", ptr " + address + ", i32 0, i32 " + std::to_string(i));
+      for (size_t i = 0; i < fields.size(); ++i) {
+        const auto &field = fields[i];
 
-      if (recordValue(field.type)) {
-        eachManagedAt(at, field.type, runtime);
-        continue;
+        if (!functions.managed(field.type)) continue;
+
+        const auto at = "%a" + std::to_string(next++);
+        body += "  " + at + " = getelementptr " + irType(t) + ", ptr " + address + ", i32 0, i32 " + std::to_string(i) + "\n";
+
+        if (recordValue(field.type)) {
+          fieldsAt(at, field.type);
+          continue;
+        }
+
+        const auto part = "%p" + std::to_string(next++);
+        body += "  " + part + " = load " + irType(field.type) + ", ptr " + at + "\n";
+
+        if (funcValue(field.type)) {
+          usesFuncRuntime = true;
+          body += "  call void @duck.cell$release(ptr " + part + ")\n";
+        } else if (trackedAlias(field.type)) {
+          usesHeapRuntime = true;
+          body += "  call void @duck.heap$release(ptr " + part + ")\n";
+        } else {
+          usesTextRuntime = true;
+          body += "  call void @duck.text.release(ptr " + part + ")\n";
+        }
       }
-
-      auto part = fresh();
-      emit(part + " = load " + irType(field.type) + ", ptr " + at);
-
-      if (funcValue(field.type)) {
-        usesFuncRuntime = true;
-        emit("call void @duck.cell$" + runtime + "(ptr " + part + ")");
-      } else if (trackedAlias(field.type)) {
-        usesHeapRuntime = true;
-        emit("call void @duck.heap$" + runtime + "(ptr " + part + ")");
-      } else {
-        usesTextRuntime = true;
-        emit("call void @duck.text." + runtime + "(ptr " + part + ")");
-      }
-    }
+    };
+    fieldsAt("%self", type);
+    helpers[name] = body + "  ret void\n}\n";
+    return name;
   }
   void retain(Value value) {
     if (recordValue(value.type) && functions.managed(value.type)) return eachManaged(value, "retain");
@@ -957,8 +1000,31 @@ class Generator {
     if (decimalValue(type)) return 36;
     return 8; // double, time, and pointer-sized handles on the bootstrap target.
   }
+  // The number of scalars a value holds inline, up to StackLocalScalars.
+  // LLVM's SROA splits a stack local into one value per scalar, so its cost
+  // follows this count, not the bytes: a 50 KB server record holding four
+  // game worlds had 51,672 scalars, and splitting it grew a Main of 5,000
+  // instructions to 167,000 and kept clang -O2 busy for many minutes.
+  static constexpr size_t StackLocalScalars = 1024;
+  std::map<std::string, size_t> recordScalarCounts;
+  size_t inlineScalars(const Type &type) {
+    if (fixedArray(type))
+      return std::min<unsigned long long>(StackLocalScalars, std::min<unsigned long long>(type.extent, StackLocalScalars) *
+                                                             inlineScalars(*type.element));
+    if (recordValue(type)) {
+      if (auto known = recordScalarCounts.find(type.record); known != recordScalarCounts.end()) return known->second;
+      size_t scalars = 0;
+      for (const auto &field : functions.records.at(type.record).fields) {
+        scalars += inlineScalars(field.type);
+        if (scalars >= StackLocalScalars) break;
+      }
+      return recordScalarCounts[type.record] = std::min(scalars, StackLocalScalars);
+    }
+    return 1;
+  }
   bool largeAggregate(const Type &type) {
-    return (recordValue(type) || fixedArray(type)) && inlinePayload(type) >= StackLocalLimit;
+    return (recordValue(type) || fixedArray(type)) &&
+           (inlinePayload(type) >= StackLocalLimit || inlineScalars(type) >= StackLocalScalars);
   }
   void initializeStorage(const Type &type, const std::string &value, const std::string &address) {
     if (value == "zeroinitializer" && largeAggregate(type)) {
@@ -1000,6 +1066,29 @@ class Generator {
   std::string elementCleanup(const Type &type) {
     if (trackedAlias(type)) return slotRelease(type);
 
+    if (type.depth == 1 && type.role == Type::Owner && recordValue(type.pointee())) {
+      // An owner moved into a task: dropping the slot closes and frees it.
+      usesHeapRuntime = true;
+      const auto &record = type.pointee().record;
+      const auto name = "@duck$cleanup.owner." + record;
+
+      if (!helpers.count(name)) {
+        std::string cleanup = "null";
+
+        if (functions.managed(type.pointee()) || functions.destructible(record)) {
+          cleanups.insert(record);
+          usesTextRuntime = true;
+          usesCollectionRuntime = true;
+          cleanup = "@duck$cleanup." + record;
+        }
+
+        helpers[name] = "define internal void " + name + "(ptr %slot) {\n  call void @duck.heap$drop(ptr %slot, i1 true, ptr " +
+                        cleanup + ")\n  ret void\n}\n";
+      }
+
+      return name;
+    }
+
     if (fileValue(type)) {
       usesFileRuntime = true;
       return "@duck.file$drop";
@@ -1008,6 +1097,11 @@ class Generator {
     if (taskValue(type)) {
       usesTaskRuntime = true;
       return "@duck.detached$dropSlot";
+    }
+
+    if (channelValue(type)) {
+      usesTaskRuntime = true;
+      return "@duck.channel$dropSlot";
     }
 
     if (funcValue(type)) {
@@ -1465,6 +1559,12 @@ class Generator {
       return;
     }
 
+    if (channelValue(value.type)) {
+      usesTaskRuntime = true;
+      emit("call void @duck.channel$free(ptr " + value.value + ")");
+      return;
+    }
+
     if (dynamicArray(value.type)) return freeArray(value.value, value.type);
 
     if (fixedArray(value.type)) {
@@ -1633,6 +1733,7 @@ class Generator {
 
     auto slot = fresh();
     allocations << "  " << slot << " = alloca " << irType(type) << '\n';
+    constructionSlots.insert(slot);
     emit("store " + irType(type) + " " + base + ", ptr " + slot);
     runDefaults(type.record, slot, skip, {}, calls, call, {});
     runOwnParts(type, slot, calls, call, {});
@@ -1878,7 +1979,7 @@ class Generator {
       return;
     }
 
-    if (fileValue(binding.type) || taskValue(binding.type)) {
+    if (fileValue(binding.type) || taskValue(binding.type) || channelValue(binding.type)) {
       if (destroy) release({binding.type, load(binding.value)});
 
       return;
@@ -1908,7 +2009,8 @@ class Generator {
 
     // A record's references are dropped from its storage, field by field. A
     // destructible one was destroyed in place; only its references remain.
-    if (recordValue(binding.type)) return eachManagedAt(binding.value, binding.type, "release");
+    if (recordValue(binding.type))
+      return emit("call void " + releaseHelper(binding.type) + "(ptr " + binding.value + ")");
 
     auto old = fresh();
     emit(old + " = load " + irType(binding.type) + ", ptr " + binding.value);
@@ -1933,6 +2035,60 @@ class Generator {
         if (binding->heapLocal) emit("call void @free(ptr " + binding->value + ")");
       }
     }
+  }
+  // Ends the current block by doing what cleanupScopes(first) does and then
+  // `tail`, a terminator, through a chain of shared blocks: one per local
+  // released, each going on to the block that releases the rest and leaves
+  // the same way. Exits that differ only in their innermost locals share the
+  // rest of the chain. A call that may unwind exits on that path, and writing
+  // the whole cleanup out after each one made a server Main with 229 such
+  // calls grow to 176,000 instructions once LLVM inlined the runtime, with
+  // clang -O2 running for many minutes. Sharing is sound: a block reads only
+  // its local's storage, made at the declaration, and every exit with that
+  // local live comes after its declaration in its scope.
+  std::map<std::string, std::string> sharedExits;
+  void exitThroughCleanup(size_t first, const std::string &tail) {
+    std::vector<const Binding *> owned; // In release order, as cleanupScopes runs them.
+
+    for (size_t i = scopes.size(); i > first; --i) {
+      const size_t start = owned.size();
+
+      for (const auto &[name, binding] : scopes[i - 1]) {
+        (void)name;
+
+        if (binding.owned) owned.push_back(&binding);
+      }
+
+      std::sort(owned.begin() + std::ptrdiff_t(start), owned.end(),
+                [](const Binding *a, const Binding *b) { return a->order > b->order; });
+    }
+
+    // keys[k] names the chain that releases owned[k..] and then runs tail.
+    std::vector<std::string> keys(owned.size() + 1);
+    keys.back() = tail;
+
+    for (size_t k = owned.size(); k-- > 0;)
+      keys[k] = keys[k + 1] + "|" + std::to_string(owned[k]->order) + ":" + owned[k]->value +
+                (owned[k]->heapLocal ? "*" : "");
+
+    for (size_t k = 0; k <= owned.size(); ++k) {
+      if (const auto shared = sharedExits.find(keys[k]); shared != sharedExits.end()) {
+        emit("br label %" + shared->second);
+        return;
+      }
+
+      const auto block = label();
+      sharedExits[keys[k]] = block;
+      emit("br label %" + block);
+      startBlock(block);
+
+      if (k == owned.size()) break;
+
+      releaseBinding(*owned[k], !owned[k]->value.empty()); // As cleanupScopes with nothing moved.
+      if (owned[k]->heapLocal) emit("call void @free(ptr " + owned[k]->value + ")");
+    }
+
+    emit(tail);
   }
   // Loads the underlying value of an enum member index. A constant index
   // selects the constant directly.
@@ -2477,16 +2633,13 @@ class Generator {
       emit("br i1 " + same + ", label %" + hit + ", label %" + miss);
       startBlock(hit);
       emit("store ptr null, ptr @duck$scope.unwind");
-      cleanupScopes(loops[i].scopeDepth);
-      emit("br label %" + loops[i].exit);
+      exitThroughCleanup(loops[i].scopeDepth, "br label %" + loops[i].exit);
       startBlock(miss);
     }
 
-    cleanupScopes(0);
-
-    if (functionResult == Type::Void) emit("ret void");
-    else emit("ret " + irType(functionResult) + " " + defaultValue(functionResult));
-
+    exitThroughCleanup(0, functionResult == Type::Void
+                              ? "ret void"
+                              : "ret " + irType(functionResult) + " " + defaultValue(functionResult));
     startBlock(proceed);
   }
   bool mayUnwind(const std::string &target) const { return analysis.unwinders && analysis.unwinders->count(target); }
@@ -2738,7 +2891,7 @@ class Generator {
       allocations << "  " << address << " = alloca " << irType(value.type) << '\n';
 
     if ((managedValue(value.type) || funcValue(value.type) || collectionValue(value.type) ||
-         fileValue(value.type) || taskValue(value.type) || dynamicArray(value.type)) &&
+         fileValue(value.type) || taskValue(value.type) || channelValue(value.type) || dynamicArray(value.type)) &&
         value.value.empty())
       value.value = "null";
 
@@ -3159,6 +3312,13 @@ class Generator {
     return {type, value};
   }
   Value lowerCollectionMember(const Expr &e, const std::string &name) {
+    if (name == "ChannelCount") {
+      usesTaskRuntime = true;
+      auto count = fresh();
+      emit(count + " = call i64 @duck.channel$count(ptr " + location(*e.args[0]).value + ")");
+      return {Type::Long, count};
+    }
+
     if (TokenText(name).kind() == Tok::Done) {
       usesTaskRuntime = true;
       auto done = fresh();
@@ -3277,10 +3437,74 @@ class Generator {
          sizeOf(leaf) + ", i64 " + std::to_string(count) + ")");
     return {Type::Long, moved};
   }
+  // The element size and cleanup a channel's runtime calls take.
+  std::string channelShape(const Type &channel) {
+    usesTaskRuntime = true;
+    const auto &element = *channel.element;
+    return "i64 " + sizeOf(element) + ", ptr " + elementCleanup(element);
+  }
+  // Sends v: the channel gets an element of its own. Text is copied, since
+  // its count is not atomic and the other thread will release it.
+  void channelSend(const std::string &slot, const Type &channel, const Expr &operand) {
+    const auto &element = *channel.element;
+    auto value = convert(expression(operand), element);
+
+    if (managedText(element)) {
+      usesTextRuntime = true;
+      auto own = fresh();
+      emit(own + " = call ptr @duck.text.own(ptr " + value.value + ", i64 " + textWidth(element) + ")");
+      release(value);
+      value = {element, own};
+    }
+
+    auto temporary = fresh();
+    allocations << "  " << temporary << " = alloca " << irType(element) << '\n';
+    emit("store " + irType(element) + " " + value.value + ", ptr " + temporary);
+    emit("call void @duck.channel$send(ptr " + slot + ", " + channelShape(channel) + ", ptr " + temporary + ")");
+  }
+  Value lowerChannelCall(const Expr &e, const std::string &name) {
+    const auto channel = analysis.expressionTypes.count(e.receiver.get())
+                             ? analysis.expressionTypes.at(e.receiver.get())
+                             : location(*e.receiver).type;
+    const auto slot = location(*e.receiver).value;
+
+    if (name == "Send") {
+      channelSend(slot, channel, *e.args[0]);
+      return {Type::Void, ""};
+    }
+
+    if (name == "Close") {
+      emit("call void @duck.channel$close(ptr " + slot + ", " + channelShape(channel) + ")");
+      return {Type::Void, ""};
+    }
+
+    // Take and TryTake always assign: the element, or the type's default.
+    const auto &element = *channel.element;
+    auto temporary = fresh(), taken = fresh(), fill = label(), ready = label();
+    allocations << "  " << temporary << " = alloca " << irType(element) << '\n';
+    emit(taken + " = call i1 @duck.channel$take(ptr " + slot + ", " + channelShape(channel) + ", ptr " + temporary +
+         ", i1 " + (name == "Take" ? "true" : "false") + ")");
+    emit("br i1 " + taken + ", label %" + ready + ", label %" + fill);
+    startBlock(fill);
+    const auto empty = missingElement(element);
+    emit("store " + irType(element) + " " + empty.value + ", ptr " + temporary);
+    emit("br label %" + ready);
+    startBlock(ready);
+    auto address = location(*e.args[0]);
+    address.box.clear();
+    releaseBinding(address);
+    auto received = fresh();
+    emit(received + " = load " + irType(element) + ", ptr " + temporary);
+    emit("store " + irType(element) + " " + received + ", ptr " + address.value);
+    return {Type::Bool, taken};
+  }
   Value lowerCall(const Expr &e) {
     const TokenText &op = e.token.text;
 
     if (auto file = analysis.fileCalls.find(&e); file != analysis.fileCalls.end()) return lowerFileCall(e, file->second);
+
+    if (auto channel = analysis.channelCalls.find(&e); channel != analysis.channelCalls.end())
+      return lowerChannelCall(e, channel->second);
 
     if (auto task = analysis.taskCalls.find(&e); task != analysis.taskCalls.end()) {
       usesTaskRuntime = true;
@@ -4325,8 +4549,9 @@ class Generator {
          " ], [ " + b.value + ", %" + rightEnd + " ]");
     return {Type::Bool, id};
   }
-  // `P{ body }`: the body's closure holds nothing (Semantics rejects captures),
-  // so it is a constant and the new thread may outlive this frame.
+  // `P{ body }`: the body's closure holds only the task's own copies of
+  // plain values (Semantics rejects anything shared), so the new thread may
+  // outlive this frame. The task owns the closure and releases it at the end.
   Value detachedTask(const Expr &e) {
     usesTaskRuntime = true;
     const auto closure = expression(*e.args[0]);
@@ -4334,6 +4559,7 @@ class Generator {
     thunks << "define internal i32 " << entry << "(ptr %env) {\nentry:\n"
            << "  %slot = getelementptr i8, ptr %env, i64 16\n"
            << "  %fn = load ptr, ptr %slot\n  call void %fn(ptr %env)\n"
+           << "  call void @duck.cell$release(ptr %env)\n"
            << "  ret i32 0\n}\n\n";
     auto handle = fresh();
     emit(handle + " = call ptr @duck.detached$start(ptr " + entry + ", ptr " + closure.value + ")");
@@ -4651,7 +4877,58 @@ class Generator {
       const auto target = captureSlot(cell, word);
       const auto offset = std::to_string(24 + 8 * word);
 
-      if (capture.kind == Capture::Box) {
+      if (capture.kind == Capture::Move) {
+        // P[::x]: the word moves into a box of the task's own and the local is
+        // left empty. An owner must not be aliased: heap$transfer traps if it
+        // is, and otherwise gives the plain payload address.
+        auto held = fresh(), box = fresh(), payload = fresh();
+        emit(held + " = load ptr, ptr " + binding.value);
+
+        if (capture.type.role == Type::Owner) {
+          usesHeapRuntime = true;
+          auto alone = fresh();
+          emit(alone + " = call ptr @duck.heap$transfer(ptr " + held + ")");
+          held = alone;
+        }
+
+        emit("store ptr null, ptr " + binding.value);
+        emit(box + " = call ptr @duck.box$new(i64 8, ptr " + elementCleanup(capture.type) + ")");
+        emit(payload + " = getelementptr i8, ptr " + box + ", i64 32");
+        emit("store ptr " + held + ", ptr " + payload);
+        emit("store ptr " + box + ", ptr " + target);
+        dispose += "  %s" + offset + " = getelementptr i8, ptr %c, i64 " + offset + "\n  %b" + offset +
+                   " = load ptr, ptr %s" + offset + "\n  call void @duck.cell$release(ptr %b" + offset + ")\n";
+        ++word;
+      } else if (capture.kind == Capture::Copy) {
+        // A task's own copy, in a fresh box: nothing it holds is shared.
+        auto box = fresh(), payload = fresh();
+        emit(box + " = call ptr @duck.box$new(i64 " + sizeOf(capture.type) + ", ptr " + elementCleanup(capture.type) +
+             ")");
+        emit(payload + " = getelementptr i8, ptr " + box + ", i64 32");
+
+        if (largeAggregate(capture.type))
+          emit("call void @llvm.memmove.p0.p0.i64(ptr " + payload + ", ptr " + binding.value + ", i64 " +
+               sizeOf(capture.type) + ", i1 false)");
+        else {
+          auto value = fresh();
+          emit(value + " = load " + irType(capture.type) + ", ptr " + binding.value);
+
+          if (managedText(capture.type)) {
+            // Text counts are not atomic, so the task gets text of its own.
+            usesTextRuntime = true;
+            auto own = fresh();
+            emit(own + " = call ptr @duck.text.own(ptr " + value + ", i64 " + textWidth(capture.type) + ")");
+            value = own;
+          }
+
+          emit("store " + irType(capture.type) + " " + value + ", ptr " + payload);
+        }
+
+        emit("store ptr " + box + ", ptr " + target);
+        dispose += "  %s" + offset + " = getelementptr i8, ptr %c, i64 " + offset + "\n  %b" + offset +
+                   " = load ptr, ptr %s" + offset + "\n  call void @duck.cell$release(ptr %b" + offset + ")\n";
+        ++word;
+      } else if (capture.kind == Capture::Box) {
         auto box = fresh();
         emit(box + " = load ptr, ptr " + binding.box);
         emit("call void @duck.cell$retain(ptr " + box + ")");
@@ -4721,7 +4998,7 @@ class Generator {
     for (const auto &capture : info.captures) {
       const auto slot = captureSlot("%env", word++);
 
-      if (capture.kind == Capture::Box) {
+      if (capture.kind == Capture::Box || capture.kind == Capture::Copy || capture.kind == Capture::Move) {
         auto payload = fresh();
         const auto box = load(slot);
         emit(payload + " = getelementptr i8, ptr " + box + ", i64 32");
@@ -6012,6 +6289,9 @@ class Generator {
     release(v);
   }
   void lowerAssignment(const Stmt &s) {
+    if (analysis.channelSends.count(&s))
+      return channelSend(location(*s.target).value, location(*s.target).type, *s.expr);
+
     if (const auto type = analysis.expressionTypes.at(s.target.get());
         (dynamicArray(type) || collectionValue(type)) && s.kind != StmtKind::Assign) {
       mutate(*s.target, assignmentOperator(s.kind), s.expr.get(), false);
@@ -6048,6 +6328,18 @@ class Generator {
       return;
     }
 
+    if (s.kind != StmtKind::Assign && atomicStaticTarget(target)) {
+      atomicUpdate(s, address);
+
+      if (!skip.empty()) {
+        guardedSlots.erase(&target);
+        emit("br label %" + skip);
+        startBlock(skip);
+      }
+
+      return;
+    }
+
     Value v;
 
     if (s.kind == StmtKind::Assign) {
@@ -6074,6 +6366,54 @@ class Generator {
       emit("br label %" + skip);
       startBlock(skip);
     }
+  }
+  // A static shared with a task and used outside ${ }: each access is atomic.
+  bool atomicStaticTarget(const Expr &target) const {
+    if (!analysis.atomicStatics) return false;
+
+    const auto field = analysis.staticFields.find(&target);
+    return field != analysis.staticFields.end() && analysis.atomicStatics->count(field->second);
+  }
+  // `x op= v` on an atomic static: a compare-and-swap loop, so no update from
+  // another thread is lost. The operand is evaluated once, before the loop;
+  // it cannot read x, since a statement touching x twice is not made atomic.
+  void atomicUpdate(const Stmt &s, const Binding &address) {
+    const auto &type = address.type;
+    const auto stored = irType(type);
+    const bool boolean = type == Type::Bool;
+    const auto word = boolean ? std::string("i8") : floating(type) ? (type == Type::Float ? "i32" : "i64") : stored;
+    const auto align = std::to_string(boolean ? 1 : type == Type::Float ? 4 : type == Type::Double ? 8
+                                                   : enumValue(type)    ? 4
+                                                                        : integerWidth(type) / 8);
+    auto operand = s.expr ? expression(*s.expr) : convert({Type::Int, "1"}, type);
+    auto slot = fresh(), first = fresh(), loop = label(), done = label();
+    allocations << "  " << slot << " = alloca " << word << '\n';
+    emit(first + " = load atomic " + word + ", ptr " + address.value + " seq_cst, align " + align);
+    emit("store " + word + " " + first + ", ptr " + slot);
+    emit("br label %" + loop);
+    startBlock(loop);
+    auto current = fresh(), old = fresh();
+    emit(current + " = load " + word + ", ptr " + slot);
+
+    if (boolean) emit(old + " = trunc i8 " + current + " to i1");
+    else if (floating(type)) emit(old + " = bitcast " + word + " " + current + " to " + stored);
+    else old = current;
+
+    auto updated = binary(compoundOperator(s.kind), {type, old}, operand);
+    auto replacement = fresh();
+
+    if (boolean) emit(replacement + " = zext i1 " + updated.value + " to i8");
+    else if (floating(type)) emit(replacement + " = bitcast " + stored + " " + updated.value + " to " + word);
+    else replacement = updated.value;
+
+    auto pair = fresh(), seen = fresh(), swapped = fresh();
+    emit(pair + " = cmpxchg ptr " + address.value + ", " + word + " " + current + ", " + word + " " + replacement +
+         " seq_cst seq_cst, align " + align);
+    emit(seen + " = extractvalue { " + word + ", i1 } " + pair + ", 0");
+    emit(swapped + " = extractvalue { " + word + ", i1 } " + pair + ", 1");
+    emit("store " + word + " " + seen + ", ptr " + slot);
+    emit("br i1 " + swapped + ", label %" + done + ", label %" + loop);
+    startBlock(done);
   }
   // A statement that evaluates expressions and has no branches of its own.
   bool simpleStatement(const Stmt &s) {
@@ -6229,6 +6569,72 @@ FunctionIR lowerFunction(const Function &function, const Symbols &symbols,
   if (!context) context = &own.emplace(symbols);
 
   return Generator(symbols, analysis, function.name.text, *context).generate(function);
+}
+void makeStaticsAtomic(std::string &ir, const std::set<std::string> &statics, const Symbols &symbols) {
+  // `%v = load T, ptr @duck$static.N` and `store T v, ptr @duck$static.N`,
+  // as lowering writes them: the global ends the line.
+  std::string result;
+  result.reserve(ir.size() + ir.size() / 16);
+  size_t start = 0, temporaries = 0;
+  const std::string marker = ", ptr @duck$static.";
+
+  while (start < ir.size()) {
+    auto end = ir.find('\n', start);
+
+    if (end == std::string::npos) end = ir.size();
+
+    std::string line = ir.substr(start, end - start);
+    const bool crlf = !line.empty() && line.back() == '\r';
+
+    if (crlf) line.pop_back();
+
+    const auto at = line.find(marker);
+    std::string name = at == std::string::npos ? std::string() : line.substr(at + marker.size());
+
+    if (!name.empty() && statics.count(name)) {
+      const auto &type = symbols.statics.at(name).type;
+      const bool boolean = type == Type::Bool;
+      const auto stored = irType(type);
+      const auto word = boolean ? std::string("i8") : stored;
+      const auto align = std::to_string(boolean ? 1 : type == Type::Float ? 4 : type == Type::Double ? 8
+                                                   : enumValue(type)    ? 4
+                                                                        : integerWidth(type) / 8);
+      const auto global = line.substr(at + 2);
+      const auto loadAt = line.find(" = load " + stored + ", ptr @");
+      const auto storeAt = line.find("store " + stored + " ");
+      const auto indent = line.substr(0, line.find_first_not_of(' '));
+
+      if (loadAt != std::string::npos) {
+        const auto value = line.substr(indent.size(), loadAt - indent.size());
+
+        if (boolean) {
+          const auto raw = "%atomic." + std::to_string(temporaries++);
+          line = indent + raw + " = load atomic i8, " + global + " seq_cst, align 1\n" + indent + value +
+                 " = trunc i8 " + raw + " to i1";
+        } else
+          line = indent + value + " = load atomic " + word + ", " + global + " seq_cst, align " + align;
+      } else if (storeAt != std::string::npos && storeAt == indent.size()) {
+        const auto operandAt = storeAt + 6 + stored.size() + 1;
+        const auto value = line.substr(operandAt, at - operandAt);
+
+        if (boolean) {
+          const auto raw = "%atomic." + std::to_string(temporaries++);
+          line = indent + raw + " = zext i1 " + value + " to i8\n" + indent + "store atomic i8 " + raw + ", " + global +
+                 " seq_cst, align 1";
+        } else
+          line = indent + "store atomic " + word + " " + value + ", " + global + " seq_cst, align " + align;
+      }
+    }
+
+    result += line;
+
+    if (crlf) result += '\r';
+    if (end < ir.size()) result += '\n';
+
+    start = end + 1;
+  }
+
+  ir = std::move(result);
 }
 // The definitions of the native vector and matrix types a module mentions.
 // Matrices go first because defining one mentions its column vector.
@@ -6486,10 +6892,13 @@ std::string emitDestroys(const Symbols &symbols, std::set<std::string> container
         continue;
       }
 
-      if (fileValue(field.type) || taskValue(field.type)) {
+      if (fileValue(field.type) || taskValue(field.type) || channelValue(field.type)) {
         const auto part = "%field" + std::to_string(i);
         ir += "  " + part + " = getelementptr %struct." + record + ", ptr %self, i32 0, i32 " + std::to_string(i) +
-              "\n  call void " + (fileValue(field.type) ? "@duck.file$drop" : "@duck.detached$dropSlot") +
+              "\n  call void " +
+              (fileValue(field.type)   ? "@duck.file$drop"
+               : taskValue(field.type) ? "@duck.detached$dropSlot"
+                                       : "@duck.channel$dropSlot") +
               "(ptr " + part + ")\n";
         continue;
       }

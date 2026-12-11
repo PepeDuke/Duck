@@ -62,7 +62,7 @@ void freezeSources(bool frozen);
   X(Length, "Length") X(CodeUnitAt, "CodeUnitAt") X(IsOpen, "IsOpen") X(CountProperty, "Count") X(Min, "Min")    \
   X(Max, "Max") X(NameProperty, "Name") X(Value, "Value") X(ImplicitValue, "value") X(AreEqual, "AreEqual")      \
   X(Fail, "Fail") X(IsTrue, "IsTrue") X(Start, "start") X(End, "end") X(Args, "args") X(Pair, "pair")            \
-  X(Queue, "queue") X(Stack, "stack") X(Lambda, "$lambda") X(Children, "$children") X(Self, "$self")             \
+  X(Queue, "queue") X(Stack, "stack") X(Channel, "channel") X(Lambda, "$lambda") X(Children, "$children") X(Self, "$self")             \
   X(HeldScope, "$scope") X(HeldUse, "$use") X(Ordered, "$ordered") X(SelfMarkup, "$self.$markup")                \
   X(FirstScript, "$exec.0") X(MacroValue, "$value") X(MacroResult, "$result") X(MacroEnd, "$end")                \
   X(AddDays, "AddDays") X(DateOf, "DateOf") X(Day, "Day") X(DayOfWeek, "DayOfWeek")                              \
@@ -391,7 +391,8 @@ struct Type {
     Array,              // `element` holds the element type; `extent` is 0 when dynamic.
     Func,               // A callable; `signature` is null until inferred from its initializer.
     File,               // An open file handle (the C FILE*), null while closed.
-    Task                // A thread started by P{ }: its runtime record, null when none.
+    Task,               // A thread started by P{ }: its runtime record, null when none.
+    Channel             // A queue threads share; `element` holds its type. Null until first used.
   };
   enum Role { Raw, Owner, Alias };
   Role role = Raw;
@@ -576,6 +577,8 @@ inline bool fileValue(const Type &t) { return !t.depth && t.base == Type::File; 
 // record, null when there is none. When its variable, field, or temporary
 // dies, the task is asked to stop and then waited for.
 inline bool taskValue(const Type &t) { return !t.depth && t.base == Type::Task; }
+// `T channel`: a move-only handle to a queue that tasks and other code share.
+inline bool channelValue(const Type &t) { return !t.depth && t.base == Type::Channel; }
 // A markup value holds a tree's top-level elements: a queue of element nodes.
 // Being a collection, it is a move-only handle that is null while empty.
 inline Type elementType() {

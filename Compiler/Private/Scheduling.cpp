@@ -99,6 +99,9 @@ std::string explainUnsafe(const UnsafeCause &first, const std::string &firstSubj
     case UnsafeCause::ThreadState:
       step = subject + " reads P.Stopping or a task's Done" + at + ", which another thread changes";
       break;
+    case UnsafeCause::Channel:
+      step = subject + " uses a channel" + at + ", which other threads share";
+      break;
     case UnsafeCause::Address:
       step = subject + " takes an address or dereferences a pointer" + at;
       break;
@@ -293,6 +296,12 @@ class EffectWalker {
   std::map<std::string, EffectSet> callableLocals;
   unsigned counter = 0;
   EffectSet current;
+  // A `P{ }` body's copied captures: locals of its own, not shared storage.
+  const FunctionAnalysis::LambdaInfo *task = nullptr;
+  // How often the current statement touches each static outside ${ }, and how
+  // many ${ } blocks enclose the walk.
+  std::map<std::string, int> statementTouches;
+  int orderedDepth = 0;
 
   Place *find(const std::string &name) {
     for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope)
@@ -406,9 +415,14 @@ class EffectWalker {
     return found == a.expressionTypes.end() ? nullptr : &found->second;
   }
   // A static touched here counts as bare until an enclosing `${ }` claims it.
+  // A channel synchronizes itself, so it never needs ${ }.
   void touched(const Resource &resource) {
-    if (resource.kind == Resource::Static && !symbols.statics.at(resource.root).constant)
+    if (resource.kind == Resource::Static && !symbols.statics.at(resource.root).constant &&
+        !channelValue(symbols.statics.at(resource.root).type)) {
       current.bareStatics.insert(resource.root);
+
+      if (!orderedDepth) ++statementTouches[resource.root];
+    }
   }
   void read(const Expr &e) {
     auto found = place(e);
@@ -483,17 +497,21 @@ class EffectWalker {
     map(callee.reads, result.reads);
     map(callee.writes, result.writes);
     result.bareStatics.insert(callee.bareStatics.begin(), callee.bareStatics.end());
+    result.unatomicStatics.insert(callee.unatomicStatics.begin(), callee.unatomicStatics.end());
 
     // A static passed by reference is touched wherever the callee touches the
     // parameter. Parameters the callee only reaches inside `${ }` are not
     // tracked apart, so any use counts as bare: the check errs toward ${ }.
+    // The callee reaches it through a pointer, so it cannot be made atomic.
     for (const auto &[index, argument] : bound)
       if (argument && argument->resource.kind == Resource::Static)
         for (const auto *set : {&callee.reads, &callee.writes})
           for (const auto &resource : *set)
             if (resource.kind == Resource::Parameter && resource.parameter == index &&
-                !symbols.statics.at(argument->resource.root).constant)
+                !symbols.statics.at(argument->resource.root).constant) {
               result.bareStatics.insert(argument->resource.root);
+              result.unatomicStatics.insert(argument->resource.root);
+            }
 
     if (callee.locks)
       for (const auto &[index, argument] : bound) {
@@ -586,6 +604,18 @@ class EffectWalker {
     // The bytes may have just been written by native code: stay in order with it.
     if (op == Tok::NameFromBytes && a.calendarCalls.count(&e)) external(e.token, UnsafeCause::RawMemory);
     if (e.receiver && memberName(op) == "Clear" && !a.callTargets.count(&e)) return write(*e.receiver, true);
+
+    // Another thread may send or take at any moment: a channel call is a barrier.
+    if (const auto channel = a.channelCalls.find(&e); channel != a.channelCalls.end()) {
+      unknown(e.token, UnsafeCause::Channel);
+      read(*e.receiver);
+
+      for (const auto &argument : e.args)
+        if (channel->second == "Take" || channel->second == "TryTake") write(*argument, false);
+        else expression(*argument);
+
+      return;
+    }
 
     // File methods do I/O, so they stay in order with other external effects.
     if (const auto file = a.fileCalls.find(&e); file != a.fileCalls.end()) {
@@ -690,6 +720,7 @@ class EffectWalker {
       if (a.enumMembers.count(&e) || a.integerConstants.count(&e) || a.functionValues.count(&e)) return;
       if (const auto member = a.collectionMembers.find(&e); member != a.collectionMembers.end()) {
         if (TokenText(member->second).kind() == Tok::Done) unknown(e.token, UnsafeCause::ThreadState);
+        if (member->second == "ChannelCount") unknown(e.token, UnsafeCause::Channel);
         return read(*e.args[0]);
       }
       if (a.enumProperties.count(&e)) return expression(*e.args[0]);
@@ -774,7 +805,9 @@ class EffectWalker {
     current = {};
     std::set<std::string> inside;
     activeBlocks.push_back(&inside);
+    ++orderedDepth;
     list(s.body);
+    --orderedDepth;
     activeBlocks.pop_back();
 
     FunctionAnalysis::OrderedLocks locks;
@@ -810,6 +843,7 @@ class EffectWalker {
     outside(current.reads);
     outside(current.writes);
     current.bareStatics.clear(); // Everything inside is touched under this block's locks.
+    current.unatomicStatics.clear();
     current.locks = current.locks || locks.exclusive || !locks.places.empty();
     current.exclusive = current.exclusive || locks.exclusive;
 
@@ -822,11 +856,26 @@ class EffectWalker {
     // Effects only ever add to `current` (a `${ }` block and a lambda keep
     // their own), so without a recording the statement can add to it directly
     // instead of collecting into a fresh set that is merged back level by level.
-    if (!recording || !recording->effects) return effects(s);
+    // A static touched twice by one statement outside ${ } (as `x = x + 1`
+    // does) cannot be one atomic operation; nested statements count apart.
+    auto enclosing = std::move(statementTouches);
+    statementTouches.clear();
+    auto twice = [&] {
+      for (const auto &[root, count] : statementTouches)
+        if (count > 1) current.unatomicStatics.insert(root);
+
+      statementTouches = std::move(enclosing);
+    };
+
+    if (!recording || !recording->effects) {
+      effects(s);
+      return twice();
+    }
 
     auto outer = std::move(current);
     current = {};
     effects(s);
+    twice();
     recording->statements[&s] = current;
     outer.merge(std::move(current));
     current = std::move(outer);
@@ -1067,6 +1116,11 @@ class EffectWalker {
     if (assignment(s.kind)) {
       if (s.expr) expression(*s.expr);
 
+      if (a.channelSends.count(&s)) {
+        read(*s.target);
+        return unknown(s.target->token, UnsafeCause::Channel);
+      }
+
       if (s.target->kind == ExprKind::Guard || a.properties.count(s.target.get()))
         return unknown(s.target->token, UnsafeCause::UntrackedStorage);
 
@@ -1180,10 +1234,20 @@ public:
       } else declare(p.name, p.type);
     }
 
+    if (task)
+      for (const auto &capture : task->captures)
+        if (capture.kind == FunctionAnalysis::Capture::Copy || capture.kind == FunctionAnalysis::Capture::Move)
+          declare(capture.token, capture.type);
+
     if (a.scopeEffects) unknown(f.name, UnsafeCause::NamedScopes);
 
     list(f.body);
     return current;
+  }
+  // Walks a `P{ }` body, whose copied captures are its own locals.
+  EffectWalker &forTask(const Expr &start) {
+    task = &a.lambdas.at(start.args[0].get());
+    return *this;
   }
 };
 
@@ -1685,7 +1749,8 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
       if (summary.reads.size() == effects.reads.size() && summary.writes.size() == effects.writes.size() &&
           summary.unknown == effects.unknown && summary.external == effects.external &&
           summary.locks == effects.locks && summary.exclusive == effects.exclusive &&
-          summary.bareStatics.size() == effects.bareStatics.size())
+          summary.bareStatics.size() == effects.bareStatics.size() &&
+          summary.unatomicStatics.size() == effects.unatomicStatics.size())
         continue;
 
       static_cast<EffectSet &>(summary) = std::move(effects);
@@ -1930,7 +1995,9 @@ void planOrderedBlocks(const Function &function, const EffectTable &effects, con
     // like any function's, rather than taking the scheduler-wide exclusion
     // that other lambdas' blocks take.
     for (const auto *task : analysis.detached)
-      EffectWalker(*task->args[0]->lambda, analysis, symbols, effects, !entry, shared->overridden, &recording).run();
+      EffectWalker(*task->args[0]->lambda, analysis, symbols, effects, !entry, shared->overridden, &recording)
+          .forTask(*task)
+          .run();
   }
 
   analysis.orderedLocks = std::move(recording.ordered);
@@ -1940,11 +2007,50 @@ void planOrderedBlocks(const Function &function, const EffectTable &effects, con
   }
 }
 
-void checkTaskStatics(const std::vector<const Function *> &functions, const std::vector<FunctionAnalysis> &analyses,
-                      const EffectTable &effects, const Symbols &symbols, bool entry, const SchedulingIndex *shared) {
+namespace {
+// Data whose bytes are the whole value: copying them shares nothing.
+bool copiedByValue(const Type &type, const Symbols &symbols) {
+  if (plainValue(type)) return true;
+  if (fixedArray(type)) return copiedByValue(*type.element, symbols);
+  if (!recordValue(type) || symbols.destructible(type.record)) return false;
+
+  for (const auto &field : symbols.records.at(type.record).fields)
+    if (!field.scope.empty() || !copiedByValue(field.type, symbols)) return false;
+
+  return true;
+}
+} // namespace
+
+bool atomicStatic(const Type &type) {
+  if (type.depth || type.role != Type::Raw) return false;
+  if (type == Type::Bool || floating(type) || enumValue(type)) return true;
+
+  const auto width = integerWidth(type);
+  return width == 8 || width == 16 || width == 32 || width == 64;
+}
+
+bool taskShareable(const Type &type, const Symbols &symbols) {
+  return (managedText(type) && !type.depth && type.role == Type::Raw) || copiedByValue(type, symbols);
+}
+
+bool taskMovable(const Type &type, const Symbols &symbols) {
+  if (channelValue(type) || taskValue(type)) return true;
+  if (dynamicArray(type)) return copiedByValue(*type.element, symbols);
+  if (collectionValue(type))
+    return !markupValue(type) && copiedByValue(*type.element, symbols) &&
+           (!type.key || copiedByValue(*type.key, symbols));
+
+  if (type.depth == 1 && type.role == Type::Owner) return copiedByValue(type.pointee(), symbols);
+
+  return false;
+}
+
+std::set<std::string> checkTaskStatics(const std::vector<const Function *> &functions,
+                                       const std::vector<FunctionAnalysis> &analyses, const EffectTable &effects,
+                                       const Symbols &symbols, bool entry, const SchedulingIndex *shared) {
   struct Task {
     const Expr *start;
-    std::set<std::string> bare, all;
+    std::set<std::string> bare, all, unatomic;
   };
   // Every mutable static an effect set reads or writes, inside ${ } or not.
   auto touchedStatics = [&](const EffectSet &set) {
@@ -1980,12 +2086,32 @@ void checkTaskStatics(const std::vector<const Function *> &functions, const std:
 
       for (const auto &s : body.body) visitStatement(*s, mark, ignore);
 
-      auto found = EffectWalker(body, analyses[i], symbols, effects, !entry, shared->overridden, nullptr).run();
-      tasks.push_back({start, found.bareStatics, touchedStatics(found)});
+      auto found =
+          EffectWalker(body, analyses[i], symbols, effects, !entry, shared->overridden, nullptr).forTask(*start).run();
+      tasks.push_back({start, found.bareStatics, touchedStatics(found), found.unatomicStatics});
     }
   }
 
-  if (tasks.empty()) return;
+  if (tasks.empty()) return {};
+
+  // Statics some code uses bare in a way one atomic operation cannot cover.
+  std::set<std::string> unatomic;
+
+  for (const auto &task : tasks) unatomic.insert(task.unatomic.begin(), task.unatomic.end());
+
+  for (const auto *function : functions)
+    if (const auto summary = effects.find(function->name.text); summary != effects.end())
+      unatomic.insert(summary->second.unatomicStatics.begin(), summary->second.unatomicStatics.end());
+
+  // A shared word-sized static every bare use of which is one load, one store
+  // or one update: each access is made atomic, so no access races.
+  std::set<std::string> atomics;
+  auto atomicOk = [&](const std::string &name) {
+    if (!atomicStatic(symbols.statics.at(name).type) || unatomic.count(name)) return false;
+
+    atomics.insert(name);
+    return true;
+  };
 
   // Who calls each function: a task body, or another function by name.
   std::map<std::string, std::set<std::string>> callers;
@@ -2027,9 +2153,15 @@ void checkTaskStatics(const std::vector<const Function *> &functions, const std:
     if (const auto at = name.find(".$"); at != std::string::npos) name.erase(at + 1, 1);
     return name;
   };
-  auto rule = [](const std::string &name) {
-    return "a static shared with a task needs ${ } around every access to it, in the task and outside it; "
-           "put each access to '" + name + "' in a ${ } block, or leave the static to the task alone";
+  auto rule = [&](const std::string &name) {
+    std::string text = "a static shared with a task needs ${ } around every access to it, in the task and outside it; "
+                       "put each access to '" + name + "' in a ${ } block, or leave the static to the task alone";
+
+    if (atomicStatic(symbols.statics.at(name).type))
+      text += "; or touch it at most once per statement everywhere (x += 1 rather than x = x + 1, and never by "
+              "reference), and every access is made atomic";
+
+    return text;
   };
 
   // A static touched by a task and by other code is shared, and every access
@@ -2050,21 +2182,24 @@ void checkTaskStatics(const std::vector<const Function *> &functions, const std:
         const auto where = "'" + shown(function.name.text) + "' (" + sourcePath(function.name.source) + ":" +
                            std::to_string(function.name.line) + ")";
 
-        if (task.bare.count(name))
+        if (task.bare.count(name) && !atomicOk(name))
           fail(task.start->token, "this task uses static '" + name + "' outside ${ }, and " + where +
                                       " uses it too; " + rule(name));
 
-        if (summary->second.bareStatics.count(name))
+        if (summary->second.bareStatics.count(name) && !atomicOk(name))
           fail(task.start->token, where + " uses static '" + name + "' outside ${ }, and this task uses it too; " +
                                       rule(name));
       }
 
       for (size_t other = 0; other < t; ++other)
-        if (tasks[other].all.count(name) && (task.bare.count(name) || tasks[other].bare.count(name)))
+        if (tasks[other].all.count(name) && (task.bare.count(name) || tasks[other].bare.count(name)) &&
+            !atomicOk(name))
           fail(task.start->token, "this task and the one at line " + std::to_string(tasks[other].start->token.line) +
                                       " both use static '" + name + "', and one of them outside ${ }; " + rule(name));
     }
   }
+
+  return atomics;
 }
 
 void scheduleTasks(const Program &program, size_t index, const EffectTable &effects, const Symbols &symbols,

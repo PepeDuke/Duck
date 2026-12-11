@@ -643,11 +643,12 @@ static void declareStatics(Symbols &symbols, const Program &program) {
 
     // Array elements are checked once every container is known.
     // A static task is never destroyed: the program stops and waits for it at exit.
+    // A static channel is never freed either: tasks may use it until exit.
     if (field.scope.empty() && !(numeric(t) || t == Type::Bool || enumValue(t) || t == Type::Pointer || recordValue(t) ||
-          managedValue(t) || arrayValue(t) || taskValue(t)))
+          managedValue(t) || arrayValue(t) || taskValue(t) || channelValue(t)))
       fail(field.name, "static fields of type " + typeName(t) +
                            " are not supported yet; use a number, bool, enum, string, name, big, "
-                           "void*, task, container, or array");
+                           "void*, task, channel, container, or array");
   }
 }
 // vecN and friends are ordinary containers from here on, so copies, fields,
@@ -955,7 +956,7 @@ bool Symbols::destructible(const std::string &record) const {
 
   for (const auto &field : records.at(record).fields)
     if (field.type.role == Type::Owner || collectionValue(field.type) || fileValue(field.type) ||
-        taskValue(field.type) || dynamicArray(field.type) ||
+        taskValue(field.type) || channelValue(field.type) || dynamicArray(field.type) ||
         (fixedArray(field.type) && needsCleanup(field.type)) ||
         (recordValue(field.type) && destructible(field.type.record)))
       return true;
@@ -1425,6 +1426,9 @@ void validateLifetimes(const Symbols &symbols) {
       else if (!parameter.reference && taskValue(parameter.type))
         fail(parameter.name, "parameter '" + parameter.name.text + "' must take its task by reference (task&): "
                                  "a task is move-only");
+      else if (!parameter.reference && channelValue(parameter.type))
+        fail(parameter.name, "parameter '" + parameter.name.text + "' must take " + typeName(parameter.type) +
+                                 " by reference (&): a channel is move-only");
       else if (!parameter.reference && arrayValue(parameter.type) && symbols.moveOnly(parameter.type))
         fail(parameter.name, "parameter '" + parameter.name.text + "' must take " + typeName(parameter.type) +
                                  " by reference (&): " +

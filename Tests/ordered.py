@@ -773,6 +773,192 @@ Main() {
         self.assertIn('call ptr @duck.detached$start(', ir)
         self.assertNotIn('@duck.task$spawn(ptr @duck$detached', ir)
 
+    def test_task_captures_example(self):
+        self.example('Concurrency/13_TaskCaptures.dk', '28\n6\n1\n7\n')
+
+    def test_task_captures_are_copies(self):
+        # The copy is taken at the start: later writes by the caller are not seen,
+        # and a local only a task captures needs no shared box.
+        source = '''S #{ int Seen = 0 }
+Main() {
+    int x = 1
+    string s = "a" + "b"
+    t : P{
+        ${ S.Seen = x }
+        Print(s)
+    }
+    x = 5
+    s = "changed"
+    t.Join()
+    ${ Print(S.Seen) }
+}'''
+        self.check(source, 'ab\n1\n')
+        ir = self.ir(source)
+        self.assertIn('call ptr @duck.text.own(', ir)
+
+    def test_atomic_statics_example(self):
+        self.example('Concurrency/14_AtomicStatics.dk', '40000\n1\n2.5\n')
+
+    def test_shared_word_statics_are_atomic(self):
+        # One touch per statement everywhere: every access becomes atomic,
+        # including those inside ${ }, and updates are compare-and-swap loops.
+        source = '''S #{ int N = 0
+    bool Stop = false
+    float F = 0.0 }
+Main() {
+    t : P{
+        while !S.Stop { S.N += 1 }
+        S.F -= 0.5
+    }
+    ${ S.N = 0 }
+    S.Stop = true
+    t.Join()
+    Print(S.F)
+}'''
+        self.check(source, '-0.5\n')
+        ir = self.ir(source)
+        self.assertIn('cmpxchg ptr @duck$static.S.N, i32', ir)
+        self.assertIn('cmpxchg ptr @duck$static.S.F, i32', ir)
+        self.assertIn('store atomic i32 0, ptr @duck$static.S.N seq_cst', ir)
+        self.assertIn('load atomic i8, ptr @duck$static.S.Stop seq_cst', ir)
+        self.assertNotRegex(ir, r'(load|store) (i32|i1|float)[^\n]*ptr @duck\$static\.S\.(N|Stop|F)\n')
+
+    def test_unshared_statics_stay_plain(self):
+        ir = self.ir('S #{ int N = 0 }\nMain() { t : P{ S.N += 1 } }')
+        self.assertNotIn('atomic i32, ptr @duck$static.S.N', ir)
+        self.assertNotIn('cmpxchg', ir)
+
+    def test_channels_example(self):
+        self.example('Concurrency/15_Channels.dk',
+                     'loaded level1\nloaded level2\nloaded level3\n3\n0\n1\n')
+
+    def test_stopping_wakes_a_waiting_take(self):
+        self.check('''C #{ int channel Jobs
+    int channel Out }
+Main() {
+    t : P{
+        int job
+        while C.Jobs.Take(job) { C.Out += job }
+        C.Out += -1
+    }
+    C.Jobs.Send(5)
+    int seen = 0
+    C.Out.Take(seen)
+    Print(seen)
+    t.Stop()
+    t.Join()
+    C.Out.Take(seen)
+    Print(seen)
+}''', '5\n-1\n')
+
+    def test_channels_free_what_they_hold(self):
+        # A local or field channel is freed with its elements; static ones live on.
+        self.check('''Box { string channel Lines }
+Fill(string channel& c, int n) {
+    for i : 1...n
+        c += "line" + "!"
+}
+Main() {
+    for round : 1...200 {
+        string channel local
+        Fill(local, 50)
+        Box box
+        Fill(box.Lines, 50)
+        string first
+        box.Lines.TryTake(first)
+        if round == 200
+            Print(first)
+        Print(null)
+    }
+    Print(1)
+}''', 'line!\n1\n')
+
+    def test_channel_diagnostics(self):
+        for source, reason in [
+            ('Main() { int channel a\n b : a }', "cannot copy channel 'a'"),
+            ('F(int channel c) {}\nMain() {}', 'by reference (&): a channel is move-only'),
+            ('Main() { int channel a\n Print(a) }', "cannot copy channel 'a'"),
+            ('Main() { int channel a\n int channel b\n a = b }', 'cannot be replaced'),
+            ('Main() { int [] channel a }', 'arrays of collections are not supported'),
+            ('Main() { func void() channel a }', 'a channel cannot hold'),
+            ('Item { int V }\nMain() { Item* channel a }', 'a channel cannot hold'),
+            ('R { string S }\nMain() { R channel a\n R r\n a += r }', 'its elements cross threads by value'),
+            ('Main() { int channel a\n a.Wait() }', "channel has no method 'Wait'"),
+            ('Main() { int channel a\n Print(a.Len) }', "channel has no member 'Len'"),
+            ('Main() { int channel a\n float f = 0.0\n a.Take(f) }', 'Take requires a int variable'),
+            ('Main() { int channel a\n a.TryTake(3) }', 'requires a variable'),
+        ]:
+            with self.subTest(source=source):
+                self.rejected(source, reason)
+
+    def test_static_channels_need_no_locks(self):
+        self.duckc(self.write('''C #{ int channel Jobs }
+Main() {
+    t : P{ C.Jobs += 1 }
+    int n
+    C.Jobs.Take(n)
+    Print(C.Jobs.Count)
+}'''), '-o', self.root / 'x.ll')
+
+    def test_move_in_example(self):
+        self.example('Concurrency/16_TaskMoveIn.dk', '0\n1\n1\n15\n12\n')
+
+    def test_moved_owner_must_not_be_aliased(self):
+        source = '''Item { int V = 4 }
+Main() {
+    a :: Item()
+    ALIAS
+    t : P[::a]{ Print(a.V) }
+    t.Join()
+    Print(a == null)
+}'''
+        # An alias that has gone away leaves the owner free to move.
+        self.check(source.replace('ALIAS', '{\n seen : a\n Print(seen.V) }'), '4\n4\n1\n')
+        exe = self.build(source.replace('ALIAS', 'kept : a'), '-O0')
+        status, text = self.run_exe(exe)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(text, '')
+
+    def test_moved_handles_and_unused_moves(self):
+        # A moved channel or task handle belongs to the task; a moved local the
+        # body never names still leaves the caller and is freed by the task.
+        self.check('''Out #{ int channel Done }
+Main() {
+    int channel jobs
+    jobs += 3
+    jobs += 4
+    int [] unused = {1, 2}
+    worker : P{ while !P.Stopping { } }
+    t : P[::jobs, ::worker, ::unused]{
+        int n
+        int total = 0
+        while jobs.TryTake(n) { total += n }
+        worker.Stop()
+        worker.Join()
+        Out.Done += total
+    }
+    Print(jobs.Count)
+    Print(worker.Done)
+    Print(unused.Len)
+    int total = 0
+    Out.Done.Take(total)
+    Print(total)
+}''', '0\n1\n0\n7\n')
+
+    def test_move_in_diagnostics(self):
+        for source, reason in [
+            ('Main() { string [] s\n t : P[::s]{ Print(s.Len) } }', "cannot move 's' (string [])"),
+            ('Item { string S }\nMain() { a :: Item()\n t : P[::a]{ } }', "cannot move 'a'"),
+            ('Item { Item* Next }\nMain() { a :: Item()\n t : P[::a]{ } }', "cannot move 'a'"),
+            ('Main() { int n = 1\n t : P[::n]{ } }', "cannot move 'n' (int)"),
+            ('F(int []& xs) { t : P[::xs]{ } }\nMain() {}', "cannot move the reference parameter 'xs'"),
+            ('Main() { int [] xs\n t : P[::xs, ::xs]{ } }', "'xs' is moved into this task twice"),
+            ('Main() { t : P[::nothing]{ } }', "'nothing' is not one"),
+            ('Main() { #int n = 1\n t : P[::n]{ } }', "cannot move constant 'n'"),
+        ]:
+            with self.subTest(source=source):
+                self.rejected(source, reason)
+
     def test_task_locks_are_named(self):
         source = '''S #{ int N = 0 }
 Main() {
@@ -785,17 +971,25 @@ Main() {
 
     def test_task_diagnostics(self):
         for source, reason in [
-            ('Main() { int x = 1\n t : P{ Print(x) } }', "cannot use 'x' from the code that starts it"),
+            ('Main() { int x = 1\n t : P{ x = 2 } }', "this task has its own copy of 'x'"),
+            ('Main() { int x = 1\n t : P{ x++ } }', "this task has its own copy of 'x'"),
+            ('Main() { int [] xs\n t : P{ Print(xs.Len) } }', "cannot be copied to another thread"),
+            ('Item { int V }\nMain() { a :: Item()\n t : P{ Print(a.V) } }', "refers to a heap object"),
+            ('F(int& n) { t : P{ Print(n) } }\nMain() {}', "cannot use the reference parameter 'n'"),
+            ('C { int V\n Go() { t : P{ Print(V) } } }\nMain() {}', 'cannot use this or its fields'),
             ('Main() { a : P{}\n b : a }', "cannot copy task 'a'"),
             ('F(task t) {}\nMain() {}', 'must take its task by reference (task&)'),
             ('Main() { a : P{}\n a.Wait() }', "task has no method 'Wait'"),
             ('Main() { a : P{}\n Print(a.Running) }', "task has no member 'Running'"),
             ('Main() { t : P{}{} }', 'has one body'),
-            ('S #{ int N }\nMain() { t : P{ S.N++ }\n S.N = 5 }', "this task uses static 'S.N' outside ${ }"),
-            ('S #{ int N }\nMain() { t : P{ S.N++ }\n ${ S.N = 5 } }', "this task uses static 'S.N' outside ${ }"),
-            ('S #{ int N }\nMain() { t : P{ ${ S.N++ } }\n S.N = 5 }', "main.dk:2) uses static 'S.N' outside ${ }"),
-            ('S #{ int N }\nBump() { S.N++ }\nMain() { t : P{ Bump() }\n Bump() }', "main.dk:2) uses it too"),
-            ('S #{ int N }\nMain() { a : P{ S.N++ }\n b : P{ S.N++ } }', 'both use static'),
+            ('S #{ int N }\nMain() { t : P{ S.N = S.N + 1 }\n S.N = 5 }', "this task uses static 'S.N' outside ${ }"),
+            ('S #{ int N }\nMain() { t : P{ S.N = S.N + 1 }\n ${ S.N = 5 } }', "this task uses static 'S.N' outside ${ }"),
+            ('S #{ int N }\nMain() { t : P{ ${ S.N++ } }\n S.N = S.N * 2 }', "main.dk:2) uses static 'S.N' outside ${ }"),
+            ('S #{ int N }\nBump() { S.N = S.N + 1 }\nMain() { t : P{ Bump() }\n Bump() }', "main.dk:2) uses it too"),
+            ('S #{ int N }\nMain() { a : P{ S.N++ }\n b : P{ S.N = S.N - 1 } }', 'both use static'),
+            ('S #{ vec3 V }\nMain() { t : P{ S.V = vec3(1.0, 2.0, 3.0) }\n Print(S.V.X) }', "uses static 'S.V' outside ${ }"),
+            ('S #{ int N }\nAdd(int& n) { n++ }\nMain() { t : P{ S.N++ }\n Add(S.N) }', "uses static 'S.N' outside ${ }"),
+            ('S #{ int N }\nMain() { t : P{ S.N = S.N + 1 }\n S.N = 5 }', 'x += 1 rather than x = x + 1'),
         ]:
             with self.subTest(source=source):
                 self.rejected(source, reason)

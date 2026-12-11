@@ -837,15 +837,16 @@ class Parser {
       pos = saved;
     }
 
-    if ((at(Tok::Queue) || at(Tok::Stack) || at(Tok::Pair)) && arraySuffix(pos + 1))
+    if ((at(Tok::Queue) || at(Tok::Stack) || at(Tok::Pair) || at(Tok::Channel)) && arraySuffix(pos + 1))
       fail(peek(), "arrays of collections are not supported yet");
 
-    // `T queue`, `T stack`, and `T pair` (keyed by name).
+    // `T queue`, `T stack`, `T channel`, and `T pair` (keyed by name).
     if (collectionWord()) {
       const auto word = pop().text;
 
       if (word == Tok::Queue) return Type::collection(Type::Queue, trackedElement(t));
       if (word == Tok::Stack) return Type::collection(Type::Stack, trackedElement(t));
+      if (word == Tok::Channel) return Type::collection(Type::Channel, t);
 
       return Type::collection(Type::Pair, trackedElement(t), Type::Name);
     }
@@ -870,10 +871,10 @@ class Parser {
 
     return t;
   }
-  // `queue`, `stack`, or `pair` after an element type, followed by the
-  // declared name or a reference marker; elsewhere they are ordinary names.
+  // `queue`, `stack`, `channel`, or `pair` after an element type, followed by
+  // the declared name or a reference marker; elsewhere they are ordinary names.
   bool collectionWord() const {
-    if (!at(Tok::Queue) && !at(Tok::Stack) && !at(Tok::Pair)) return false;
+    if (!at(Tok::Queue) && !at(Tok::Stack) && !at(Tok::Pair) && !at(Tok::Channel)) return false;
 
     const auto &next = tokens.at(pos + 1);
     return !next.string && (next.text == Tok::Ampersand || isIdentifierStart(next.text[0]));
@@ -1116,17 +1117,40 @@ class Parser {
     e.lambda = std::make_shared<Function>(std::move(f));
   }
   // `P{ body }` as a value starts a task: a thread of its own, given back as
-  // a task handle.
+  // a task handle. `P[::a, ::b]{ body }` also moves the locals a and b into it.
   bool detachedAhead() const {
-    return at(Tok::P) && punctuation(tokens.at(pos + 1), Tok::LeftBrace) && !pContainer;
+    if (!at(Tok::P) || pContainer) return false;
+
+    const auto &next = tokens.at(pos + 1);
+    return punctuation(next, Tok::LeftBracket) ? punctuation(tokens.at(pos + 2), Tok::ColonColon)
+                                               : punctuation(next, Tok::LeftBrace);
   }
-  // After the 'P': the body, as a lambda without parameters.
+  // After the 'P': the moved locals, if any, then the body, as a lambda
+  // without parameters. args[0] is the body and the rest name the moved locals.
   void detachedTask(Expr &e) {
     e.kind = ExprKind::Detached;
+    std::vector<std::unique_ptr<Expr>> moved;
+
+    if (accept(Tok::LeftBracket)) {
+      do {
+        expect(Tok::ColonColon);
+        auto name = std::make_unique<Expr>();
+        name->kind = ExprKind::Name;
+        name->token = identifier();
+        moved.push_back(std::move(name));
+      } while (accept(Tok::Comma));
+
+      expect(Tok::RightBracket);
+
+      if (!at(Tok::LeftBrace)) fail(peek(), "expected the task's body, { ... }, after P[...]");
+    }
+
     auto body = std::make_unique<Expr>();
     body->token = peek();
     lambdaExpression(*body, true);
     e.args.push_back(std::move(body));
+
+    for (auto &name : moved) e.args.push_back(std::move(name));
 
     if (at(Tok::LeftBrace) || at(Tok::LeftParen))
       fail(e.token, "a task started with P{ } has one body; P{ }{ } with two or more branches is a statement that "

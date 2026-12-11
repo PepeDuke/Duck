@@ -300,13 +300,13 @@ struct Symbols : std::map<std::string, Signature> {
   // Storage that must release, destroy, or free something when it dies.
   bool needsCleanup(const Type &type) const {
     return managedValue(type) || funcValue(type) || trackedAlias(type) || collectionValue(type) || fileValue(type) ||
-           taskValue(type) || dynamicArray(type) || (fixedArray(type) && needsCleanup(*type.element)) ||
+           taskValue(type) || channelValue(type) || dynamicArray(type) || (fixedArray(type) && needsCleanup(*type.element)) ||
            (recordValue(type) && (managedRecord(type.record) || destructible(type.record)));
   }
   // Values that cannot be copied, only moved: they own heap storage or
   // something destroyed exactly once.
   bool moveOnly(const Type &type) const {
-    return collectionValue(type) || fileValue(type) || taskValue(type) || dynamicArray(type) ||
+    return collectionValue(type) || fileValue(type) || taskValue(type) || channelValue(type) || dynamicArray(type) ||
            (fixedArray(type) && needsCleanup(*type.element)) || (recordValue(type) && destructible(type.record));
   }
   // Values whose default is all zero bits: plain scalars, and containers
@@ -336,6 +336,22 @@ struct Symbols : std::map<std::string, Signature> {
                         "func, containers, and arrays");
 
       validateType(element, token);
+      return;
+    }
+
+    if (channelValue(type)) {
+      // Elements cross threads by value: plain values, text, and containers
+      // or fixed arrays of plain values, which Semantics checks where the
+      // channel is used, once every container is known.
+      const auto &t = *type.element;
+
+      if (t.depth || !(numeric(t) || t == Type::Bool || t == Type::Char || enumValue(t) || managedText(t) ||
+                       recordValue(t) || fixedArray(t)))
+        fail(token, "a channel cannot hold " + typeName(t) +
+                        "; elements are numbers, bool, char, enums, string, name, and containers or fixed "
+                        "arrays of plain values");
+
+      validateType(t, token);
       return;
     }
 
@@ -443,6 +459,9 @@ struct FunctionAnalysis {
   // `P{ }` task starts, whose args[0] is the body's lambda, and `P.Stopping` reads.
   std::set<const Expr *> detached;
   std::set<const Expr *> stoppingQueries;
+  // Statics shared with a task and used bare, so every access is atomic: the
+  // module's set from checkTaskStatics, shared by its functions.
+  std::shared_ptr<const std::set<std::string>> atomicStatics;
   std::map<const Expr *, Type> expressionTypes;
   std::map<const Expr *, Type> conversions;
   // Field position, through parent views for an inherited field.
@@ -471,6 +490,9 @@ struct FunctionAnalysis {
   std::map<const Expr *, std::string> fileCalls;
   // t.Stop() and t.Join() on a task: Tok::Stop or Tok::Join.
   std::map<const Expr *, Tok> taskCalls;
+  // Channel methods by name (Send, Take, TryTake, Close), and `ch += v` statements.
+  std::map<const Expr *, std::string> channelCalls;
+  std::set<const Stmt *> channelSends;
   // Container constructions (`Gun(5)`, `Gun g(w, 5)`, `Gun()`): the parts
   // run in order, automatic ones included. Empty without constructors.
   std::map<const Expr *, std::vector<PartCall>> constructions;
@@ -585,7 +607,10 @@ struct FunctionAnalysis {
   // Global functions used as values: the qualified name.
   std::map<const Expr *, std::string> functionValues;
   struct Capture {
-    enum Kind { Box, Alias, Borrow, This };
+    // Copy: a `P{ }` task's own copy of a plain-data local, taken when the
+    // task starts, in a box of its own. Move: a local `P[::x]{ }` moves into
+    // the task, which then owns it; the local is left empty.
+    enum Kind { Box, Alias, Borrow, This, Copy, Move };
     Kind kind;
     Token token;
     Type type;
@@ -595,6 +620,8 @@ struct FunctionAnalysis {
     bool bound = false;    // A member lambda: its env is the receiver object.
     bool borrowed = false; // Holds this or a reference: it cannot outlive the frame.
     bool usesThis = false;
+    bool task = false;  // The body of a `P{ }` task: its captures are copies.
+    std::set<std::string> moved; // A task's `P[::x]` locals, which it owns instead.
     std::string record; // The receiver's container, when usesThis or bound.
   };
   std::map<const Expr *, LambdaInfo> lambdas;
@@ -708,6 +735,7 @@ struct UnsafeCause {
     UnresolvedCall,     // A method call the compiler could not resolve.
     Overridable,        // Calls `name` on a reference: an override may run.
     ThreadState,        // P.Stopping or a task's Done.
+    Channel,            // Sends to, takes from, or reads a channel.
     Address,            // Takes an address or dereferences a pointer.
     MarkupLookup,
     UnsupportedStatement,
@@ -745,12 +773,17 @@ struct EffectSet {
   // Statics read or written outside any `${ }` block, by qualified name. A
   // static a `P{ }` task touches this way belongs to that task alone.
   std::set<std::string> bareStatics;
+  // Bare statics used in a way one atomic operation cannot cover: twice in one
+  // statement (`x = x + 1`), or passed by reference. Such a static, if shared
+  // with a task, still needs ${ }.
+  std::set<std::string> unatomicStatics;
   UnsafeCause cause; // Why it is unknown or external, if it is.
   void merge(const EffectSet &o) {
     if (!cause) cause = o.cause;
     reads.insert(o.reads.begin(), o.reads.end());
     writes.insert(o.writes.begin(), o.writes.end());
     bareStatics.insert(o.bareStatics.begin(), o.bareStatics.end());
+    unatomicStatics.insert(o.unatomicStatics.begin(), o.unatomicStatics.end());
     unknown |= o.unknown;
     external |= o.external;
     locks |= o.locks;
@@ -763,6 +796,7 @@ struct EffectSet {
     reads.merge(o.reads);
     writes.merge(o.writes);
     bareStatics.merge(o.bareStatics);
+    unatomicStatics.merge(o.unatomicStatics);
     unknown |= o.unknown;
     external |= o.external;
     locks |= o.locks;
@@ -813,10 +847,24 @@ void markReleaseFreeCalls(const Program &program, std::vector<FunctionAnalysis> 
                           bool entry, const SchedulingIndex &index);
 // A static that a `P{ }` task reads or writes outside `${ }` belongs to that
 // task: no other code of the module, and no other task, may touch it outside
-// `${ }`. Functions only tasks call count as part of the task.
-void checkTaskStatics(const std::vector<const Function *> &functions, const std::vector<FunctionAnalysis> &analyses,
-                      const EffectTable &effects, const Symbols &symbols, bool entry,
-                      const SchedulingIndex *index = nullptr);
+// `${ }`. Functions only tasks call count as part of the task. A shared
+// static of one machine word (bool, a number, an enum) may instead be used
+// bare everywhere when each statement touches it once; it is then accessed
+// atomically, and its name is returned so lowering can do that.
+// Whether a value of this type can be copied into a `P{ }` task: plain
+// values, text, and containers and fixed arrays built only from plain values
+// (no dynamic arrays or collections, whose storage a copy would share).
+bool taskShareable(const Type &type, const Symbols &symbols);
+// Whether a local of this type can move into a task with `P[::x]{ }`: what it
+// holds must be reachable only through it. Channels and task handles;
+// collections and dynamic arrays of plain values; and owners of containers
+// built only from plain values, which must not be aliased when they move.
+bool taskMovable(const Type &type, const Symbols &symbols);
+std::set<std::string> checkTaskStatics(const std::vector<const Function *> &functions,
+                                       const std::vector<FunctionAnalysis> &analyses, const EffectTable &effects,
+                                       const Symbols &symbols, bool entry, const SchedulingIndex *index = nullptr);
+// Whether a static of this type can be accessed with one atomic operation.
+bool atomicStatic(const Type &type);
 // Decides what each `${ }` block locks. This is part of the program's meaning,
 // so it runs for sequential builds as well. Without an index, each call builds its own.
 void planOrderedBlocks(const Function &function, const EffectTable &effects, const Symbols &symbols,
@@ -880,6 +928,9 @@ private:
 // Without a context, the function builds what it needs for itself.
 FunctionIR lowerFunction(const Function &function, const Symbols &symbols,
                          const FunctionAnalysis &analysis, const LoweringContext *context = nullptr);
+// Makes each plain load and store of these statics atomic in lowered IR.
+// Compound updates of them are already lowered as compare-and-swap loops.
+void makeStaticsAtomic(std::string &ir, const std::set<std::string> &statics, const Symbols &symbols);
 // nativeSymbols lists symbols already declared by the program, so runtime
 // imports are not declared twice.
 // mainArguments selects the native entry for Main(string [] args).

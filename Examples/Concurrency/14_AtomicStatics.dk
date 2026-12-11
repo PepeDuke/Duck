@@ -1,0 +1,47 @@
+// EXPECT: 40000, 1, 2.5.
+// A static that one machine word holds (bool, a number, an enum) can be shared
+// with tasks without ${ } when every statement touches it at most once: a
+// read, an assignment, or one update such as `x += 1`. The compiler then makes
+// every access to it atomic, so no update is lost and no read sees half a
+// write. Anything more than one step, such as `x = x + 1` or a check followed
+// by an update, still needs ${ }.
+
+Stats
+#{
+    int Hits = 0
+    bool Ready = false
+    double Total = 0.0
+}
+
+Count(int times)
+{
+    for i : 1...times
+        Stats.Hits += 1
+    Stats.Total += 0.625
+}
+
+Wait()
+{
+    while !Stats.Ready
+    {
+    }
+}
+
+Main()
+{
+    a : P{ Count(10000) }
+    b : P{ Count(10000) }
+    c : P{ Count(10000) }
+    d : P{ Count(10000) }
+    a.Join()
+    b.Join()
+    c.Join()
+    d.Join()
+    Print(Stats.Hits)
+
+    waiter : P{ Wait() }
+    Stats.Ready = true
+    waiter.Join()
+    Print(Stats.Ready)
+    Print(Stats.Total)
+}

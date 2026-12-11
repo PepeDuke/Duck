@@ -59,7 +59,7 @@ static bool fileFields(const Symbols &symbols) {
 static bool taskFields(const Symbols &symbols) {
   for (const auto &[name, record] : symbols.records)
     for (const auto &field : record.fields)
-      if (taskValue(field.type)) return true;
+      if (taskValue(field.type) || channelValue(field.type)) return true;
 
   return false;
 }
@@ -707,13 +707,19 @@ std::string compileModule(const Program &program, const Program &imports,
   // statements would otherwise be dead code that looks like it executes.
   rejectUnusedScripts(program, analyses);
   phase("compile-time calls");
+  std::shared_ptr<const std::set<std::string>> atomicStatics;
   {
     // Imported bodies are not visible, so their effects stay unknown.
     const auto scheduling = indexScheduling(program, symbols);
     const auto effects = summarizeEffects(program, analyses, symbols, entry, &scheduling);
     phase("summarize effects");
     markReleaseFreeCalls(program, analyses, symbols, entry, scheduling);
-    checkTaskStatics(evaluatedFunctions, analyses, effects, symbols, entry, &scheduling);
+    if (auto atomics = checkTaskStatics(evaluatedFunctions, analyses, effects, symbols, entry, &scheduling);
+        !atomics.empty()) {
+      atomicStatics = std::make_shared<const std::set<std::string>>(std::move(atomics));
+
+      for (auto &analysis : analyses) analysis.atomicStatics = atomicStatics;
+    }
 
     for (size_t i = 0; i < evaluatedFunctions.size(); ++i)
       if (i < program.size() || !analyses[i].parallelGroups.empty() || !analyses[i].detached.empty())
@@ -754,6 +760,9 @@ std::string compileModule(const Program &program, const Program &imports,
 
   for (const auto &failure : loweringFailures)
     if (failure) std::rethrow_exception(failure);
+
+  if (atomicStatics)
+    for (auto &fragment : fragments) makeStaticsAtomic(fragment.definition, *atomicStatics, symbols);
 
   // The program's functions that took longest to lower, since that phase usually dominates.
   if (timingEnabled()) {

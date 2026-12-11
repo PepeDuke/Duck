@@ -36,6 +36,8 @@ std::string typeName(Type type) {
     return typeName(*type.element) + " " + dimensions;
   }
 
+  if (channelValue(type)) return typeName(*type.element) + " channel";
+
   if (collectionValue(type)) {
     if (type.base == Type::Queue) return typeName(*type.element) + " queue";
     if (type.base == Type::Stack) return typeName(*type.element) + " stack";
@@ -227,6 +229,7 @@ struct Local {
   bool memberLambda = false; // A func field that can only be called through its object.
   bool callOnly = false;     // Holds a lambda over this frame: it can be called, not copied.
   bool lent = false;         // Received from a function that may lend: it may not own its object.
+  bool taskCopy = false;     // A `P{ }` body's copy of the starter's local: writing it changes nothing outside.
   // A field in a named scope, bound by its bare name: the scope's name, owned
   // by the field's declaration in Symbols. Null for any other local.
   const std::string *scope = nullptr;
@@ -341,6 +344,8 @@ class Analyzer {
     FunctionAnalysis::LambdaInfo info;
   };
   std::vector<Frame> frames;
+  const Expr *pendingTask = nullptr; // The body of the `P{ }` being checked, until its frame opens.
+  std::set<std::string> pendingMoves; // Its `P[::x]` locals.
   // The `if p` branches being analyzed, whose uses of p are bound to it.
   struct CheckedPlace {
     std::string place;
@@ -404,7 +409,11 @@ class Analyzer {
     };
     using Capture = FunctionAnalysis::Capture;
 
-    if (outer->receiver) {
+    if (info.task && info.moved.count(token.text)) {
+      // Moved in with P[::x]: the task owns it, so it may change it.
+      inner.constant = inner.taskCopy = inner.lent = false;
+      add(Capture::Move, token, outer->type);
+    } else if (outer->receiver) {
       // this and fields are reached through the captured receiver.
       Token self = token;
       self.text = Tok::This;
@@ -413,14 +422,33 @@ class Analyzer {
       add(Capture::This, self, record);
       info.usesThis = info.borrowed = true;
       info.record = container;
+    } else if (info.task && outer->type.role != Type::Raw) {
+      fail(token, "a task started with P{ } cannot use '" + token.text +
+                      "': it refers to a heap object that other code can still reach while the task runs; "
+                      "share state through static fields instead");
     } else if (outer->type.role != Type::Raw) {
       // A tracked pointer is captured as an alias: the lambda never owns it.
       inner.type.role = Type::Alias;
       inner.constant = true;
       add(Capture::Alias, token, inner.type);
+    } else if (info.task && outer->borrowed) {
+      fail(token, "a task started with P{ } cannot use the reference parameter '" + token.text +
+                      "': the caller owns that storage and may change or free it while the task runs; "
+                      "copy it into a local first, and the task gets its own copy");
     } else if (outer->borrowed) {
       add(Capture::Borrow, token, outer->type);
       info.borrowed = true;
+    } else if (info.task) {
+      // The task can outlive this frame and runs beside it, so it gets its own
+      // copy, taken when it starts, and the local is never shared.
+      if (!taskShareable(outer->type, symbols))
+        fail(token, "a task started with P{ } gets its own copy of '" + token.text + "', and a '" +
+                        typeName(outer->type) +
+                        "' cannot be copied to another thread; copy plain values (numbers, bool, enums, text, "
+                        "and containers or fixed arrays of those), or share it through a static field");
+
+      inner.constant = inner.taskCopy = true;
+      add(Capture::Copy, token, outer->type);
     } else {
       add(Capture::Box, token, outer->type);
       analysis.captured.insert(captureKey(outer->declaration));
@@ -904,6 +932,10 @@ class Analyzer {
     if (taskValue(type) && e.addressable() && &e != movable)
       fail(e.token, "cannot copy task '" + storageText(e) +
                         "': a task is move-only; pass it by reference (task&), or return a local to move it");
+
+    if (channelValue(type) && e.addressable() && &e != movable)
+      fail(e.token, "cannot copy channel '" + storageText(e) + "': a channel is move-only; pass it by reference (" +
+                        typeName(type) + "&), or share it through a static field");
 
     if (arrayValue(type) && symbols.moveOnly(type) && e.addressable() && !analysis.properties.count(&e) &&
         &e != movable)
@@ -1510,6 +1542,17 @@ class Analyzer {
       return Type::Bool;
     }
 
+    if (channelValue(type)) {
+      if (e.token.text != Tok::CountProperty)
+        fail(e.token, "channel has no member '" + e.token.text +
+                          "'; a channel has Count and the methods Send, Take, TryTake, and Close");
+
+      requireComplete(base);
+      analysis.collectionMembers[&e] = "ChannelCount";
+      analysis.expressionTypes[&e] = Type::Long;
+      return Type::Long;
+    }
+
     if (taskValue(type)) {
       if (e.token.text != Tok::Done)
         fail(e.token, "task has no member '" + e.token.text + "'; a task has Done and the methods Stop and Join");
@@ -1897,6 +1940,16 @@ class Analyzer {
 
       root = root->args[0].get();
     }
+
+    if (root->kind == ExprKind::Name)
+      for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope)
+        if (const auto found = scope->find(root->token.text); found != scope->end()) {
+          if (found->second.taskCopy)
+            fail(token, "this task has its own copy of '" + root->token.text +
+                            "', taken when it started, so writing it would not change the caller's; "
+                            "copy it into a local of the task to change it, or share it through a static field");
+          break;
+        }
 
     fail(token, "cannot modify constant '" + root->token.text + "'");
   }
@@ -2419,6 +2472,9 @@ class Analyzer {
                 ownerDestination, incompleteAllowed, movable, scopedLambda, {}};
     const bool bound = &e == memberLambdaSite;
     frames.push_back(std::move(frame));
+    frames.back().info.task = &e == std::exchange(pendingTask, nullptr);
+
+    if (frames.back().info.task) frames.back().info.moved = std::exchange(pendingMoves, {});
     scopes.clear();
     loops.clear();
     iterations.clear();
@@ -2464,6 +2520,10 @@ class Analyzer {
     frames.pop_back();
 
     if (info.borrowed) {
+      if (info.task)
+        fail(e.token, "a task started with P{ } cannot use this or its fields: the task can outlive the object; "
+                      "copy the values it needs into locals first, or share state through static fields");
+
       if (&e != scopedLambda)
         fail(e.token, "this lambda uses 'this' or a reference parameter, so it cannot outlive the call; "
                       "store it directly in a local and call it there");
@@ -3663,6 +3723,8 @@ class Analyzer {
 
       if (taskValue(printed)) fail(e.token, "cannot print a task; print its Done instead");
 
+      if (channelValue(printed)) fail(e.token, "cannot print a channel; print its Count instead");
+
       if (printed.depth && e.args[0]->kind != ExprKind::Null)
         fail(e.token, "cannot print an opaque pointer; compare it with null instead");
 
@@ -3710,6 +3772,11 @@ class Analyzer {
       if (!stored) fail(base.token, "store the file in a variable before calling its methods");
 
       return checkFileMethod(e, base, constant);
+    }
+    if (channelValue(t)) {
+      if (!stored) fail(base.token, "store the channel in a variable before calling its methods");
+
+      return checkChannelMethod(e, t);
     }
     if (taskValue(t)) {
       if (!stored) fail(base.token, "store the task in a variable before calling its methods");
@@ -3777,6 +3844,54 @@ class Analyzer {
     return name == "List" ? Type::array(Type::String, 0) : Type(Type::Bool);
   }
   // f.Open(path), f.Read(buffer), f.Write(text), and the rest; see FileRuntime.cpp.
+  // An element crosses threads by value, so it must be one that copies whole.
+  void requireChannelElement(const Type &channel, const Token &at) {
+    if (!taskShareable(*channel.element, symbols))
+      fail(at, "a channel cannot hold " + typeName(*channel.element) +
+                   ": its elements cross threads by value; use plain values, text, or containers and fixed "
+                   "arrays built only from plain values");
+  }
+  // ch.Send(v), ch.Take(x), ch.TryTake(x), ch.Close(). A channel synchronizes
+  // itself, so these work from any thread without ${ }.
+  Type checkChannelMethod(const Expr &e, const Type &channel) {
+    const auto name = memberName(e.token.text);
+    const auto &element = *channel.element;
+    requireChannelElement(channel, e.token);
+    auto arguments = [&](size_t count, const std::string &form) {
+      if (e.args.size() != count) fail(e.token, "wrong argument count for '" + name + "'; write " + form);
+    };
+    Type result = Type::Void;
+
+    if (name == "Send") {
+      arguments(1, "Send(value)");
+      const auto given = expression(*e.args[0], element);
+      convert(*e.args[0], given, element);
+    } else if (name == "Take" || name == "TryTake") {
+      arguments(1, name + "(variable)");
+      const auto &argument = *e.args[0];
+
+      if (!storage(argument)) fail(argument.token, name + " requires a variable to receive the element");
+
+      const auto place = location(argument, false);
+
+      if (place.constant) constantTarget(argument, e.token);
+      if (place.type != element)
+        fail(argument.token, name + " requires a " + typeName(element) + " variable, got " + typeName(place.type));
+
+      // It always assigns: the element, or the type's default when there is none.
+      if (argument.kind == ExprKind::Name) editLocal(argument.token).initialized = true;
+
+      analysis.expressionTypes[&argument] = place.type;
+      result = Type::Bool;
+    } else if (name == "Close") {
+      arguments(0, "Close()");
+    } else
+      fail(e.token, "channel has no method '" + name + "'; a channel has Send, Take, TryTake, and Close, "
+                    "and the member Count");
+
+    analysis.channelCalls[&e] = name;
+    return result;
+  }
   Type checkFileMethod(const Expr &e, const Expr &base, bool constant) {
     const auto name = memberName(e.token.text);
     auto arguments = [&](size_t count, const char *form) {
@@ -4082,8 +4197,52 @@ class Analyzer {
   // through statics, and Scheduling checks how it does.
   Type checkDetached(const Expr &e) {
     const auto &body = *e.args[0];
+    std::set<std::string> moved;
+
+    // `P[::x]`: each must be a local of this frame that nothing else can reach.
+    for (size_t i = 1; i < e.args.size(); ++i) {
+      const auto &name = e.args[i]->token;
+      const Local *local = nullptr;
+
+      for (auto scope = scopes.rbegin(); scope != scopes.rend() && !local; ++scope)
+        if (const auto found = scope->find(name.text); found != scope->end()) local = &found->second;
+
+      if (!moved.insert(name.text).second) fail(name, "'" + name.text + "' is moved into this task twice");
+      if (!local || local->receiver || local->scope)
+        fail(name, "P[::x] moves a local variable of this function into the task, and '" + name.text +
+                       "' is not one");
+      if (local->borrowed)
+        fail(name, "cannot move the reference parameter '" + name.text +
+                       "' into a task: the caller owns that storage");
+      if (local->iterating) fail(name, "cannot move the for loop variable '" + name.text + "' into a task");
+      if (local->constant) fail(name, "cannot move constant '" + name.text + "' into a task");
+      if (!local->initialized) fail(name, "variable '" + name.text + "' may be read before assignment");
+      if (local->lent)
+        fail(name, "cannot move '" + name.text +
+                       "' into a task: it may only borrow its object; take ownership with :: first");
+      if (!taskMovable(local->type, symbols))
+        fail(name, "cannot move '" + name.text + "' (" + typeName(local->type) +
+                       ") into a task: what it holds must be reachable only through it, so move channels, tasks, "
+                       "collections and dynamic arrays of plain values, or owners of containers built only from "
+                       "plain values");
+
+      analysis.expressionTypes[e.args[i].get()] = local->type;
+    }
+
+    pendingTask = &body;
+    pendingMoves = moved;
     const auto type = expression(body);
-    const auto &info = analysis.lambdas.at(&body);
+    auto &info = analysis.lambdas.at(&body);
+
+    // A moved local the body never names still leaves the caller.
+    for (size_t i = 1; i < e.args.size(); ++i) {
+      const auto &name = e.args[i]->token;
+      bool held = false;
+
+      for (const auto &capture : info.captures) held = held || capture.token.text == name.text;
+
+      if (!held) info.captures.push_back({FunctionAnalysis::Capture::Move, name, analysis.expressionTypes.at(e.args[i].get())});
+    }
 
     if (!funcValue(type) || !type.signature || !type.signature->parameters.empty() ||
         type.signature->result != Type::Void)
@@ -4092,12 +4251,6 @@ class Analyzer {
     if (info.usesThis || info.bound)
       fail(e.token, "a task started with P{ } cannot use this or its fields: the task can outlive the object; "
                     "share state through static fields instead");
-
-    if (!info.captures.empty())
-      fail(info.captures.front().token,
-           "a task started with P{ } cannot use '" + info.captures.front().token.text +
-               "' from the code that starts it: the task can outlive that frame; share state through static "
-               "fields instead");
 
     analysis.detached.insert(&e);
     analysis.expressionTypes[&e] = Type::Task;
@@ -4716,7 +4869,7 @@ class Analyzer {
 
     // `return local` moves a value with a destructor out of the function.
     if (s.expr && s.expr->kind == ExprKind::Name &&
-        (collectionValue(result) || fileValue(result) || taskValue(result) ||
+        (collectionValue(result) || fileValue(result) || taskValue(result) || channelValue(result) ||
          (arrayValue(result) && symbols.moveOnly(result)) ||
          (recordValue(result) && symbols.destructible(result.record)))) {
       const auto *local = findLocal(s.expr->token);
@@ -4947,7 +5100,7 @@ class Analyzer {
 
     bind(name, {type, s.constant,
                 s.kind == StmtKind::Own || s.expr != nullptr || recordValue(type) || collectionValue(type) ||
-                    fileValue(type) || taskValue(type) || arrayValue(type)});
+                    fileValue(type) || taskValue(type) || channelValue(type) || arrayValue(type)});
 
     if (s.kind == StmtKind::Own && s.type == Type::Void && method && !scopes.empty())
       if (const auto field = scopes.front().find(s.name);
@@ -5053,6 +5206,17 @@ class Analyzer {
 
     if ((arrayValue(local.type) || collectionValue(local.type)) && s.kind != StmtKind::Assign) {
       collectionMutation(target, local.type, assignmentOperator(s.kind), s.expr.get(), s.token);
+      return false;
+    }
+
+    if (channelValue(local.type)) {
+      if (s.kind != StmtKind::PlusAssign)
+        fail(s.token, "a channel can only be sent to, with ch += value or ch.Send(value); it cannot be replaced");
+
+      requireChannelElement(local.type, s.token);
+      const auto given = expression(*s.expr, *local.type.element);
+      convert(*s.expr, given, *local.type.element);
+      analysis.channelSends.insert(&s);
       return false;
     }
 
