@@ -2897,12 +2897,31 @@ class Analyzer {
     analysis.enumCasts[&e] = compared;
     return e.castType;
   }
+  // Why a raw pointer cannot reach record: the first field, through nested
+  // containers, that holds a counted or tracked value.
+  std::string rawBlocker(const std::string &record, const std::string &path = "") const {
+    for (const auto &field : symbols.records.at(record).fields) {
+      const auto &type = field.type;
+      const auto named = "its field '" + path + field.name.text + "'";
+
+      if (type.role == Type::Owner) return named + " owns a heap object";
+      if (trackedAlias(type)) return named + " is a " + typeName(type);
+      if (funcValue(type)) return named + " holds a func";
+      if (managedValue(type)) return named + " holds reference-counted " + typeName(type);
+      if (recordValue(type) && symbols.managedRecord(type.record))
+        return rawBlocker(type.record, path + field.name.text + ".");
+    }
+
+    return "it holds reference-counted values";
+  }
   Type checkCast(const Expr &e) {
     if (enumValue(e.castType)) return checkEnumCast(e);
 
     if (e.castType.depth && e.castType.base == Type::Record && symbols.records.count(e.castType.record) &&
         symbols.managedRecord(e.castType.record))
-      fail(e.token, "cannot cast to a pointer to a container with string, name, or big fields");
+      fail(e.token, "cannot cast to " + typeName(e.castType) + ": " + rawBlocker(e.castType.record) +
+                        ", which an untracked pointer cannot carry safely; reach the container through a "
+                        "tracked reference instead, or keep the link as void*");
 
     auto source = decay(*e.args[0], expression(*e.args[0]));
 
