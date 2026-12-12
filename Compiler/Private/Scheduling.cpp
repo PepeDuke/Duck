@@ -424,10 +424,26 @@ class EffectWalker {
       if (!orderedDepth) ++statementTouches[resource.root];
     }
   }
+  // Storage reached through a pointer has no place of its own; the static
+  // the pointer is read from is still touched.
+  void touchBase(const Expr &e) {
+    for (const Expr *base = &e; (base->kind == ExprKind::Member || base->kind == ExprKind::Index) && !base->args.empty();) {
+      base = base->args[0].get();
+
+      if (const auto found = place(*base); found && found->resource.kind == Resource::Static) {
+        current.reads.insert(found->resource);
+        touched(found->resource);
+        return;
+      }
+    }
+  }
   void read(const Expr &e) {
     auto found = place(e);
 
-    if (!found) return unknown(e.token, UnsafeCause::UntrackedStorage);
+    if (!found) {
+      touchBase(e);
+      return unknown(e.token, UnsafeCause::UntrackedStorage);
+    }
     if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, nullptr, typeOf(e));
 
     current.reads.insert(found->resource);
@@ -438,7 +454,10 @@ class EffectWalker {
 
     if (found) touched(found->resource);
 
-    if (!found) return unknown(e.token, UnsafeCause::UntrackedStorage);
+    if (!found) {
+      touchBase(e);
+      return unknown(e.token, UnsafeCause::UntrackedStorage);
+    }
     if (inBranch && !taskData(found->type, symbols)) return unknown(e.token, UnsafeCause::SharedValue, nullptr, typeOf(e));
     if (recordValue(found->type) && symbols.destructible(found->type.record))
       return unknown(e.token, UnsafeCause::CleanupWrite, nullptr, typeOf(e));
@@ -2011,6 +2030,18 @@ void planOrderedBlocks(const Function &function, const EffectTable &effects, con
 }
 
 namespace {
+// Whether a value of type can lead to a tracked heap object.
+bool holdsHeapReference(const Type &type, const Symbols &symbols, std::set<std::string> &seen) {
+  if (type.depth) return type.role != Type::Raw;
+  if (type.element && holdsHeapReference(*type.element, symbols, seen)) return true;
+  if (type.key && holdsHeapReference(*type.key, symbols, seen)) return true;
+  if (!recordValue(type) || !seen.insert(type.record).second) return false;
+
+  for (const auto &field : symbols.records.at(type.record).fields)
+    if (holdsHeapReference(field.type, symbols, seen)) return true;
+
+  return false;
+}
 // Data whose bytes are the whole value: copying them shares nothing.
 bool copiedByValue(const Type &type, const Symbols &symbols) {
   if (plainValue(type)) return true;
@@ -2173,6 +2204,14 @@ std::set<std::string> checkTaskStatics(const std::vector<const Function *> &func
     const auto &task = tasks[t];
 
     for (const auto &name : task.all) {
+      // A heap reference read out of a static would outlive any lock around
+      // the read, and heap objects are pinned and freed on one thread.
+      if (std::set<std::string> seen; holdsHeapReference(symbols.statics.at(name).type, symbols, seen))
+        fail(task.start->token, "this task uses static '" + name + "' (" +
+                                    typeName(symbols.statics.at(name).type) +
+                                    "), which holds heap objects; only the main thread may use it. Move the data "
+                                    "the task needs into it with P[::x]{ }, or send it over a channel");
+
       for (size_t i = 0; i < functions.size(); ++i) {
         const auto &function = *functions[i];
 

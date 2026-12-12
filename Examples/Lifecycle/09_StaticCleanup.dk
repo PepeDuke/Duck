@@ -1,0 +1,45 @@
+// EXPECT: 3, 1, end of Main, then spare gone, saves closed, library gone.
+// Static fields may own heap objects (World* Library() builds one before
+// Main; World* Spare :: null starts empty) and hold containers with
+// destructors or collections. After Main returns, every task is stopped
+// first, then statics are destroyed newest first: the reverse of the order
+// they were initialized in, so one never outlives what it was built after.
+// PITFALL: a release build (duck build --profile release, or duckc --release)
+// runs only cleanup that reaches a destructor or closes a file, and leaves
+// plain memory to the system so the program exits at once. A trap or a kill
+// skips exit cleanup entirely, as it skips local destructors.
+// A task may not touch a static that holds heap objects: a reference taken
+// from it would outlive any ${ } lock. Pass the task what it needs instead.
+World
+{
+    string Name
+    int [] Rooms
+    ~World() { Print(Name + " gone") }
+}
+
+Saves
+{
+    string [] Slots
+    ~Saves() { Print("saves closed") }
+}
+
+Game
+#{
+    World* Library()
+    Saves Files
+    World* Spare :: null
+}
+
+Main()
+{
+    Game.Library.Name = "library"
+    Game.Library.Rooms += 1
+    Game.Library.Rooms += 2
+    Game.Library.Rooms += 3
+    Game.Files.Slots += "slot one"
+    Game.Spare :: World()
+    Game.Spare.Name = "spare"
+    Print(Game.Library.Rooms.Len)
+    Print(Game.Files.Slots.Len)
+    Print("end of Main")
+}

@@ -3238,14 +3238,64 @@ class Parser {
     pos = saved;
     return false;
   }
-  void staticField(Program &functions, Token name, const Type &result, const std::string &prefix, bool constant, bool isProtected, const std::optional<Token> &scoped) {
-    if (result == Type::Void) fail(name, "static field cannot have void type");
+  // `World* Library()` in a static block: an owning field built at startup,
+  // rather than a function, when no body follows its parentheses.
+  bool ownedConstruction(const Type &result) const {
+    if (result.depth != 1 || !recordValue(result.pointee())) return false;
+
+    size_t depth = 0, k = pos;
+
+    for (; k < tokens.size(); ++k) {
+      if (tokens[k].string) continue;
+      if (tokens[k].text == Tok::LeftParen) ++depth;
+      else if (tokens[k].text == Tok::RightParen && --depth == 0) break;
+      else if (tokens[k].text == Tok::Eof) return false;
+    }
+
+    // A function's body may start on the next line.
+    while (++k < tokens.size() && !tokens[k].string && tokens[k].text == Tok::Newline) {
+    }
+
+    return k >= tokens.size() || tokens[k].string || tokens[k].text != Tok::LeftBrace;
+  }
+  void staticField(Program &functions, Token name, const Type &declared, const std::string &prefix, bool constant, bool isProtected, const std::optional<Token> &scoped) {
+    if (declared == Type::Void) fail(name, "static field cannot have void type");
+
+    auto result = declared;
+    std::unique_ptr<Expr> initializer;
+    bool owned = false;
+
+    if (at(Tok::LeftParen)) {
+      // `World* Library()` owns a new World, built when statics start.
+      initializer = std::make_unique<Expr>();
+      initializer->kind = ExprKind::Call;
+      initializer->token = name;
+      initializer->token.text = result.record;
+      initializer->castType = result.pointee();
+      expect(Tok::LeftParen);
+      initializer->args = callArguments();
+      result.role = Type::Owner;
+      owned = true;
+    } else if (accept(Tok::ColonColon)) {
+      // `World* Library :: null` owns nothing yet; `:: Make()` owns a result.
+      if (result.depth != 1 || !heapValue(result.pointee()))
+        fail(name, "an owning static field needs a typed heap pointer, as World* " + name.text + " :: null");
+
+      result.role = Type::Owner;
+      owned = true;
+
+      if (!accept(Tok::Null)) initializer = expression();
+    }
+
+    if (owned && constant) fail(name, "an owning static field cannot be a constant");
 
     name.text = prefix + name.text;
     StaticField field{name, result, constant, isProtected, nullptr};
     field.usings = usings;
+    field.initializer = std::move(initializer);
 
-    if (accept(Tok::Assign))
+    if (owned) {
+    } else if (accept(Tok::Assign))
       field.initializer = expression();
     else if (constant)
       fail(peek(), "constant '" + name.text + "' requires an initializer, as in #int Max = 10");
@@ -3350,7 +3400,7 @@ class Parser {
       if (!typed && !external && isWord(peek()) && !tokens.at(pos + 1).string && tokens.at(pos + 1).text == Tok::LeftParen)
         unknownType(name);
 
-      if (nested && !external && typed && !at(Tok::LeftParen)) {
+      if (nested && !external && typed && (!at(Tok::LeftParen) || ownedConstruction(result))) {
         staticField(functions, name, result, prefix, constant, isProtected, scoped);
         continue;
       }

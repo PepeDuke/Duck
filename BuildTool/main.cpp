@@ -1067,6 +1067,8 @@ static void compileModules(const Project& project, const Plan& sources, const st
                     command.insert(command.end() - 2, {"--interface", dki.u8string(), "--interface-key", interfaces.keys.at(id)});
                 }
                 if (!target.duckcTarget().empty()) command.insert(command.begin() + 1, {"--target", target.duckcTarget()});
+                // A release program leaves static memory to the system at exit.
+                if (optimize != "-O0") command.insert(command.begin() + 1, "--release");
                 if (!target.netRuntime.empty()) command.insert(command.begin() + 1, {"--net-runtime", target.netRuntime});
                 if (!target.cryptoRuntime.empty()) command.insert(command.begin() + 1, {"--crypto-runtime", target.cryptoRuntime});
                 if (!target.dbRuntime.empty()) command.insert(command.begin() + 1, {"--db-runtime", target.dbRuntime});

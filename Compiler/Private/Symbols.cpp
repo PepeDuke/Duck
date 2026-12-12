@@ -644,11 +644,18 @@ static void declareStatics(Symbols &symbols, const Program &program) {
     // Array elements are checked once every container is known.
     // A static task is never destroyed: the program stops and waits for it at exit.
     // A static channel is never freed either: tasks may use it until exit.
+    if (field.scope.empty() && t.depth == 1 && t.role != Type::Owner && t != Type::Pointer && heapValue(t.pointee()))
+      fail(field.name, "static field '" + name + "' cannot be a borrowed " + typeName(t) +
+                           " yet; own the object with " + typeName(t) + " " + field.name.text.substr(field.name.text.rfind('.') + 1) +
+                           " :: null, or build it with " + typeName(t) + " " +
+                           field.name.text.substr(field.name.text.rfind('.') + 1) + "()");
+
     if (field.scope.empty() && !(numeric(t) || t == Type::Bool || enumValue(t) || t == Type::Pointer || recordValue(t) ||
-          managedValue(t) || arrayValue(t) || taskValue(t) || channelValue(t)))
+          managedValue(t) || arrayValue(t) || taskValue(t) || channelValue(t) || collectionValue(t) ||
+          (t.role == Type::Owner && t.depth == 1)))
       fail(field.name, "static fields of type " + typeName(t) +
                            " are not supported yet; use a number, bool, enum, string, name, big, "
-                           "void*, task, channel, container, or array");
+                           "void*, task, channel, container, collection, array, or an owner (T* Name :: null)");
   }
 }
 // vecN and friends are ordinary containers from here on, so copies, fields,
@@ -962,6 +969,23 @@ bool Symbols::destructible(const std::string &record) const {
       return true;
 
   return false;
+}
+bool Symbols::runsUserCode(const Type &type) const {
+  std::set<std::string> seen;
+  std::function<bool(const Type &)> runs = [&](const Type &t) -> bool {
+    if (fileValue(t)) return true;
+    if (t.depth) return t.role == Type::Owner && runs(t.pointee());
+    if (t.element && runs(*t.element)) return true;
+    if (t.key && runs(*t.key)) return true;
+    if (!recordValue(t) || !records.count(t.record) || !seen.insert(t.record).second) return false;
+    if (count(destructorKey(t.record))) return true;
+
+    for (const auto &field : records.at(t.record).fields)
+      if (runs(field.type)) return true;
+
+    return false;
+  };
+  return runs(type);
 }
 // Constructors run during construction, so a container with any, in itself,
 // a nested container, or a parent, is built at run time.
@@ -1470,8 +1494,8 @@ void validateLifetimes(const Symbols &symbols) {
                              " yet: a container field holds nested arrays only with fixed, plain "
                              "dimensions, as in int [3][4]");
 
-  // A static array starts as zero bits and is never destroyed, so its
-  // elements must be valid as zero bits and own nothing to release.
+  // A static array starts as zero bits: a fixed array's elements must be
+  // valid that way. A dynamic one starts empty. Both are destroyed at exit.
   for (const auto &[name, info] : symbols.statics) {
     if (!arrayValue(info.type) || !info.scope.empty()) continue;
 
@@ -1481,23 +1505,13 @@ void validateLifetimes(const Symbols &symbols) {
 
     const bool plain = element == Type::Pointer || (!arrayValue(element) && symbols.zeroDefault(element));
 
-    if (dynamicArray(info.type) && plain && !arrayValue(*info.type.element) && !symbols.needsCleanup(element)) continue;
+    if (dynamicArray(info.type) && !arrayValue(*info.type.element)) continue;
     if (fixedArray(info.type) && plain) continue;
 
     fail(info.declaration, "static field '" + name + "' cannot hold " + typeName(info.type) +
-                               " yet: a static array's elements must start as zero and own nothing, since static "
-                               "storage is never destroyed; use numbers, bool, char, enums, void*, or plain "
-                               "containers");
+                               " yet: a static fixed array's elements must be valid as zero bits, since static "
+                               "storage starts zeroed; use a dynamic array (" + typeName(element) +
+                               " []) and add elements to it");
   }
-
-  for (const auto &[name, info] : symbols.statics)
-    if (collectionValue(info.type))
-      fail(info.declaration, "static field '" + name + "' cannot hold a collection yet: static storage is "
-                                 "never destroyed, so its elements would never be released");
-
-  for (const auto &[name, info] : symbols.statics)
-    if (recordValue(info.type) && symbols.destructible(info.type.record))
-      fail(info.declaration, "static field '" + name + "' cannot hold '" + info.type.record +
-                                 "': it has a destructor, and static storage is never destroyed");
 }
 } // namespace duck

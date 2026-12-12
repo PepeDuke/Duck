@@ -5754,8 +5754,15 @@ void resolveStaticInitializers(Symbols &symbols) {
     if (info.imported) continue;
 
     if (!info.initializer) {
-      info.value = "zeroinitializer";
+      info.value = info.type.role == Type::Owner ? "null" : "zeroinitializer";
       info.runtime = recordValue(info.type) && symbols.runtimeDefaults(info.type.record);
+      continue;
+    }
+
+    // An owner starts null, and its object is built before Main.
+    if (info.type.role == Type::Owner) {
+      info.value = "null";
+      info.runtime = true;
       continue;
     }
 
@@ -5863,8 +5870,26 @@ std::vector<Function> generateInitializers(Symbols &symbols, Symbols &declaratio
     }
 
     generated.push_back(assignment(key, {}, std::move(target), std::move(value)));
+
+    if (info.type.role == Type::Owner) generated.back().body.front()->kind = StmtKind::MoveInto;
+
     generated.back().initializes = name;
     generated.back().usings = info.usings;
+  }
+
+  // A static whose storage owns something is destroyed at exit; codegen
+  // gives the empty body its one job.
+  for (const auto &[name, info] : symbols.statics) {
+    if (info.imported || !info.scope.empty() || info.constant || !symbols.finalized(info.type)) continue;
+
+    Token key = info.declaration;
+    key.text = name + "$fini";
+    symbols.emplace(key.text, Signature{Type::Void, {}, "", key, {}, false, false});
+    Function f{key, Type::Void, {}, {}, false, {}};
+    f.generated = true;
+    f.finalizes = name;
+    f.usings = info.usings;
+    generated.push_back(std::move(f));
   }
 
   return generated;

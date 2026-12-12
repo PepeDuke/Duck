@@ -150,6 +150,30 @@ whole:
 // Appends what assembleModule returns to `module`. The function bodies are
 // most of a module, often tens of megabytes, so the string grows once to
 // hold them and is never copied whole.
+// The list of statics to destroy at a normal exit, shared by every module
+// through comdats: `{ fini, next }` nodes, pushed as each static finishes
+// initializing and run newest first, so in reverse initialization order.
+static std::string staticExitIR() {
+  return "$duck$fini.list = comdat any\n@duck$fini.list = linkonce_odr global ptr null, comdat\n"
+         "$duck$fini.hooked = comdat any\n@duck$fini.hooked = linkonce_odr global i1 false, comdat\n"
+         "$duck$fini.push = comdat any\n"
+         "define linkonce_odr void @duck$fini.push(ptr %node) comdat {\nentry:\n"
+         "  %head = load ptr, ptr @duck$fini.list\n"
+         "  %next = getelementptr { ptr, ptr }, ptr %node, i32 0, i32 1\n"
+         "  store ptr %head, ptr %next\n  store ptr %node, ptr @duck$fini.list\n  ret void\n}\n"
+         "$duck$fini.run = comdat any\n"
+         "define linkonce_odr void @duck$fini.run() comdat {\nentry:\n  br label %loop\nloop:\n"
+         "  %node = load ptr, ptr @duck$fini.list\n  %done = icmp eq ptr %node, null\n"
+         "  br i1 %done, label %exit, label %step\nstep:\n"
+         "  %link = getelementptr { ptr, ptr }, ptr %node, i32 0, i32 1\n  %next = load ptr, ptr %link\n"
+         "  store ptr %next, ptr @duck$fini.list\n  %fini = load ptr, ptr %node\n  call void %fini()\n"
+         "  br label %loop\nexit:\n  ret void\n}\n"
+         "$duck$fini.hook = comdat any\n"
+         "define linkonce_odr void @duck$fini.hook() comdat {\nentry:\n"
+         "  %hooked = load i1, ptr @duck$fini.hooked\n  br i1 %hooked, label %exit, label %install\n"
+         "install:\n  store i1 true, ptr @duck$fini.hooked\n  %status = call i32 @atexit(ptr @duck$fini.run)\n"
+         "  br label %exit\nexit:\n  ret void\n}\n";
+}
 static void assembleModuleInto(std::string &module, const std::vector<FunctionIR> &functions, bool entry,
                                const std::set<std::string> &nativeSymbols, bool mainArguments, bool fileFields,
                                Target target, bool taskFields) {
@@ -379,6 +403,8 @@ void addLinkerOption(std::string &module, const std::string &option) {
 }
 static std::atomic<bool> keepStateUntilExit{false};
 void keepCompileStateUntilExit(bool keep) { keepStateUntilExit = keep; }
+static bool freeStatics = true;
+void freeStaticsAtExit(bool free) { freeStatics = free; }
 std::string compile(const Program &program, bool parallel) {
   return compileModule(program, {}, true, parallel);
 }
@@ -590,6 +616,10 @@ std::string compileModule(const Program &program, const Program &imports,
   // add members; otherwise indices from the two modules would disagree.
   rejectImportedEnumExtensions(program, imports);
   auto symbols = collectSymbols(program, entry);
+  // A wasm64 page never exits.
+  symbols.exitCleanup = target == Target::Wasm64 ? ExitCleanup::None
+                        : freeStatics             ? ExitCleanup::Full
+                                                  : ExitCleanup::UserCode;
 
   for (const auto &source : program.sources) symbols.sources.insert(sourceKey(source));
   for (const auto &source : imports.sources) symbols.importedSources.insert(sourceKey(source));
@@ -813,6 +843,16 @@ std::string compileModule(const Program &program, const Program &imports,
   module += helperIR;
   module += emitEnums(symbols);
   module += emitStatics(symbols);
+
+  // Every module with statics shares one list of statics to destroy at exit.
+  if (symbols.exitCleanup != ExitCleanup::None &&
+      std::any_of(symbols.statics.begin(), symbols.statics.end(), [](const auto &s) { return !s.second.imported; })) {
+    if (!nativeSymbols.count("atexit")) module += "declare i32 @atexit(ptr)\n";
+
+    nativeSymbols.insert("atexit"); // Declared now, for the runtimes after.
+    module += staticExitIR();
+  }
+
   module += emitCleanups(symbols, cleanups);
   module += emitDestroys(symbols, destroys);
   module += emitTables(symbols, tables, types);

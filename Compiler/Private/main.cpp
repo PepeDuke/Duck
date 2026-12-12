@@ -218,7 +218,7 @@ void printErrors(const std::vector<duck::CompileError> &errors, const SourceText
 void printHelp() {
   std::cout << "Usage: duckc [--target native|windows|linux|wasm64] [--net-runtime LIBRARY] [--crypto-runtime LIBRARY]\n"
                "             [--db-runtime LIBRARY] [--http-runtime LIBRARY]\n"
-               "             [--json-runtime LIBRARY] [--library | --test] [--sequential] [--dependency file.dk]\n"
+               "             [--json-runtime LIBRARY] [--library | --test] [--sequential] [--release] [--dependency file.dk]\n"
                " [--import module.dki] [--interface module.dki [--interface-key KEY]]\n"
                "             <source.dk> [more.dk ...] -o <output.ll>\n"
                "Emits LLVM IR; compile and link with clang output.ll -o program\n"
@@ -232,7 +232,9 @@ void printHelp() {
                "program;\nits executable takes --list and name filters.\n"
                "--sequential keeps every call on the calling thread. At run "
                "time,\nDUCK_WORKERS=n limits threads running Duck code "
-               "(default: CPU count).\n";
+               "(default: CPU count).\n"
+               "--release destroys at exit only the statics whose cleanup runs a destructor or\n"
+               "closes a file, and leaves the rest of their memory to the system.\n";
 }
 
 // Reads the whole stream into buffer, reusing its capacity from earlier files.
@@ -302,6 +304,11 @@ std::vector<InputFile> readArguments(int argc, char **argv, Options &options) {
 
     if (path == "--sequential") {
       options.parallel = false;
+      continue;
+    }
+
+    if (path == "--release") {
+      duck::freeStaticsAtExit(false);
       continue;
     }
 

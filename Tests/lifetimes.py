@@ -468,6 +468,54 @@ Main() {
         result = subprocess.run([str(exe)], capture_output=True, timeout=60)
         self.assertEqual((result.returncode, result.stdout.decode().replace('\r\n', '\n')), (0, '6\n'))
 
+    def test_statics_die_after_tasks_in_reverse_module_order(self):
+        core = self.write('''Note
+{
+    string Text
+    ~Note() { Print(Text) }
+}
+Core
+#{
+    Note First
+    Note* Owned()
+    Start()
+    {
+        First.Text = "core first"
+        Owned.Text = "core owned"
+    }
+}
+''', 'core.dk')
+        app = self.write('''Worker
+#{
+    task Loop
+    int Ticks
+}
+App
+#{
+    Note Mine
+}
+Main()
+{
+    Core.Start()
+    App.Mine.Text = "app mine"
+    Worker.Loop = P{
+        while !P.Stopping
+            ${ Worker.Ticks += 1 }
+        Print("task stopped")
+    }
+    Print("end of Main")
+}
+''', 'app.dk')
+        irs = [self.root / 'core.ll', self.root / 'app.ll']
+        self.duckc('--library', core, '-o', irs[0])
+        self.duckc('--dependency', core, app, '-o', irs[1])
+        exe = self.root / 'linked.exe'
+        subprocess.run([options.clang, '-Wno-override-module', *map(str, irs), '-o', str(exe)], check=True,
+                       capture_output=True, timeout=60)
+        result = subprocess.run([str(exe)], capture_output=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout.decode().replace('\r\n', '\n')),
+                         (0, 'end of Main\ntask stopped\napp mine\ncore owned\ncore first\n'))
+
     def test_marked_loops_work_at_file_scope(self):
         path = self.write('[@Tick]\nwhile true {\n break\n}\nPrint(1)\n', 'script.dk')
         main = self.write('Main() { Exec("script.dk") }\n')

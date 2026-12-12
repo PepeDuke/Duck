@@ -162,7 +162,7 @@ What differs from Windows, all inside the runtime the compiler emits:
   (`const char16_t *`), as on Windows; it is not a `wchar_t *` there.
 
 The storage behind the locks is sized for glibc and musl on x86-64 and
-AArch64. `.github/workflows/linux.yml` builds and runs every test on both CPUs.
+AArch64.
 
 ## Implemented subset
 
@@ -568,8 +568,8 @@ move-only so that each constructed object is destroyed exactly once. Reading
 one out of a variable, field, or dereference as a value is rejected; pass it
 by reference (`Use(Gun& g)`), and by-value parameters of such a type are
 rejected. Call results and constructions move into their destination, and
-`return local` moves the local out instead of destroying it. Static fields
-cannot hold one, since static storage is never destroyed.
+`return local` moves the local out instead of destroying it. A static field
+holding one is destroyed at exit (see "Exit cleanup" below).
 
 The destructor runs when a local leaves scope (locals in reverse declaration
 order, including on `break`, `continue`, and `return`), when an assignment
@@ -586,14 +586,19 @@ declared `external` in modules that import it. Read and write a field by its
 qualified name (`Game.Score`, `Game.Level.Number`); functions in the block and
 in blocks nested inside it can also use the bare name, which locals shadow.
 Fields hold numbers, `bool`, enums, `string`, `name`, `big`, `void*`,
-containers, or arrays, with any initializer of the field's type; a
-container-typed field without one starts from the container's defaults. A
-static array, fixed (`int [4] Cells`, `int [2][3] Grid`) or dynamic
-(`int [] Items`), starts zeroed or empty, takes a literal initializer, and is
-indexed, appended to, iterated, and measured with `Len` like any other. Since
-static storage is never destroyed, its elements must be valid as zero bits and
-own nothing: numbers, `bool`, `char`, enums, `void*`, and containers without
-constructors, defaults, or cleanup. A dynamic array cannot nest another array.
+containers (including ones with destructors or collections), collections,
+arrays, tasks, channels, or heap owners, with any initializer of the field's
+type; a container-typed field without one starts from the container's
+defaults. An owner is declared as in a container: `World* Library()` builds
+its object before `Main`, `World* Spare :: null` starts empty, and
+`World* Loaded :: Load()` takes ownership of a call's result. A borrowed
+pointer (`World* Ref`) cannot be static. A static array, fixed
+(`int [4] Cells`, `int [2][3] Grid`) or dynamic (`int [] Items`), starts zeroed
+or empty, takes a literal initializer, and is indexed, appended to, iterated,
+and measured with `Len` like any other. Static storage starts as zero bits, so
+a fixed array's elements must be valid that way: numbers, `bool`, `char`,
+enums, `void*`, and containers without constructors or defaults. A dynamic
+array may hold any element, but cannot nest another array.
 A `#` constant array rejects writes to its elements. Constant initializers become
 the storage's initial value. The others run before `Main` in this order: every
 static of the imported modules, then this module's statics in declaration
@@ -607,9 +612,36 @@ Each static has a `$init` function that runs at most once. It first runs the
 previous static's `$init`, or, for a module's first static, every imported
 static's, so the order holds whichever module's startup runs first. Each
 module with static fields registers a startup routine in `llvm.global_ctors`.
-`tiny` fields and pointer fields other than `void*` are not supported yet.
-Static storage is one resource each to the scheduler, so work touching the
+`tiny` fields and borrowed pointer fields other than `void*` are not supported
+yet. Static storage is one resource each to the scheduler, so work touching the
 same static never runs at the same time.
+
+Any function can replace a static owner, so a statement that dereferences one
+and can run code pins the object until the statement ends, as for an owner
+held in a field (see "Active uses"): `Game.Library.Reset()` stays valid even if
+`Reset` sets `Game.Library = null`. A worker task may not touch a static that
+can lead to a heap object (an owner, or a container, collection or array
+holding one): a reference read under `${ }` would outlive the lock. Move what
+the task needs into it with `P[::x]{ }`, or send it over a channel.
+
+#### Exit cleanup
+
+When `Main` returns or the program exits normally, statics are destroyed after
+every task has stopped, newest first: the reverse of the order they were
+initialized in, across modules too. A static's `$init` pushes its `$fini` onto
+a list shared by every module once it has finished initializing, so a static
+whose initializer never ran or never finished is not destroyed. The list's exit
+handler is installed by each module's startup before any initializer runs;
+`atexit` runs the newest handler first, so the task runtime's handler, installed
+when the first task starts, stops and joins every task before it, and the scope
+runtime's closes active scopes before it too.
+
+A release build (`duck build --profile release`, or `duckc --release`) runs
+only cleanup that reaches a destructor or closes a file, and leaves memory to
+the system, so exit takes no longer than those destructors. Other builds free
+everything, which keeps leak checks exact. A trap, a crash or a kill skips exit
+cleanup, as it skips local destructors. See
+`Examples/Lifecycle/09_StaticCleanup.dk`.
 
 Declare parents after a colon, as in `Cat : Animal, Human { ... }`. Each
 parent's state is embedded at the front of the derived layout in list order,
@@ -2039,7 +2071,8 @@ its container's destruction, or another task assigned over it. Stopping only
 asks: a body that never reads `P.Stopping` makes the drop wait forever.
 `P.Stopping` is false outside a task. When `Main` returns, an exit handler asks
 every task still running to stop and waits for each, which ends tasks held in
-static fields (static storage is never destroyed) and tasks nobody holds.
+static fields and tasks nobody holds. Static fields are destroyed only after
+that (see "Exit cleanup").
 
 A task always gets its own thread. It never runs inline and does not count
 against `DUCK_WORKERS`, since its body may loop until asked to stop, and

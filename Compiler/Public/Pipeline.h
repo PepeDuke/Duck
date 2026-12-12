@@ -235,10 +235,15 @@ inline bool hasField(const Record &record, const std::string &name) {
 
   return false;
 }
+// What a module destroys at a normal exit, after every task has stopped.
+// UserCode runs only cleanup that reaches a destructor or closes a file, and
+// leaves memory to the system, as a release build does.
+enum class ExitCleanup : std::uint8_t { None, UserCode, Full };
 struct Symbols : std::map<std::string, Signature> {
   std::map<std::string, Record> records;
   std::map<std::string, EnumInfo> enums;
   std::map<std::string, StaticInfo> statics;
+  ExitCleanup exitCleanup = ExitCleanup::Full;
   // The Exec table, keyed by sourceKey: this module's source files, the
   // hidden function of each one with statements, and its dependencies' files.
   std::set<std::string> sources, importedSources;
@@ -296,6 +301,15 @@ struct Symbols : std::map<std::string, Signature> {
   bool managed(const Type &type) const {
     return managedValue(type) || funcValue(type) || trackedAlias(type) ||
            (recordValue(type) && managedRecord(type.record));
+  }
+  // Whether cleaning up a value of type can run a destructor or close a file.
+  bool runsUserCode(const Type &type) const;
+  // Whether a static of type gets a $fini under exitCleanup. Tasks end in the
+  // task runtime's own exit handler.
+  bool finalized(const Type &type) const {
+    if (exitCleanup == ExitCleanup::None || taskValue(type)) return false;
+    if (exitCleanup == ExitCleanup::UserCode) return runsUserCode(type);
+    return type.role == Type::Owner || needsCleanup(type);
   }
   // Storage that must release, destroy, or free something when it dies.
   bool needsCleanup(const Type &type) const {
@@ -1015,6 +1029,9 @@ std::string compileModule(const Program &program, const Program &imports,
 // takes longer than the exit. Off by default, so a caller that compiles
 // several modules frees each one.
 void keepCompileStateUntilExit(bool keep);
+// Release builds: at exit, destroy only statics whose cleanup runs a
+// destructor or closes a file, and leave their memory to the system.
+void freeStaticsAtExit(bool free);
 // Moves the program's T{ } tests in among its functions and rejects duplicates.
 void enableTests(Program &program);
 } // namespace duck

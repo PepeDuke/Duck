@@ -823,6 +823,7 @@ struct Function {
   // Its fields are not bound as locals, so defaults cannot read them.
   bool generated = false;
   std::string initializes; // The static field a generated $eval assigns.
+  std::string finalizes;   // The static field a generated $fini destroys at exit.
   Usings usings;
   // A property accessor written without a type: a getter's result, or a
   // setter's value parameter, comes from the property's getter expression.

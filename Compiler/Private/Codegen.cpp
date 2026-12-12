@@ -390,8 +390,11 @@ class Generator {
   // Whether a dereference of e needs a use of its own. A local owner does
   // not: only this function can clear it.
   bool pinnable(const Expr &e, const Type &type) const {
+    // Any function can replace a static owner, so it is pinned like a field.
+    if (analysis.staticFields.count(&e)) return type.role == Type::Owner;
+
     if (!e.addressable() || e.kind == ExprKind::Unary || analysis.properties.count(&e) ||
-        analysis.collectionMembers.count(&e) || analysis.staticFields.count(&e) || analysis.enumProperties.count(&e))
+        analysis.collectionMembers.count(&e) || analysis.enumProperties.count(&e))
       return false;
 
     if (e.kind != ExprKind::Name) return true;
@@ -6535,6 +6538,25 @@ public:
     }
 
     functionResult = f.result;
+
+    // A static's $fini: destroy what it holds, then leave it empty.
+    if (!f.finalizes.empty()) {
+      const auto &type = functions.statics.at(f.finalizes).type;
+      Binding slot;
+      slot.type = type;
+      slot.value = "@duck$static." + f.finalizes;
+
+      if (type.role != Type::Raw) releaseBinding(slot);
+      else {
+        auto value = fresh();
+        emit(value + " = load " + irType(type) + ", ptr " + slot.value);
+        release({type, value});
+      }
+
+      emit("store " + irType(type) + " " + (irType(type) == "ptr" ? "null" : "zeroinitializer") + ", ptr " +
+           slot.value);
+    }
+
     bool terminated = sequence(f.body);
 
     if (!terminated) {
@@ -7132,6 +7154,8 @@ std::string emitStatics(const Symbols &symbols) {
 
   for (const auto &name : imported) ir += "declare void @duck$static." + name + "$init()\n";
 
+  std::string finis;
+
   for (size_t i = 0; i < own.size(); ++i) {
     const auto &name = own[i].second;
     const auto done = "@duck$static." + name + "$done";
@@ -7144,11 +7168,25 @@ std::string emitStatics(const Symbols &symbols) {
 
     if (symbols.statics.at(name).runtime) ir += "  call void @duck." + name + "$eval()\n";
 
+    // Only a static that finished initializing is destroyed at exit; the
+    // list runs newest first, so in reverse initialization order.
+    if (symbols.count(name + "$fini")) {
+      const auto node = "@duck$static." + name + "$finiNode";
+      ir += "  call void @duck$fini.push(ptr " + node + ")\n";
+      finis += node + " = internal global { ptr, ptr } { ptr @duck." + name + "$fini, ptr null }\n";
+    }
+
     ir += "  br label %exit\nexit:\n  ret void\n}\n";
   }
 
+  ir += finis;
+
+  // The exit handler is installed before any initializer can start a task.
+  // atexit runs the newest handler first, so the task runtime's (installed
+  // when a task starts) stops and joins every task before statics die.
   if (!own.empty())
-    ir += "define internal void @duck$startup() {\nentry:\n  store ptr @duck$thread.main, ptr @duck$thread.self\n"
+    ir += "define internal void @duck$startup() {\nentry:\n  store ptr @duck$thread.main, ptr @duck$thread.self\n" +
+          std::string(symbols.exitCleanup != ExitCleanup::None ? "  call void @duck$fini.hook()\n" : "") +
           "  call void @duck$static." + own.back().second +
           "$init()\n  ret void\n}\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] "
           "[{ i32, ptr, ptr } { i32 65535, ptr @duck$startup, ptr null }]\n";

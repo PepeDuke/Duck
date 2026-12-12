@@ -1504,6 +1504,77 @@ Scenario() {
  Print(points[0].X)
  Print(copy.X)
 }''', 7, 8)
+    # Statics are destroyed after Main returns, newest first. ExitProbe is
+    # the first static, so it is destroyed last and reports what is left.
+    def check_exit(self, body, *expected, flags=()):
+        source = PRELUDE + 'ExitProbe { ~ExitProbe() { Print(Live()) } }\nProbe #{ ExitProbe Last }\n' + body
+        path = self.root / 'test.dk'
+        ir = self.root / 'test.ll'
+        path.write_text(source, encoding='utf-8')
+        result = subprocess.run([options.compiler, *flags, str(path), '-o', str(ir)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ir.write_text(ir.read_text().replace('@malloc', '@heap_test_alloc').replace('@free', '@heap_test_free'))
+        exe = self.root / 'test.exe'
+        subprocess.run([options.clang, '-O0', str(ir), str(self.counters), '-o', str(exe)], check=True,
+                       capture_output=True)
+        done = subprocess.run([str(exe)], capture_output=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.decode().replace('\r\n', '\n').splitlines()
+        self.assertEqual(lines[:-1], [str(line) for line in expected])
+        return int(lines[-1])
+
+    def test_static_owners_and_collections_are_freed_at_exit(self):
+        left = self.check_exit('''
+Lib #{
+ Item* Library()
+ Item* Spare :: null
+ Item [] Items
+ string [] Names
+}
+Main() {
+ Lib.Library.Value = 1
+ Lib.Spare :: Item()
+ Lib.Items++
+ Lib.Names += "x"
+ Lib.Library :: Item()
+ Print(Lib.Library.Value)
+ Print("end")
+}''', 'item gone', 42, 'end', 'item gone', 'item gone', 'item gone')
+        self.assertEqual(left, 0)
+
+    def test_release_runs_destructors_and_leaves_memory(self):
+        left = self.check_exit('''
+Lib #{
+ Item* Library()
+ int [] Counts
+}
+Main() {
+ Lib.Counts += 1
+ Print("end")
+}''', 'end', 'item gone', flags=('--release',))
+        self.assertGreater(left, 0)
+
+    def test_a_static_owner_outlives_the_statement_that_drops_it(self):
+        left = self.check_exit('''
+Area {
+ int Id = 3
+ ~Area() { Print("area gone") }
+ Reset() {
+  Lib.Current = null
+  Print(Id)
+ }
+}
+Lib #{ Area* Current() }
+Main() {
+ Lib.Current.Reset()
+ Print(Lib.Current == null)
+}''', 3, 'area gone', 1)
+        self.assertEqual(left, 0)
+
+    def test_static_owner_diagnostics(self):
+        self.rejects('Lib #{ Item* Ref }', "cannot be a borrowed")
+        self.rejects('Lib #{ Item* Library()\n int N }\nScenario() {\n t : P{ ${ Lib.N = Lib.Library.Value } }\n}',
+                     "which holds heap objects; only the main thread may use it")
 
 if __name__ == '__main__':
     unittest.main(argv=[sys.argv[0]] + rest, verbosity=1)
