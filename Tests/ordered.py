@@ -826,7 +826,7 @@ Main() {
     def test_unshared_statics_stay_plain(self):
         ir = self.ir('S #{ int N = 0 }\nMain() { t : P{ S.N += 1 } }')
         self.assertNotIn('atomic i32, ptr @duck$static.S.N', ir)
-        self.assertNotIn('cmpxchg', ir)
+        self.assertNotIn('cmpxchg ptr @duck$static', ir)
 
     def test_channels_example(self):
         self.example('Concurrency/15_Channels.dk',

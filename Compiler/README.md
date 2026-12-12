@@ -1151,6 +1151,33 @@ of a dynamic array cannot be passed by reference or have its address taken,
 because growing the array would move it. Dynamic arrays are move-only: pass
 them by reference and return locals to move them.
 
+### Moving elements
+
+An element that cannot be copied (a container with a collection, an owner
+field, or a destructor; a collection; a file, task, or channel) changes places
+only by a move. Since such an element cannot be passed by reference either,
+work on it by moving it out and back:
+
+```duck
+run : (runs--)       // move the last element out
+run.Game.Step(run.World)
+runs += ::run        // move the local run into a new last element
+
+r :: runs[i]         // move element i out into a new local r
+r.Game.Step(r.World)
+runs[i] :: r         // move r back, destroying what runs[i] held
+runs[i] :: Run()     // or store a new value the same way
+```
+
+A move copies the value's own bytes. The elements its collections hold and the
+objects its owners point to stay where they are, so aliases to them stay
+valid. The place moved from is reset to the type's default value, as a new
+local would get (running its field initializers and constructors), and is
+destroyed as usual later. `::x` takes a local of this function; a field, a
+reference parameter, a constant, or a `for` variable cannot be moved this way.
+For a copyable element, `p :: points[i]` keeps its old meaning: a new heap
+copy owned by `p`. See `Examples/Collections/08_MovingElements.dk`.
+
 ### Size hints
 
 `T [50*]` and `T [*]` declare ordinary dynamic arrays and add an estimate of

@@ -525,6 +525,9 @@ struct FunctionAnalysis {
   // `return local` statements that move a value with a destructor out of the
   // function instead of destroying it.
   std::set<const Stmt *> moves;
+  // `r :: xs[i]` and `xs[i] :: r`: a move-only value moved out of or into an
+  // array element, leaving the moved-from place with its default value.
+  std::set<const Stmt *> elementMoves;
   // Calls resolved to a calendar built-in such as Year or AddDays.
   std::set<const Expr *> calendarCalls;
   // Bits(f), FloatFromBits(u) and DoubleFromBits(u): reinterpret, not convert.

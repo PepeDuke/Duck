@@ -94,7 +94,7 @@ enum class Tok : std::uint16_t {
   X(Int, "int") X(Invoke, "invoke") X(Lambda, "lambda") X(MacroValue, "macroValue") X(MarkupTake, "markupTake")  \
   X(MoveCheck, "moveCheck") X(Mutation, "mutation") X(Name, "name") X(Null, "null") X(Range, "range")            \
   X(Real, "real") X(Removal, "removal") X(ScopeActive, "scopeActive") X(Text, "text")                            \
-  X(TypeMember, "typeMember") X(Unary, "unary") X(Member, ".") X(Detached, "detached")
+  X(TypeMember, "typeMember") X(Unary, "unary") X(Member, ".") X(Detached, "detached") X(Move, "move")
 #define DUCK_STMT_KINDS(X)                                                                                       \
   X(None, "") X(Assign, "assign") X(Block, "block") X(Break, "break") X(Case, "case") X(Continue, "continue")    \
   X(Do, "do") X(Expr, "expr") X(For, "for") X(ForEach, "foreach") X(If, "if") X(Let, "let")                      \

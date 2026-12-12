@@ -1,0 +1,70 @@
+// EXPECT: 2, 2, 0, 0, 3, 0, 5, 0, 1, 1.
+// A container that holds a collection is move-only, so `runs += run` would be
+// a copy and is rejected. Three statements move instead:
+//   runs += ::run    moves the local run into a new last element
+//   r :: runs[i]     moves an element out into a new local r
+//   runs[i] :: r     moves r back into the element, destroying what was there
+// Each leaves the place it moved from with its default value (empty
+// collections, default fields), which is destroyed as usual later.
+// A move copies only the container's own fields: the elements its
+// collections hold and the objects its owners point to stay where they are.
+// PITFALL: `r :: xs[i]` moves only when the element cannot be copied. For a
+// copyable element, `p :: points[i]` still makes a new heap copy (a Point*).
+World
+{
+    int [] Things
+}
+
+Game
+{
+    int Steps = 0
+    Step(World& world)
+    {
+        Steps += 1
+        world.Things += Steps
+    }
+}
+
+Run
+{
+    Game Game
+    World World
+    int Id = 0
+}
+
+Main()
+{
+    Run [] runs
+    runs++
+
+    // Take the last area out, step it, and put it back.
+    for round : 1...2
+    {
+        run : (runs--)
+        run.Game.Step(run.World)
+        runs += ::run
+    }
+    Print(runs[0].World.Things.Len)
+    Print(runs[0].Game.Steps)
+
+    for id : 1...2
+    {
+        Run joined
+        joined.Id = id
+        runs += ::joined
+        Print(joined.Id)            // 0, then 0: joined was moved
+    }
+    Print(runs.Len)
+
+    // Step an area in the middle while the list keeps growing.
+    r :: runs[1]
+    Print(runs[1].Id)               // 0: the slot is empty until r returns
+    r.Game.Step(r.World)
+    runs += Run()
+    runs += Run()
+    runs[1] :: r
+    Print(runs.Len)
+    Print(r.Id)
+    Print(runs[1].Id)
+    Print(runs[1].World.Things.Len)
+}

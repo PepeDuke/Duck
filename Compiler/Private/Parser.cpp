@@ -131,7 +131,8 @@ class Parser {
     auto t = peek();
 
     if (!isWord(t))
-      fail(t, "expected identifier, found " + describe(t));
+      fail(t, "expected identifier, found " + describe(t) +
+                  (t.text == Tok::ColonColon ? std::string("; '::x' moves a value only as xs += ::x") : ""));
 
     if (isType() || t.text == Tok::True || t.text == Tok::False ||
         t.text == Tok::Return || t.text == Tok::If || t.text == Tok::Else ||
@@ -2379,6 +2380,15 @@ class Parser {
       return removal;
     }
 
+    // `xs += ::x` moves the local x into a new last element.
+    if (op == Tok::PlusAssign && at(Tok::ColonColon)) {
+      auto move = std::make_unique<Expr>();
+      move->kind = ExprKind::Move;
+      move->token = pop();
+      move->args.push_back(expression(1, stopAtPipe));
+      return move;
+    }
+
     auto value = expression(1, stopAtPipe);
 
     if (op == Tok::PlusAssign && at(Tok::Colon)) {
@@ -2464,7 +2474,8 @@ class Parser {
       unreachableNestedType();
       auto target = expression(1, stopAtPipe);
 
-      if (at(Tok::ColonColon) && target->kind == ExprKind::Member) {
+      // `obj.F :: x` moves an owner into a field; `xs[i] :: x` moves a value into an element.
+      if (at(Tok::ColonColon) && (target->kind == ExprKind::Member || target->kind == ExprKind::Index)) {
         pop();
         s->kind = StmtKind::MoveInto;
         s->target = std::move(target);

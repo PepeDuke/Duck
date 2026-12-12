@@ -1441,6 +1441,69 @@ Scenario() {
  Print(Read(o))
 }''', 42, 'item gone')
 
+    def test_moves_into_and_out_of_array_elements(self):
+        # Every Item and array is freed exactly once, and an alias to an
+        # owned object follows it through the moves. Each moved-from Run is
+        # reset to its default, which makes a new Item for Thing().
+        self.check('''
+Run
+{
+ int Id
+ int [] Things
+ Item* Thing()
+}
+Scenario() {
+ Run [] runs
+ for i : 1...2 {
+  Run a
+  a.Id = i
+  a.Things += i
+  a.Thing.Value = i * 10
+  runs += ::a
+ }
+ Item* seen = runs[1].Thing
+ r :: runs[1]
+ Print(runs[1].Thing.Value)
+ runs += Run()
+ runs[1] :: r
+ Print(seen.Value)
+ Print(runs[1].Things[0])
+ runs[0] :: Run()
+ Print(runs.Len)
+}''', 'item gone', 'item gone', 42, 'item gone', 20, 2, 'item gone', 3,
+           'item gone', 'item gone', 'item gone', 'item gone')
+
+    def test_element_move_diagnostics(self):
+        run = 'Run\n{\n int [] Things\n}\n'
+        self.rejects(run + 'Scenario() {\n Run [] runs\n Run a\n runs += a\n}',
+                     "move it with runs += ::a")
+        self.rejects(run + 'Add(Run [] & runs, Run & a) {\n runs += ::a\n}',
+                     "cannot move the reference parameter 'a'")
+        self.rejects(run + 'Scenario() {\n Run [] runs\n int n = 3\n runs += ::n\n}',
+                     "cannot move 'n' (int) into runs, which holds Run")
+        self.rejects(run + 'Scenario() {\n Run [] runs\n runs += ::Run()\n}',
+                     "'::' moves a local variable")
+        self.rejects(run + 'Scenario() {\n Run a\n b : ::a\n}',
+                     "'::x' moves a value only as xs += ::x")
+        self.rejects(run + 'Scenario() {\n Run [] runs\n for r : runs\n  runs += ::r\n}',
+                     "while a for loop iterates it")
+        self.rejects(run + 'Scenario() {\n Run x\n int [] q\n q[0] :: x\n}',
+                     "cannot move 'x' (Run) into q")
+        self.rejects(run + 'Server {\n Run [] Runs\n Run Spare\n Add() { Runs += ::Spare }\n}',
+                     "'Spare' is not one")
+
+    def test_copyable_element_still_gives_a_heap_copy(self):
+        self.check('''
+Point { int X }
+Scenario() {
+ Point [] points
+ points++
+ points[0].X = 7
+ copy :: points[0]
+ copy.X = 8
+ Print(points[0].X)
+ Print(copy.X)
+}''', 7, 8)
 
 if __name__ == '__main__':
     unittest.main(argv=[sys.argv[0]] + rest, verbosity=1)

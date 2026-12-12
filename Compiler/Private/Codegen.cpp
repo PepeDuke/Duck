@@ -1315,7 +1315,10 @@ class Generator {
 
     // The value moves into the new last slot; growing moves the existing
     // elements bytewise into the larger buffer.
-    const auto value = op == Tok::PlusAssign ? expression(*operand) : missingElement(element);
+    // `xs += ::x` takes x's value and leaves x with its default.
+    const auto value = op != Tok::PlusAssign       ? missingElement(element)
+                       : operand->kind == ExprKind::Move ? takeMoved(location(*operand->args[0]).value, element)
+                                                         : expression(*operand);
     const auto holder = location(target).value;
     auto c = fresh(), index = fresh(), slot = fresh();
     emit(c + " = load ptr, ptr " + holder);
@@ -1323,6 +1326,26 @@ class Generator {
     emit(slot + " = call ptr @duck.seq$push(ptr " + holder + ", i64 " + sizeOf(element) + ")");
     emit("store " + irType(value.type) + " " + value.value + ", ptr " + slot);
     return {Type::Long, index};
+  }
+  // Moves the value at address out, leaving its default there. Nothing is
+  // released: what the value holds now belongs to the result.
+  Value takeMoved(const std::string &address, const Type &type) {
+    auto v = fresh();
+    emit(v + " = load " + irType(type) + ", ptr " + address);
+    const auto empty = irType(type) == "ptr" ? std::string("null") : defaultValue(type);
+    emit("store " + irType(type) + " " + empty + ", ptr " + address);
+    return {type, v};
+  }
+  // `xs[i] :: x` and `xs[i] :: Run()`: the element's old value is destroyed
+  // and the new one moves in.
+  void moveIntoElement(const Stmt &s) {
+    const auto value = s.expr->kind == ExprKind::Name ? takeMoved(location(*s.expr).value, analysis.expressionTypes.at(s.expr.get()))
+                                                      : expression(*s.expr);
+    const auto slot = location(*s.target).value;
+    auto old = fresh();
+    emit(old + " = load " + irType(value.type) + ", ptr " + slot);
+    release({value.type, old});
+    emit("store " + irType(value.type) + " " + value.value + ", ptr " + slot);
   }
   Value mutateRemoveCurrent(const Expr *operand, bool result, const Type &type, const std::string &holder) {
     const auto &element = *type.element;
@@ -6417,6 +6440,11 @@ class Generator {
   }
   // A statement that evaluates expressions and has no branches of its own.
   bool simpleStatement(const Stmt &s) {
+    if (s.kind == StmtKind::MoveInto && analysis.elementMoves.count(&s)) {
+      moveIntoElement(s);
+      return false;
+    }
+
     if (s.kind == StmtKind::MoveInto) {
       moveIntoField(*s.target, *s.expr, false);
       return false;
@@ -6430,7 +6458,10 @@ class Generator {
         return false;
       }
 
-      auto v = s.expr ? expression(*s.expr) : Value{s.type, ""};
+      // `r :: xs[i]` moves the element out, leaving its default in the array.
+      auto v = analysis.elementMoves.count(&s) ? takeMoved(location(*s.expr).value, type)
+               : s.expr                       ? expression(*s.expr)
+                                              : Value{s.type, ""};
 
       auto name = s.token;
       name.text = s.name;

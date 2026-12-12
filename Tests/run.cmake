@@ -4724,6 +4724,7 @@ reject(duck_constant_receiver "C { Go() {} }\nMain() {\n#C c = {}\nc..Go()\n}" "
 # Arrays of func values.
 run_example(func_arrays "Examples/Features/10_FuncArrays.dk" "49\n20\n3\n1\n7\n")
 run_example(ownership_stored_aliases "Examples/Ownership/07_AliasesInCollectionsAndFields.dk" "1\n1\n1\n")
+run_example(moving_elements "Examples/Collections/08_MovingElements.dk" "2\n2\n0\n0\n3\n0\n5\n0\n1\n1\n")
 run_example(ownership_fields "Examples/Ownership/10_OwningFields.dk"
   "42\n1\n1\n1\n2\nwheel off\n1\ncar scrapped\nwheel off\n")
 run_example(ownership_rejected_cycle "Examples/Ownership/11_RejectedCycle.dk" "0\n0\n1\n2\n1\n3\n")

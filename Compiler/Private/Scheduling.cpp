@@ -760,6 +760,9 @@ class EffectWalker {
       return write(*e.args[0], true);
     }
 
+    // `xs += ::x` reads x and leaves it with its default.
+    if (e.kind == ExprKind::Move) return write(*e.args[0], true);
+
     unknown(e.token, UnsafeCause::Unanalyzed);
   }
   void list(const Stmts &statements) {

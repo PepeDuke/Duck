@@ -1752,6 +1752,23 @@ class Analyzer {
       if (operand->kind == ExprKind::Entry && !pair)
         fail(operand->token, "key : value entries belong in a pair, not in " + typeName(type));
 
+      if (operand->kind == ExprKind::Move) {
+        if (pair) fail(operand->token, "add to a pair as p += key : value");
+
+        return moveAppend(target, *operand, element);
+      }
+
+      if (!pair && operand->kind == ExprKind::Name && movesOnly(element) && findLocal(operand->token)) {
+        movable = operand;
+        const auto copied = expression(*operand);
+        movable = nullptr;
+
+        if (copied == element)
+          fail(operand->token, "cannot copy " + typeName(element) + " '" + operand->token.text + "' into " +
+                                   storageText(target) + ": it is move-only; move it with " + storageText(target) +
+                                   " += ::" + operand->token.text);
+      }
+
       if (pair) {
         if (operand->kind != ExprKind::Entry) fail(operand->token, "add to a pair as p += key : value");
 
@@ -4191,6 +4208,77 @@ class Analyzer {
     return root.kind == ExprKind::Name && root.token.text == Tok::P && !findLocal(root.token) &&
            staticPath(e).empty() && staticPath(root).empty();
   }
+  // A value that cannot be copied, so it changes places only by a move.
+  bool movesOnly(const Type &type) const {
+    return (recordValue(type) && symbols.destructible(type.record)) || collectionValue(type) || fileValue(type) ||
+           taskValue(type) || channelValue(type) || (arrayValue(type) && symbols.moveOnly(type));
+  }
+  // The local named by `::x` in `xs += ::x` or `xs[i] :: x`. Moving leaves it
+  // with its default value, so it must be storage this function owns.
+  const Local &movedLocal(const Expr &e, const std::string &into) {
+    if (e.kind != ExprKind::Name)
+      fail(e.token, "'::' moves a local variable; to add a new value, write " + into + " += value without '::'");
+
+    const auto &name = e.token;
+    const Local *local = findLocal(name);
+
+    if (!local || local->receiver || local->scope)
+      fail(name, "'::' moves a local variable of this function into " + into + ", and '" + name.text +
+                     "' is not one");
+    if (local->borrowed)
+      fail(name, "cannot move the reference parameter '" + name.text + "' into " + into +
+                     ": the caller owns that storage");
+    if (local->iterating) fail(name, "cannot move the for loop variable '" + name.text + "' into " + into);
+    if (local->constant) fail(name, "cannot move constant '" + name.text + "' into " + into);
+    if (local->taskCopy)
+      fail(name, "cannot move '" + name.text + "': this task has its own copy, which it cannot change");
+    if (!local->initialized) fail(name, "variable '" + name.text + "' may be read before assignment");
+
+    return *local;
+  }
+  // `xs += ::x`: x moves into a new last element and is left with its default.
+  Type moveAppend(const Expr &target, const Expr &move, const Type &element) {
+    const auto &source = *move.args[0];
+    movedLocal(source, storageText(target));
+    movable = &source;
+    const auto type = expression(source);
+    movable = nullptr;
+
+    if (type != element)
+      fail(source.token, "cannot move '" + source.token.text + "' (" + typeName(type) + ") into " +
+                             storageText(target) + ", which holds " + typeName(element));
+
+    analysis.expressionTypes[&move] = element;
+    return Type::Long;
+  }
+  // `xs[i] :: x` moves x into an array element, destroying what was there.
+  // `xs[i] :: Run()` stores a new value the same way.
+  void elementMoveIn(const Stmt &s) {
+    const auto destination = location(*s.target, false);
+    const auto base = analysis.expressionTypes.find(s.target->args[0].get());
+
+    if (base == analysis.expressionTypes.end() || !arrayValue(base->second) || gridValue(base->second) ||
+        analysis.markupIndexed.count(s.target.get()))
+      fail(s.token, "'::' into an element needs an array element, as xs[i] :: x");
+
+    if (destination.constant) constantTarget(*s.target, s.token);
+
+    const auto &element = destination.type;
+
+    if (s.expr->kind == ExprKind::Name) {
+      movedLocal(*s.expr, storageText(*s.target));
+      movable = s.expr.get();
+      const auto type = expression(*s.expr);
+      movable = nullptr;
+
+      if (type != element)
+        fail(s.expr->token, "cannot move '" + s.expr->token.text + "' (" + typeName(type) + ") into " +
+                                storageText(*s.target) + ", which holds " + typeName(element));
+    } else
+      expression(*s.expr, element);
+
+    analysis.elementMoves.insert(&s);
+  }
   // `P{ body }` runs its body on a thread of its own, which can outlive the
   // statement and the frame that started it. So the body shares nothing with
   // that frame: no locals, parameters, or `this`. It reaches shared state
@@ -4258,6 +4346,7 @@ class Analyzer {
   }
   Type checkExpression(const Expr &e, Type expected) {
     if (e.kind == ExprKind::Detached) return checkDetached(e);
+    if (e.kind == ExprKind::Move) fail(e.token, "'::x' moves a value only as xs += ::x");
 
     if (stoppingProperty(e)) {
       analysis.stoppingQueries.insert(&e);
@@ -5063,7 +5152,32 @@ class Analyzer {
     if (s.kind == StmtKind::Let && s.expr && s.expr->kind == ExprKind::Lambda) scopedLambda = s.expr.get();
 
     scopedLambdaBorrowed = false;
+    // `r :: xs[i]` with a move-only element moves it out, leaving the
+    // element's default; a copyable element still gives a new heap copy.
+    const bool fromElement = s.kind == StmtKind::Own && s.type == Type::Void && s.expr &&
+                             s.expr->kind == ExprKind::Index;
+    bool elementMove = false;
+
+    if (fromElement) {
+      ownerDestination = nullptr;
+      movable = s.expr.get();
+    }
+
     auto type = s.expr ? expression(*s.expr, hint) : s.type;
+    movable = nullptr;
+
+    if (fromElement && movesOnly(type)) {
+      const auto place = location(*s.expr, false);
+      const auto base = analysis.expressionTypes.find(s.expr->args[0].get());
+
+      if (base == analysis.expressionTypes.end() || !arrayValue(base->second) || gridValue(base->second))
+        fail(s.token, "'" + s.name + " :: ...' moves out of an array element, as r :: xs[i]");
+      if (place.constant) constantTarget(*s.expr, s.token);
+
+      elementMove = true;
+      analysis.elementMoves.insert(&s);
+    }
+
     scopedLambda = nullptr;
     const bool keepsFrame = scopedLambdaBorrowed;
     scopedLambdaBorrowed = false;
@@ -5073,7 +5187,8 @@ class Analyzer {
 
     incompleteAllowed = nullptr;
     ownerDestination = nullptr;
-    resolveLocalRole(s, type, lent);
+
+    if (!elementMove) resolveLocalRole(s, type, lent);
 
     if (type == Type::Void)
       fail(s.token, "locals currently support only values, not void");
@@ -5327,6 +5442,11 @@ class Analyzer {
     }
 
     if (s.kind == StmtKind::Return) return checkReturn(s);
+
+    if (s.kind == StmtKind::MoveInto && s.target->kind == ExprKind::Index) {
+      elementMoveIn(s);
+      return false;
+    }
 
     if (s.kind == StmtKind::MoveInto) {
       ownershipMove(*s.target, *s.expr, s.token);
