@@ -2859,11 +2859,17 @@ class Parser {
 
       if (!at(Tok::LeftParen)) fail(name, "a T{ } block holds only tests, written Name() { ... }");
 
+      TestKind kind = TestKind::Case;
+      const std::string memberName = name.text;
+      if (memberName == "SetupOnce") kind = TestKind::SetupOnce;
+      else if (memberName == "TeardownOnce") kind = TestKind::TeardownOnce;
       auto key = name;
       key.text = container + ".$test$" + name.text;
       currentTest = container + "." + name.text;
       auto test = function(std::move(key), Type::Void, false, "");
       test.testName = std::exchange(currentTest, "");
+      test.testKind = kind;
+      test.testContainer = container;
 
       if (!test.params.empty()) fail(name, "a test takes no parameters");
 

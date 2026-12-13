@@ -260,7 +260,8 @@ each invocation recompiles its selected modules.
 
 `duck build` compiles modules concurrently, up to one per CPU, and links once
 they all succeed. Output still appears in build order and stops at the first
-failing module, as in a serial build. `duck test` builds modules one at a time.
+failing module, as in a serial build. `duck test` likewise compiles missing
+test and dependency objects concurrently.
 
 ## Running Duck tests
 
@@ -271,20 +272,51 @@ program's own build output:
 .\duck.cmd test path\to\project.dkp
 .\duck.cmd test path\to\project.dkp --module core
 .\duck.cmd test path\to\project.dkp --filter Inventory --filter Combat
+.\duck.cmd test path\to\project.dkp --exclude SlowWorld --fast
+.\duck.cmd test path\to\project.dkp --failed
 .\duck.cmd test path\to\project.dkp --list
+.\duck.cmd test path\to\project.dkp --slowest 10 --opt-deps
 ```
 
 Each module with tests becomes its own executable,
 `<build_dir>/<profile>/tests/<project>.<module>.test[.exe]`: that module's test
 build linked with the ordinary objects of its dependencies. Those executables can
 also be run directly, with `--list` and name filters. Library projects work the
-same way, and the entry module's `Main` is not called. `--filter` selects tests
-whose stable name contains the text. `--module`, `--enable`, `--disable`,
-`--profile`, `--compiler`, and `--clang` behave as they do for `duck build`.
+same way, and the entry module's `Main` is not called. By default, `duck test`
+runs only modules declared in the given `.dkp` file; pass `--include-references`
+(or `--module <id>`) to test modules from referenced library projects. `--filter`
+selects tests whose stable name contains the text, and `--exclude` removes tests
+whose name contains the text (both may be repeated). `--failed` re-runs only
+tests that failed in previous runs (tracked in `<project>.<module>.failed`,
+merged across runs and pruned when fixed or removed; exits `0` when no prior
+failures exist). `--max-ms N` runs only tests whose cached duration is at most
+`N` ms plus uncached/new tests, and `--fast` is shorthand for `--max-ms 500`.
+`--module`, `--enable`, `--disable`, `--profile`, `--compiler`, and `--clang`
+behave as they do for `duck build`.
 
-Duck runs up to eight cases at once within each module by default. Use `--jobs N` to choose the worker count. Each case runs in a fresh process with the same working directory. The runner prints the output of each case together as it finishes and reports failures in the module total. Use `--jobs 1` for serial execution when tests depend on shared files or process state. Schedule comparisons run serially.
+Duck runs up to `cores - 1` persistent worker processes (`--worker`) within each
+module by default (keeping one core free for the system; minimum 1). Use
+`--jobs N` to choose the worker count. Workers stay alive across cases (saving
+process-creation overhead and allowing shared read-only state or container
+`SetupOnce()` / `TeardownOnce()` hooks inside `T{ }`), and if a test traps or
+crashes, the runner reports the crash and transparently respawns a fresh worker
+for the remaining cases. Pass `--isolate` to force a fresh process per case when
+debugging suspected static-state leaks. Per-case timings are cached in
+`<project>.<module>.timings` so subsequent runs dispatch the slowest cases first
+(longest-processing-time-first) to avoid tail latency; pass `--slowest N` to
+print the N slowest cases after each module. The runner prints the output of
+each case together as it finishes and reports failures in the module total. Use
+`--jobs 1` for serial execution when tests depend on shared files or process
+state. Schedule comparisons run serially.
 
-Duck caches compiled test and dependency objects under the test output directory. Repeating a run or changing the filter reuses matching objects. Editing a module rebuilds its affected dependents. Each invocation links against the current native libraries and executes the selected tests.
+Duck caches compiled test and dependency objects, `.dki` interfaces, and linked
+test executables (via `.link.stamp`) under the test output directory, and reads
+fresh `.dki` interfaces from the program's build directory when available.
+Repeating a run or changing the filter reuses matching objects and skips
+relinking when inputs and native libraries are unchanged. Editing a module
+rebuilds its affected dependents. Pass `--opt-deps` with `--profile debug` to
+compile dependency library objects at `-O2` (cached separately as
+`<module>.O2.library.cache`) while keeping the tested module at `-O0`.
 
 `--compare-schedules` evaluates scheduling with those same tests. Each module is
 built with its tasks and with `--sequential`, and the tests run `--samples` times

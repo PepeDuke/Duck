@@ -648,6 +648,165 @@ class Projects(unittest.TestCase):
         result = self.invoke("--filter", "x", success=False)
         self.assertIn("unknown option: --filter", result.stderr)
 
+    def test_duck_test_caches_links_and_interfaces(self):
+        self.add_tests()
+        self.duck_test()
+        tests = self.root / ".duck/build/debug/tests"
+        suffix = ".exe" if os.name == "nt" else ""
+        app_exe = tests / f"Demo.app.test{suffix}"
+        core_exe = tests / f"Demo.core.test{suffix}"
+        self.assertTrue((tests / "core.dki").exists())
+        self.assertTrue((tests / f"Demo.app.test{suffix}.link.stamp").exists())
+        app_mtime = app_exe.stat().st_mtime_ns
+        core_mtime = core_exe.stat().st_mtime_ns
+        # Warm repeat runs and --list skip relinking.
+        self.assertIn("PASS App.Doubles", self.duck_test("--filter", "Doubles"))
+        self.assertIn("App.Doubles", self.duck_test("--list"))
+        self.assertEqual(app_exe.stat().st_mtime_ns, app_mtime)
+        self.assertEqual(core_exe.stat().st_mtime_ns, core_mtime)
+        # Editing app relinks app.test but leaves core.test alone.
+        app = self.root / "app.dk"
+        app.write_text(app.read_text().replace("Doubles()", "DoublesAgain()"), encoding="utf-8")
+        self.assertIn("App.DoublesAgain", self.duck_test("--list"))
+        self.assertNotEqual(app_exe.stat().st_mtime_ns, app_mtime)
+        self.assertEqual(core_exe.stat().st_mtime_ns, core_mtime)
+
+    def test_duck_test_skips_referenced_projects_by_default(self):
+        lib_dir = self.root / "lib"
+        lib_dir.mkdir()
+        (lib_dir / "lib.dk").write_text(
+            'Lib #{ int One() { return 1 } }\nT{\n GivesOne() { T.AreEqual(Lib.One(), 1) }\n}\n',
+            encoding="utf-8")
+        (lib_dir / "Lib.dkp").write_text(
+            'version = 1\n[project]\nname = "Lib"\nkind = "library"\n'
+            '[modules.libmod]\nsources = ["lib.dk"]\n',
+            encoding="utf-8")
+        (self.root / "app.dk").write_text(
+            'App #{ int Two() { return Lib.One() + 1 } }\n'
+            'T{\n GivesTwo() { T.AreEqual(App.Two(), 2) }\n}\nMain() {}\n',
+            encoding="utf-8")
+        self.write(
+            'version = 1\nreferences = ["lib/Lib.dkp"]\n[project]\nname = "Demo"\nentry = "app"\n'
+            '[modules.app]\nsources = ["app.dk"]\ndepends = ["libmod"]\n')
+        default_out = self.duck_test()
+        self.assertIn("PASS App.GivesTwo\n", default_out)
+        self.assertNotIn("Lib.GivesOne", default_out)
+        all_out = self.duck_test("--include-references")
+        self.assertIn("PASS Lib.GivesOne\n", all_out)
+        self.assertIn("PASS App.GivesTwo\n", all_out)
+        ref_only = self.duck_test("--module", "libmod")
+        self.assertIn("PASS Lib.GivesOne\n", ref_only)
+        self.assertNotIn("App.GivesTwo", ref_only)
+
+    def test_duck_test_timings_and_slowest(self):
+        self.add_tests()
+        output = self.duck_test("--slowest", "1")
+        self.assertIn("Slowest tests (top 1):", output)
+        tests = self.root / ".duck/build/debug/tests"
+        self.assertTrue((tests / "Demo.app.timings").exists())
+        self.assertIn("App.Doubles", (tests / "Demo.app.timings").read_text(encoding="utf-8"))
+        self.assertIn("positive whole number", self.run_failing("--slowest", "0"))
+
+    def test_duck_test_opt_deps_uses_separate_cache(self):
+        self.add_tests()
+        self.duck_test()
+        tests = self.root / ".duck/build/debug/tests"
+        debug_cache = tests / "core.library.cache"
+        before = debug_cache.stat().st_mtime_ns
+        output = self.duck_test("--opt-deps")
+        self.assertIn("PASS App.Doubles\n", output)
+        self.assertTrue((tests / "core.O2.library.cache").exists())
+        self.assertEqual(debug_cache.stat().st_mtime_ns, before)
+
+    def test_duck_test_exclude_filters_list_and_run(self):
+        self.add_tests()
+        listed = self.duck_test("--list", "--exclude", "Zero")
+        self.assertIn("Core.Adds\n", listed)
+        self.assertNotIn("Core.Zero", listed)
+        self.assertIn("App.Doubles\n", listed)
+        output = self.duck_test("--filter", "Core.", "--exclude", "Zero")
+        self.assertIn("PASS Core.Adds\n", output)
+        self.assertNotIn("Core.Zero", output)
+        self.assertIn("no test matches", self.run_failing("--filter", "Core.Adds", "--exclude", "Adds"))
+
+    def test_duck_test_failed_persists_merges_and_clears(self):
+        self.add_tests()
+        (self.root / "app.dk").write_text(
+            'App #{ Noop() {} }\nT{\n BadOne() { T.Fail("1") }\n BadTwo() { T.Fail("2") }\n Good() {}\n}\nMain() {}\n',
+            encoding="utf-8")
+        # Initially no failures recorded -> exits 0 cleanly.
+        self.assertIn("no failed tests to re-run", self.duck_test("--failed"))
+        # Full run records both failures.
+        self.duck_test(status=1)
+        failed_only = self.duck_test("--failed", status=1)
+        self.assertIn("FAIL App.BadOne\n", failed_only)
+        self.assertIn("FAIL App.BadTwo\n", failed_only)
+        self.assertNotIn("App.Good", failed_only)
+        self.assertNotIn("Core.Adds", failed_only)
+        # Fix BadOne and run only --filter BadOne -> BadOne clears while BadTwo stays recorded.
+        (self.root / "app.dk").write_text(
+            'App #{ Noop() {} }\nT{\n BadOne() {}\n BadTwo() { T.Fail("2") }\n Good() {}\n}\nMain() {}\n',
+            encoding="utf-8")
+        self.assertIn("PASS App.BadOne\n", self.duck_test("--filter", "BadOne"))
+        remaining = self.duck_test("--failed", status=1)
+        self.assertNotIn("App.BadOne", remaining)
+        self.assertIn("FAIL App.BadTwo\n", remaining)
+        # Fix BadTwo -> --failed passes and clears the .failed file.
+        (self.root / "app.dk").write_text(
+            'App #{ Noop() {} }\nT{\n BadOne() {}\n BadTwo() {}\n Good() {}\n}\nMain() {}\n',
+            encoding="utf-8")
+        self.assertIn("PASS App.BadTwo\n", self.duck_test("--failed"))
+        self.assertIn("no failed tests to re-run", self.duck_test("--failed"))
+
+    def test_duck_test_fast_and_max_ms_use_timings_cache(self):
+        self.add_tests()
+        self.duck_test()
+        tests = self.root / ".duck/build/debug/tests"
+        # Seed synthetic timings: Core.Zero is 2000ms (slow), Core.Adds is 1ms (fast).
+        (tests / "Demo.core.timings").write_text("1000000 Core.Adds\n2000000000 Core.Zero\n", encoding="utf-8")
+        fast_list = self.duck_test("--module", "core", "--fast", "--list")
+        self.assertIn("Core.Adds\n", fast_list)
+        self.assertNotIn("Core.Zero", fast_list)
+        fast_run = self.duck_test("--module", "core", "--max-ms", "100")
+        self.assertIn("PASS Core.Adds\n", fast_run)
+        self.assertNotIn("Core.Zero", fast_run)
+        # Validation checks.
+        self.assertIn("cannot be combined", self.run_failing("--fast", "--max-ms", "100"))
+        self.assertIn("positive whole number", self.run_failing("--max-ms", "0"))
+        self.assertIn("cannot be combined", self.run_failing("--compare-schedules", "--fast"))
+        self.assertIn("unknown option: --fast", self.invoke("--fast", success=False).stderr)
+
+    def test_persistent_worker_recovers_from_crash_and_runs_remaining_tests(self):
+        self.add_tests()
+        (self.root / "app.dk").write_text(
+            'App #{ Noop() {} }\nT{\n'
+            ' A_Good() { T.AreEqual(1, 1) }\n'
+            ' B_Crash() { int [3] xs\n int i = 3\n Print(xs[i]) }\n'
+            ' C_After() { T.AreEqual(2, 2) }\n'
+            '}\nMain() {}\n',
+            encoding="utf-8")
+        # Force 2 workers (or 1 worker with --slowest) so the same worker must recover and finish C_After.
+        output = self.duck_test("--module", "app", "--jobs", "1", "--slowest", "3", status=1)
+        self.assertIn("PASS App.A_Good\n", output)
+        self.assertIn("App.B_Crash stopped with exit code", output)
+        self.assertIn("PASS App.C_After\n", output)
+        self.assertIn("2 passed, 1 failed, 3 total", output)
+
+    def test_persistent_workers_share_setup_once_and_isolate_resets_per_case(self):
+        self.add_tests()
+        (self.root / "app.dk").write_text(
+            'App #{ int Count = 0 }\nT{\n'
+            ' SetupOnce() { Count += 10 }\n'
+            ' One() { Count += 1\n T.IsTrue(Count >= 11) }\n'
+            ' Two() { Count += 1\n T.IsTrue(Count >= 11) }\n'
+            '}\nMain() {}\n',
+            encoding="utf-8")
+        # Both worker mode and --isolate pass with SetupOnce().
+        out_worker = self.duck_test("--module", "app", "--jobs", "1", "--slowest", "2")
+        self.assertIn("2 passed, 0 failed, 2 total", out_worker)
+        out_iso = self.duck_test("--module", "app", "--jobs", "1", "--isolate")
+        self.assertIn("2 passed, 0 failed, 2 total", out_iso)
+
     def test_linux_target(self):
         # A Linux program from any system: natively on Linux, otherwise with
         # clang, a Linux sysroot and lld.

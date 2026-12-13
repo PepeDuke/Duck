@@ -345,6 +345,47 @@ T{
         self.rejected('Box #{ Noop() {} }\nT{\n Check() { T.IsTrue() }\n}\n', 'expects 1 argument')
         self.rejected('Box #{ Noop() {} }\nT{\n Check() { f : @() { T.Fail() } }\n}\n', 'only directly inside a test')
         self.rejected('Main() { T.AreEqual(1, 1) }\n', 'only directly inside a test')
+        self.rejected('Box #{ Noop() {} }\nT{\n SetupOnce() { }\n SetupOnce() { }\n}\n', "test 'Box.SetupOnce' is already declared")
+
+    def test_worker_mode_runs_requested_cases_and_reports_done(self):
+        exe = self.runner('Box #{ Noop() {} }\nT{\n Pass() { T.AreEqual(2, 2) }\n Bad() { T.Fail("boom") }\n}\n')
+        result = subprocess.run([str(exe), '--worker'], input=b'Box.Pass\nBox.Bad\nBox.Missing\n',
+                                capture_output=True, timeout=60)
+        output = result.stdout.decode().replace('\r\n', '\n')
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('PASS Box.Pass\n@@DUCK_DONE 0 ', output)
+        self.assertIn('FAIL Box.Bad\n@@DUCK_DONE 1 ', output)
+        self.assertIn('@@DUCK_DONE 2 0\n', output)
+
+    def test_setup_once_and_teardown_once_run_once_per_container(self):
+        source = (
+            'Box #{ int Setups = 0\n int Value = 0 }\n'
+            'T{\n'
+            ' SetupOnce() { Setups += 1\n Value = 42 }\n'
+            ' TeardownOnce() { Print("TEARDOWN_RAN") }\n'
+            ' First() { T.AreEqual(Setups, 1)\n T.AreEqual(Value, 42) }\n'
+            ' Second() { T.AreEqual(Setups, 1)\n T.AreEqual(Value, 42) }\n'
+            '}\n')
+        exe = self.runner(source)
+        self.assertEqual(self.execute(exe, '--list'), (0, 'Box.First\nBox.Second\n'))
+        status, output = self.execute(exe)
+        self.assertEqual(status, 0, output)
+        self.assertIn('2 passed, 0 failed, 2 total\n', output)
+        self.assertEqual(output.count('TEARDOWN_RAN'), 1)
+
+    def test_failing_setup_once_fails_container_cases_without_running_them(self):
+        source = (
+            'Box #{ int Ran = 0 }\n'
+            'T{\n'
+            ' SetupOnce() { T.Fail("setup broken") }\n'
+            ' First() { Ran += 1 }\n'
+            ' Second() { Ran += 1 }\n'
+            '}\n')
+        status, output = self.run_tests(source)
+        self.assertEqual(status, 1, output)
+        self.assertIn('setup broken', output)
+        self.assertIn('0 passed, 2 failed, 2 total\n', output)
+        self.assertEqual(output.count('setup broken'), 1)
 
 
 if __name__ == '__main__':

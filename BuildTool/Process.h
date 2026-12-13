@@ -20,4 +20,29 @@ int capture(const std::vector<std::string>& arguments, std::string& output, bool
 // Sets an environment variable for later commands; empty removes it.
 void setEnvironment(const std::string& name, const std::string& value);
 void publish(const std::filesystem::path& source, const std::filesystem::path& destination);
+
+// A persistent child process with piped stdin and merged stdout+stderr.
+// Safe to construct concurrently from multiple threads.
+class WorkerProcess {
+    std::string tool;
+    std::string buffer;
+    bool closed = false;
+#ifdef _WIN32
+    void* processHandle = nullptr;
+    void* inWrite = nullptr;
+    void* outRead = nullptr;
+#else
+    int childPid = -1;
+    int inWrite = -1;
+    int outRead = -1;
+#endif
+public:
+    explicit WorkerProcess(const std::vector<std::string>& arguments);
+    ~WorkerProcess();
+    WorkerProcess(const WorkerProcess&) = delete;
+    WorkerProcess& operator=(const WorkerProcess&) = delete;
+    bool sendLine(const std::string& line);
+    bool readLine(std::string& line);
+    int closeAndWait();
+};
 }

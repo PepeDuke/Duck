@@ -314,4 +314,188 @@ void publish(const fs::path& source, const fs::path& destination) {
     fs::rename(source, destination);
 #endif
 }
+
+WorkerProcess::WorkerProcess(const std::vector<std::string>& arguments) : tool(arguments.front()) {
+    std::unique_lock<std::mutex> launch(launching);
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES inherit{};
+    inherit.nLength = sizeof(inherit);
+    inherit.bInheritHandle = TRUE;
+    HANDLE inR = nullptr, inW = nullptr, outR = nullptr, outW = nullptr;
+    if (!CreatePipe(&inR, &inW, &inherit, 0) || !SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0)) {
+        if (inR) CloseHandle(inR);
+        if (inW) CloseHandle(inW);
+        throw std::runtime_error("cannot create stdin pipe for: " + tool);
+    }
+    if (!CreatePipe(&outR, &outW, &inherit, 0) || !SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(inR);
+        CloseHandle(inW);
+        if (outR) CloseHandle(outR);
+        if (outW) CloseHandle(outW);
+        throw std::runtime_error("cannot create stdout pipe for: " + tool);
+    }
+    std::wstring command;
+    for (const auto& argument : arguments) {
+        if (!command.empty()) command += L' ';
+        command += quote(fs::u8path(argument).wstring());
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = inR;
+    startup.hStdOutput = outW;
+    startup.hStdError = outW;
+    PROCESS_INFORMATION process{};
+    const auto application = fs::u8path(tool).wstring();
+    if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED,
+                        nullptr, nullptr, &startup, &process)) {
+        const auto error = GetLastError();
+        CloseHandle(inR);
+        CloseHandle(inW);
+        CloseHandle(outR);
+        CloseHandle(outW);
+        throw std::runtime_error("cannot launch worker: " + tool + " (Windows error " + std::to_string(error) + ")");
+    }
+    startInJob(process);
+    CloseHandle(inR);
+    CloseHandle(outW);
+    launch.unlock();
+    CloseHandle(process.hThread);
+    processHandle = process.hProcess;
+    inWrite = inW;
+    outRead = outR;
+#else
+    int inEnds[2], outEnds[2];
+    if (pipe(inEnds) != 0) throw std::runtime_error("cannot create stdin pipe for: " + tool);
+    if (pipe(outEnds) != 0) {
+        close(inEnds[0]);
+        close(inEnds[1]);
+        throw std::runtime_error("cannot create stdout pipe for: " + tool);
+    }
+    std::vector<char*> argv;
+    for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+    auto child = fork();
+    if (child < 0) {
+        close(inEnds[0]);
+        close(inEnds[1]);
+        close(outEnds[0]);
+        close(outEnds[1]);
+        throw std::runtime_error("cannot launch worker: " + std::string(std::strerror(errno)));
+    }
+    if (child == 0) {
+        dup2(inEnds[0], 0);
+        dup2(outEnds[1], 1);
+        dup2(outEnds[1], 2);
+        close(inEnds[0]);
+        close(inEnds[1]);
+        close(outEnds[0]);
+        close(outEnds[1]);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    close(inEnds[0]);
+    close(outEnds[1]);
+    launch.unlock();
+    childPid = child;
+    inWrite = inEnds[1];
+    outRead = outEnds[0];
+#endif
+}
+
+WorkerProcess::~WorkerProcess() {
+    if (!closed) {
+        try { closeAndWait(); } catch (...) {}
+    }
+}
+
+bool WorkerProcess::sendLine(const std::string& line) {
+    if (closed) return false;
+    const std::string data = line + '\n';
+    size_t sent = 0;
+    while (sent < data.size()) {
+#ifdef _WIN32
+        DWORD written = 0;
+        if (!WriteFile(static_cast<HANDLE>(inWrite), data.data() + sent,
+                       static_cast<DWORD>(data.size() - sent), &written, nullptr) || written == 0)
+            return false;
+        sent += written;
+#else
+        const ssize_t written = write(inWrite, data.data() + sent, data.size() - sent);
+        if (written <= 0) {
+            if (written < 0 && errno == EINTR) continue;
+            return false;
+        }
+        sent += static_cast<size_t>(written);
+#endif
+    }
+    return true;
+}
+
+bool WorkerProcess::readLine(std::string& line) {
+    for (;;) {
+        const auto nl = buffer.find('\n');
+        if (nl != std::string::npos) {
+            line = buffer.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            buffer.erase(0, nl + 1);
+            return true;
+        }
+        char chunk[4096];
+#ifdef _WIN32
+        DWORD count = 0;
+        if (!ReadFile(static_cast<HANDLE>(outRead), chunk, sizeof(chunk), &count, nullptr) || count == 0) {
+            if (!buffer.empty()) {
+                line = std::move(buffer);
+                buffer.clear();
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                return true;
+            }
+            return false;
+        }
+        buffer.append(chunk, count);
+#else
+        const ssize_t count = read(outRead, chunk, sizeof(chunk));
+        if (count <= 0) {
+            if (count < 0 && errno == EINTR) continue;
+            if (!buffer.empty()) {
+                line = std::move(buffer);
+                buffer.clear();
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                return true;
+            }
+            return false;
+        }
+        buffer.append(chunk, static_cast<size_t>(count));
+#endif
+    }
+}
+
+int WorkerProcess::closeAndWait() {
+    if (closed) return 0;
+    closed = true;
+#ifdef _WIN32
+    if (inWrite) { CloseHandle(static_cast<HANDLE>(inWrite)); inWrite = nullptr; }
+    if (outRead) { CloseHandle(static_cast<HANDLE>(outRead)); outRead = nullptr; }
+    DWORD status = 1;
+    if (processHandle) {
+        WaitForSingleObject(static_cast<HANDLE>(processHandle), INFINITE);
+        GetExitCodeProcess(static_cast<HANDLE>(processHandle), &status);
+        CloseHandle(static_cast<HANDLE>(processHandle));
+        processHandle = nullptr;
+    }
+    return static_cast<int>(status);
+#else
+    if (inWrite >= 0) { close(inWrite); inWrite = -1; }
+    if (outRead >= 0) { close(outRead); outRead = -1; }
+    int waitStatus = 0;
+    if (childPid >= 0) {
+        while (waitpid(childPid, &waitStatus, 0) < 0) {
+            if (errno != EINTR) break;
+        }
+        childPid = -1;
+    }
+    return WIFEXITED(waitStatus) ? WEXITSTATUS(waitStatus) : 128 + WTERMSIG(waitStatus);
+#endif
+}
 }

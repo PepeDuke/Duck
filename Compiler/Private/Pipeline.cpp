@@ -597,14 +597,27 @@ static void closeCleanupSets(const Symbols &symbols, std::set<std::string> &clea
 }
 static std::string buildTestRunner(const Program &program, const std::set<std::string> &nativeSymbols,
                                    Target target) {
+  // Collect container-level SetupOnce/TeardownOnce hooks first.
+  std::map<std::string, int> suiteIndex;
+  std::vector<TestSuiteHooks> suites;
+  for (const auto &function : program) {
+    if (function.testKind != TestKind::SetupOnce && function.testKind != TestKind::TeardownOnce) continue;
+    auto [it, inserted] = suiteIndex.emplace(function.testContainer, static_cast<int>(suites.size()));
+    if (inserted) suites.push_back({});
+    const std::string symbol = "@duck." + function.name.text;
+    if (function.testKind == TestKind::SetupOnce) suites[it->second].setupSymbol = symbol;
+    else suites[it->second].teardownSymbol = symbol;
+  }
   // Sorted so output order does not depend on the order of the input files.
-  std::vector<std::pair<std::string, std::string>> cases;
+  std::vector<TestCaseInfo> cases;
+  for (const auto &function : program) {
+    if (function.testKind != TestKind::Case) continue;
+    auto it = suiteIndex.find(function.testContainer);
+    cases.push_back({function.testName, "@duck." + function.name.text, it != suiteIndex.end() ? it->second : -1});
+  }
 
-  for (const auto &function : program)
-    if (!function.testName.empty()) cases.emplace_back(function.testName, "@duck." + function.name.text);
-
-  std::sort(cases.begin(), cases.end());
-  return testRunnerIR(cases, nativeSymbols, target);
+  std::sort(cases.begin(), cases.end(), [](const TestCaseInfo &a, const TestCaseInfo &b) { return a.name < b.name; });
+  return testRunnerIR(cases, suites, nativeSymbols, target);
 }
 std::string compileModule(const Program &program, const Program &imports,
                           bool entry, bool parallel, bool tests, Target target) {

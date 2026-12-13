@@ -989,9 +989,20 @@ std::string taskRuntimeIR(const std::set<std::string> &nativeSymbols);
 // The locks behind `${ }`, with the system thread layer that the task runtime
 // uses too. The task runtime reads their per-thread state as well.
 std::string lockRuntimeIR(const std::set<std::string> &nativeSymbols, Target target);
-// The native entry of a test build: runs the tests given as (name, symbol),
-// honoring --list and name filters from the command line.
-std::string testRunnerIR(const std::vector<std::pair<std::string, std::string>> &tests,
+// One test case and its optional container-level SetupOnce/TeardownOnce suite.
+struct TestCaseInfo {
+  std::string name;
+  std::string symbol;
+  int suite = -1;
+};
+struct TestSuiteHooks {
+  std::string setupSymbol;
+  std::string teardownSymbol;
+};
+// The native entry of a test build: runs the tests given as TestCaseInfo,
+// honoring --list, --timing, --case, --worker, and name filters from the command line.
+std::string testRunnerIR(const std::vector<TestCaseInfo> &tests,
+                         const std::vector<TestSuiteHooks> &suites,
                          const std::set<std::string> &nativeSymbols, Target target);
 std::string emitRecords(const Symbols &symbols);
 std::string emitNativeMathTypes(const Symbols &symbols, const std::string &module);

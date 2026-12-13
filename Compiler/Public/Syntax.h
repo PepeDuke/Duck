@@ -809,6 +809,7 @@ inline std::string memberName(const std::string &key) {
   auto member = key.substr(key.rfind('.') + 1);
   return !member.empty() && member[0] == '$' ? member.substr(1) : member;
 }
+enum class TestKind { None, Case, SetupOnce, TeardownOnce };
 struct Function {
   Token name;
   // Mutable so an untyped property's accessors can take the type inferred
@@ -834,6 +835,8 @@ struct Function {
   // A test from a T{ } block: its stable name, as in Container.Test. Empty
   // for every other function.
   std::string testName;
+  TestKind testKind = TestKind::None;
+  std::string testContainer;
   // The braces of a body written in source, so an interface file can drop
   // the bodies importers never read. Empty text when there are none.
   Token bodyOpen{}, bodyClose{};

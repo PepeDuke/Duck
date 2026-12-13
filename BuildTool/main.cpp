@@ -12,6 +12,7 @@
 #include <future>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -19,6 +20,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -142,9 +145,10 @@ static Paths glob(const fs::path& root, const std::string& pattern) {
 struct Options {
     fs::path project;
     std::string module, profile = "debug", target = "native", compiler, clang, emcc, sysroot;
-    Strings enable, disable, filters;
-    bool list = false, compareSchedules = false, verbose = false;
-    int samples = 5, jobs = 0; // Unspecified until the test mode is known.
+    Strings enable, disable, filters, excludes;
+    bool list = false, compareSchedules = false, verbose = false, includeReferences = false, optDeps = false,
+         onlyFailed = false, fast = false, isolate = false;
+    int samples = 5, jobs = 0, slowest = 0, maxMs = 0; // jobs is unspecified until the test mode is known.
 };
 struct Link {
     Strings libraries, directories;
@@ -175,6 +179,7 @@ public:
     // system code, so one project file serves every system.
     std::string system;
     std::map<std::string, Module> modules;
+    std::set<std::string> ownModules;
     Strings order;
     Link link{toml::table{}, "link"};
 
@@ -216,6 +221,7 @@ public:
             auto id = name(std::string(key.str()), "module name");
             const auto& module = table(&value, {"sources", "depends", "enabled", "libraries", "library_paths"}, "modules." + id);
             modules.emplace(id, Module(module, id));
+            ownModules.insert(id);
             declarations.emplace_back(value.source().begin, id);
         }
         if (!entry.empty() && !modules.count(entry)) fail("entry module '" + entry + "' does not exist");
@@ -603,94 +609,218 @@ static Interfaces interfaces(const Project& project, const Plan& sources, const 
     return result;
 }
 
+static int defaultTestJobs() {
+    const unsigned cores = std::thread::hardware_concurrency();
+    if (cores == 0) return 4;
+    return static_cast<int>(std::max(1u, cores - 1));
+}
+
 // Builds each module's tests into its own executable under <build>/<profile>/tests:
 // the module's test build linked with the ordinary objects of its dependencies.
 // Nothing in the program's own build output is read or replaced.
 class TestBuilder {
     const Project& project;
     std::string compiler, clang, optimize;
+    bool optDeps = false;
     fs::path destination;
     WorkDirectory work;
-    ModuleKeys keys;
+    Interfaces known;
     Strings clangIdentity;
     fs::path icon; // The duck icon resource beside the build tool, linked into each runner.
+    const BuildTarget target = buildTarget("native", "", {}, {}, "");
 
     struct Object {
-        fs::path path;
+        fs::path cache;
+        fs::path path; // Populated in work.path only when linking is needed.
+        std::string key;
+        bool hasTests = true;
         bool scheduled = false;
     };
+    std::mutex objectsMutex;
     std::map<fs::path, Object> objects;
 
-    Object compile(const Plan& sources, const std::string& id, bool test, bool sequential) {
-        const auto name = id + (sequential ? ".sequential" : "") + (test ? ".test" : ".library");
-        const auto cache = destination / (name + ".cache");
-        if (auto hit = objects.find(cache); hit != objects.end()) return hit->second;
-        Strings parts{"duck-test-object 1", keys.at(id), name, optimize};
-        parts.insert(parts.end(), clangIdentity.begin(), clangIdentity.end());
-        const auto key = hashOf(parts);
-        Object object{work.path / (name + ".o")};
+    std::string optFor(bool test) const { return (!test && optDeps && optimize == "-O0") ? "-O2" : optimize; }
 
-        // Keep the key, scheduling metadata and bytes in one atomically replaced
-        // entry. A concurrent build can never pair a stamp with another object.
+    std::string unitName(const std::string& id, bool test, bool sequential) const {
+        const auto optTag = (!test && optDeps && optimize == "-O0") ? ".O2" : "";
+        return id + (sequential ? ".sequential" : "") + optTag + (test ? ".test" : ".library");
+    }
+
+    std::string objectKey(const std::string& id, const std::string& name, const std::string& opt) const {
+        Strings parts{"duck-test-object 1", known.keys.at(id), name, opt};
+        parts.insert(parts.end(), clangIdentity.begin(), clangIdentity.end());
+        return hashOf(parts);
+    }
+
+    // Checks only the cache header (key + kind byte) without copying .o bytes.
+    bool probeCache(const fs::path& cache, const std::string& key, Object& out) const {
+        std::ifstream cached(cache, std::ios::binary);
+        std::string header;
+        if (!std::getline(cached, header) || header != key) return false;
+        const int kind = cached.get();
+        if (kind != '0' && kind != '1' && kind != '2') return false;
+        out = {cache, {}, key, kind != '0', kind == '2'};
+        return true;
+    }
+
+    // Compiles one unit if not cached. Captures tool output into `captured` when non-null.
+    Object compile(const Plan& sources, const std::string& id, bool test, bool sequential, std::string* captured = nullptr) {
+        const auto name = unitName(id, test, sequential);
+        const auto opt = optFor(test);
+        const auto cache = destination / (name + ".cache");
         {
-            std::ifstream cached(cache, std::ios::binary);
-            std::string header;
-            if (std::getline(cached, header) && header == key) {
-                const int kind = cached.get();
-                if (kind == '0') return objects[cache] = {};
-                if (kind == '1' || kind == '2') {
-                    std::ofstream copy(object.path, std::ios::binary);
-                    copy << cached.rdbuf();
-                    copy.close();
-                    if (copy && !cached.bad()) {
-                        object.scheduled = kind == '2';
-                        return objects[cache] = object;
-                    }
-                }
-            }
+            std::lock_guard<std::mutex> lock(objectsMutex);
+            if (auto hit = objects.find(cache); hit != objects.end()) return hit->second;
+        }
+        const auto key = objectKey(id, name, opt);
+        Object object;
+        if (probeCache(cache, key, object)) {
+            std::lock_guard<std::mutex> lock(objectsMutex);
+            return objects[cache] = object;
         }
 
         const auto ir = work.path / (name + ".ll");
-        run(compileCommand(project, sources, compiler, id, test ? "--test" : "--library", ir, sequential), false);
+        const auto objPath = work.path / (name + ".o");
+        const auto dki = work.path / (name + ".dki");
+        auto cmd = compileCommand(project, sources, compiler, id, test ? "--test" : "--library", ir, sequential, &known);
+        const bool emitInterface = !test && !sequential;
+        if (emitInterface)
+            cmd.insert(cmd.end() - 2, {"--interface", dki.u8string(), "--interface-key", known.keys.at(id)});
+        auto invoke = [&](const Strings& command) {
+            if (!captured) { run(command, false); return; }
+            std::string stepOut;
+            try { run(command, stepOut); *captured += stepOut; }
+            catch (...) { *captured += stepOut; throw; }
+        };
+        invoke(cmd);
         const auto text = readFile(ir);
-        if (test && text.find("; duck-tests: 0\n") != std::string::npos) object = {};
-        else {
+        object = {cache, objPath, key, true, false};
+        if (test && text.find("; duck-tests: 0\n") != std::string::npos) {
+            object.hasTests = false;
+            object.path.clear();
+        } else {
             object.scheduled = text.find("@duck.task.limit") != std::string::npos;
-            Strings assemble{clang, "-c", optimize, ir.u8string(), "-o", object.path.u8string()};
+            Strings assemble{clang, "-c", opt, ir.u8string(), "-o", objPath.u8string()};
             target.compileFlags(assemble);
-            run(assemble, false);
+            invoke(assemble);
         }
 
         // A source may have been saved while the compiler was running. Leave
         // this invocation's object private if its input snapshot has changed.
-        if (moduleKeys(project, sources, compiler).at(id) != keys.at(id)) return objects[cache] = object;
+        if (moduleKeys(project, sources, compiler).at(id) != known.keys.at(id)) {
+            std::lock_guard<std::mutex> lock(objectsMutex);
+            return objects[cache] = object;
+        }
 
         const auto pending = work.path / cache.filename();
         std::ofstream out(pending, std::ios::binary);
-        out << key << '\n' << (object.path.empty() ? '0' : object.scheduled ? '2' : '1');
-        if (!object.path.empty()) {
-            std::ifstream bytes(object.path, std::ios::binary);
+        out << key << '\n' << (!object.hasTests ? '0' : object.scheduled ? '2' : '1');
+        if (object.hasTests) {
+            std::ifstream bytes(objPath, std::ios::binary);
             out << bytes.rdbuf();
         }
         out.close();
         if (!out) fail("cannot write " + pending.u8string());
         duckbuild::publish(pending, cache);
+        if (emitInterface && fs::is_regular_file(dki)) duckbuild::publish(dki, destination / (id + ".dki"));
+        std::lock_guard<std::mutex> lock(objectsMutex);
         return objects[cache] = object;
     }
 
-    const BuildTarget target = buildTarget("native", "", {}, {}, "");
+    fs::path materialize(Object& obj) {
+        if (!obj.path.empty()) return obj.path;
+        auto extracted = work.path / (obj.cache.stem().u8string() + ".o");
+        std::ifstream cached(obj.cache, std::ios::binary);
+        std::string header;
+        if (!std::getline(cached, header) || cached.get() == EOF) fail("corrupt test cache: " + obj.cache.u8string());
+        std::ofstream copy(extracted, std::ios::binary);
+        copy << cached.rdbuf();
+        copy.close();
+        if (!copy || cached.bad()) fail("cannot extract " + extracted.u8string());
+        obj.path = extracted;
+        std::lock_guard<std::mutex> lock(objectsMutex);
+        objects[obj.cache].path = extracted;
+        return extracted;
+    }
 
 public:
     TestBuilder(const Project& p, std::string compilerPath, std::string clangPath, const Options& options, const Plan& selected,
                 const fs::path& bin)
         : project(p), compiler(std::move(compilerPath)), clang(std::move(clangPath)),
-          optimize(options.profile == "debug" ? "-O0" : "-O2"), destination(p.buildDir / options.profile / "tests"),
-          work(destination), keys(moduleKeys(p, selected, compiler)), clangIdentity(toolIdentity(clang)) {
+          optimize(options.profile == "debug" ? "-O0" : "-O2"), optDeps(options.optDeps),
+          destination(p.buildDir / options.profile / "tests"), work(destination),
+          known(interfaces(p, selected, compiler, destination)), clangIdentity(toolIdentity(clang)) {
+        // Read-only fallback: reuse fresh .dki interfaces published by `duck build`.
+        const auto buildOut = p.buildDir / options.profile;
+        for (const auto& [id, key] : known.keys) {
+            if (known.fresh.count(id)) continue;
+            const auto candidate = buildOut / (id + ".dki");
+            if (storedKey(candidate) == key) known.fresh[id] = candidate;
+        }
 #ifdef _WIN32
         if (std::error_code error; fs::is_regular_file(bin / "duck.res", error)) icon = bin / "duck.res";
 #else
         (void)bin;
 #endif
+    }
+
+    fs::path testsDir() const { return destination; }
+    fs::path workDir() const { return work.path; }
+
+    struct Unit {
+        std::string id;
+        bool test = false;
+        bool sequential = false;
+        bool operator<(const Unit& other) const {
+            return std::tie(id, test, sequential) < std::tie(other.id, other.test, other.sequential);
+        }
+    };
+
+    // Compiles all missing objects for the requested units concurrently, then
+    // replays any diagnostics in unit order so failures stay deterministic.
+    void precompile(const std::vector<Unit>& requested, int maxJobs) {
+        std::set<Unit> seen;
+        std::vector<Unit> misses;
+        for (const auto& unit : requested) {
+            if (!seen.insert(unit).second) continue;
+            const auto name = unitName(unit.id, unit.test, unit.sequential);
+            const auto opt = optFor(unit.test);
+            const auto cache = destination / (name + ".cache");
+            Object probe;
+            if (probeCache(cache, objectKey(unit.id, name, opt), probe)) {
+                std::lock_guard<std::mutex> lock(objectsMutex);
+                objects[cache] = probe;
+                continue;
+            }
+            misses.push_back(unit);
+        }
+        if (misses.size() <= 1 || maxJobs <= 1) {
+            for (const auto& unit : misses) compile(project.plan(unit.id), unit.id, unit.test, unit.sequential);
+            return;
+        }
+        std::vector<std::string> outputs(misses.size()), errors(misses.size());
+        std::atomic<size_t> next{0};
+        std::atomic<bool> stop{false};
+        auto worker = [&] {
+            while (!stop) {
+                const size_t i = next++;
+                if (i >= misses.size()) return;
+                try {
+                    compile(project.plan(misses[i].id), misses[i].id, misses[i].test, misses[i].sequential, &outputs[i]);
+                } catch (const std::exception& error) {
+                    errors[i] = error.what();
+                    stop = true;
+                }
+            }
+        };
+        const size_t count = std::min<size_t>(misses.size(), static_cast<size_t>(maxJobs));
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < count; ++i) threads.emplace_back(worker);
+        for (auto& thread : threads) thread.join();
+        for (size_t i = 0; i < misses.size(); ++i) {
+            if (!outputs[i].empty()) std::cerr << outputs[i] << std::flush;
+            if (!errors[i].empty()) fail(errors[i]);
+        }
     }
 
     struct Result {
@@ -702,31 +832,51 @@ public:
         const auto sources = project.plan(id);
         const std::string tag = sequential ? ".sequential" : "";
         Result result;
-        const auto object = compile(sources, id, true, sequential);
-        if (object.path.empty()) return result;
+        auto object = compile(sources, id, true, sequential);
+        if (!object.hasTests) return result;
         result.tests = true;
         result.scheduledWork = object.scheduled;
-        Strings link{clang, object.path.u8string()}, flags;
-        target.linkFlags(link);
+        std::vector<Object> libraries;
         for (const auto& [dependency, unused] : sources) {
             (void)unused;
             if (dependency == id) continue;
-            const auto library = compile(sources, dependency, false, sequential);
+            auto library = compile(sources, dependency, false, sequential);
             result.scheduledWork = result.scheduledWork || library.scheduled;
-            link.push_back(library.path.u8string());
+            libraries.push_back(std::move(library));
         }
+        Strings flags;
         for (auto it = sources.rbegin(); it != sources.rend(); ++it) project.linkFlags(project.modules.at(it->first), flags, target.isLinux);
         project.linkFlags(project.link, flags, target.isLinux);
-        auto output = work.path / (project.projectName + "." + id + tag + ".test");
+        auto exeName = project.projectName + "." + id + tag + ".test";
 #ifdef _WIN32
-        output += ".exe";
+        exeName += ".exe";
 #endif
+        result.executable = destination / exeName;
+        const auto linkStampPath = destination / (exeName + ".link.stamp");
+        Strings linkParts{"duck-test-link 1", object.key};
+        for (const auto& library : libraries) linkParts.push_back(library.key);
+        if (!icon.empty()) for (auto& part : toolIdentity(icon.u8string())) linkParts.push_back(part);
+        for (const auto& flag : flags) {
+            std::error_code error;
+            if (!fs::is_regular_file(fs::u8path(flag), error)) linkParts.push_back(flag);
+            else for (auto& part : toolIdentity(flag)) linkParts.push_back(part);
+        }
+        linkParts.insert(linkParts.end(), clangIdentity.begin(), clangIdentity.end());
+        const auto linkKey = hashOf(linkParts);
+        if (fs::is_regular_file(result.executable) && stampKey(linkStampPath) == linkKey) return result;
+
+        Strings link{clang, materialize(object).u8string()};
+        target.linkFlags(link);
+        for (auto& library : libraries) link.push_back(materialize(library).u8string());
+        auto output = work.path / exeName;
         if (!icon.empty()) link.push_back(icon.u8string());
         link.insert(link.end(), flags.begin(), flags.end());
         link.insert(link.end(), {"-o", output.u8string()});
         run(link, false);
-        result.executable = destination / output.filename();
+        const auto pendingStamp = work.path / (exeName + ".link.stamp");
+        writeStamp(pendingStamp, linkKey);
         duckbuild::publish(output, result.executable);
+        duckbuild::publish(pendingStamp, linkStampPath);
         return result;
     }
 };
@@ -834,33 +984,186 @@ static bool compareModule(const std::string& id, const TestBuilder::Result& sequ
     return true;
 }
 
-// Each worker claims the next case when its child exits. Keep diagnostics
-// together, including the last RUN line of a child which traps.
-static int parallelTests(const Strings& command, int jobs) {
-    auto list = command;
-    list.insert(list.begin() + 1, "--list");
-    std::string listing;
-    const int status = duckbuild::capture(list, listing);
-    if (status != 0) {
-        std::cout << listing;
-        return status;
+using Clock = std::chrono::steady_clock;
+
+static std::string seconds(Clock::duration took) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.1fs", std::chrono::duration<double>(took).count());
+    return text;
+}
+
+static std::unordered_map<std::string, long long> loadTimings(const fs::path& path) {
+    std::unordered_map<std::string, long long> timings;
+    std::ifstream in(path, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto space = line.find(' ');
+        if (space == std::string::npos || space == 0 || space + 1 >= line.size()) continue;
+        const long long nanos = std::atoll(line.c_str());
+        if (nanos >= 0) timings[line.substr(space + 1)] = nanos;
     }
+    return timings;
+}
+
+static void saveTimings(const fs::path& path, const std::unordered_map<std::string, long long>& timings, const fs::path& workDir) {
+    try {
+        const auto pending = workDir / path.filename();
+        std::ofstream out(pending, std::ios::binary);
+        for (const auto& [name, nanos] : timings) out << nanos << ' ' << name << '\n';
+        out.close();
+        if (out) duckbuild::publish(pending, path);
+    } catch (...) {
+        // Timing persistence is advisory; never fail a test run over it.
+    }
+}
+
+static std::set<std::string> loadFailed(const fs::path& path) {
+    std::set<std::string> failed;
+    std::ifstream in(path, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) failed.insert(line);
+    }
+    return failed;
+}
+
+static void saveFailed(const fs::path& path, const std::set<std::string>& failed, const fs::path& workDir) {
+    try {
+        if (failed.empty()) {
+            std::error_code error;
+            fs::remove(path, error);
+            return;
+        }
+        const auto pending = workDir / path.filename();
+        std::ofstream out(pending, std::ios::binary);
+        for (const auto& name : failed) out << name << '\n';
+        out.close();
+        if (out) duckbuild::publish(pending, path);
+    } catch (...) {
+        // Failure persistence is advisory; never fail a test run over it.
+    }
+}
+
+static Strings listModuleTests(const fs::path& executable) {
+    std::string listing;
+    const int status = duckbuild::capture({executable.u8string(), "--list"}, listing);
+    if (status != 0) fail("failed to list tests from " + executable.u8string());
     Strings names;
     std::istringstream lines(listing);
     for (std::string name; std::getline(lines, name);) {
         if (!name.empty()) names.push_back(name);
     }
+    return names;
+}
 
+static Strings selectTests(const Strings& allNames, const Options& options, const fs::path& timingsPath,
+                           const fs::path& failedPath, const std::string& moduleId) {
+    Strings names;
+    for (const auto& name : allNames) {
+        if (!options.filters.empty()) {
+            bool matched = false;
+            for (const auto& filter : options.filters)
+                if (name.find(filter) != std::string::npos) { matched = true; break; }
+            if (!matched) continue;
+        }
+        bool excluded = false;
+        for (const auto& exclude : options.excludes)
+            if (name.find(exclude) != std::string::npos) { excluded = true; break; }
+        if (excluded) continue;
+        names.push_back(name);
+    }
+    if (options.onlyFailed) {
+        const auto failed = loadFailed(failedPath);
+        Strings kept;
+        for (const auto& name : names)
+            if (failed.count(name)) kept.push_back(name);
+        names = std::move(kept);
+    }
+    if (options.maxMs > 0 && !names.empty()) {
+        const auto timings = loadTimings(timingsPath);
+        if (timings.empty()) {
+            if (!options.list)
+                std::cout << "note: no cached timings for module " << moduleId
+                          << " yet; running all selected tests to populate cache" << std::endl;
+        } else {
+            const long long limitNs = static_cast<long long>(options.maxMs) * 1000000ll;
+            Strings kept;
+            for (const auto& name : names) {
+                auto it = timings.find(name);
+                // Keep uncached/new tests so newly added cases are never silently skipped.
+                if (it == timings.end() || it->second <= limitNs) kept.push_back(name);
+            }
+            names = std::move(kept);
+        }
+    }
+    return names;
+}
+
+// Each worker claims the next case when its child exits. Cases are ordered
+// slowest-first using cached timings so heavy tests start immediately and
+// do not create tail latency. Keep diagnostics together, including the last
+// RUN line of a child which traps.
+static int runSelectedTests(const fs::path& executable, const Strings& allNames, Strings names, int jobs,
+                            const fs::path& timingsPath, const fs::path& failedPath, const fs::path& workDir,
+                            int slowestCount, bool isolate) {
+    auto timings = loadTimings(timingsPath);
+    if (!timings.empty()) {
+        auto durationOf = [&](const std::string& name) {
+            auto it = timings.find(name);
+            return it != timings.end() ? it->second : 0ll;
+        };
+        std::stable_sort(names.begin(), names.end(), [&](const std::string& a, const std::string& b) {
+            return durationOf(a) > durationOf(b);
+        });
+    }
+
+    const auto exe = executable.u8string();
     std::atomic<size_t> next{0};
     std::mutex reporting;
     size_t failed = 0;
+    std::vector<std::pair<std::string, long long>> measured;
+    std::vector<std::pair<std::string, bool>> outcomes;
+    measured.reserve(names.size());
+    outcomes.reserve(names.size());
     auto worker = [&] {
+        std::unique_ptr<duckbuild::WorkerProcess> proc;
         for (;;) {
             const auto index = next.fetch_add(1);
-            if (index >= names.size()) return;
+            if (index >= names.size()) break;
             std::string output;
-            const int code = duckbuild::capture({command.front(), "--case", names[index]}, output, true);
+            int code = 1;
+            long long nanos = 0;
+            if (isolate) {
+                const auto start = Clock::now();
+                code = duckbuild::capture({exe, "--case", names[index]}, output, true);
+                nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+            } else {
+                const auto start = Clock::now();
+                if (!proc) proc = std::make_unique<duckbuild::WorkerProcess>(Strings{exe, "--worker"});
+                bool gotDone = false;
+                if (proc->sendLine(names[index])) {
+                    std::string line;
+                    while (proc->readLine(line)) {
+                        if (line.rfind("@@DUCK_DONE ", 0) == 0) {
+                            std::istringstream fields(line.substr(12));
+                            fields >> code >> nanos;
+                            gotDone = true;
+                            break;
+                        }
+                        output += line;
+                        output += '\n';
+                    }
+                }
+                if (!gotDone) {
+                    code = proc->closeAndWait();
+                    if (code == 0) code = 1;
+                    proc.reset();
+                    nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+                }
+            }
             std::lock_guard<std::mutex> lock(reporting);
+            measured.emplace_back(names[index], nanos);
+            outcomes.emplace_back(names[index], code == 0);
             std::cout << output;
             if (code != 0) {
                 ++failed;
@@ -868,12 +1171,35 @@ static int parallelTests(const Strings& command, int jobs) {
             }
             std::cout.flush();
         }
+        if (proc) proc->closeAndWait();
     };
     std::vector<std::future<void>> workers;
     const auto count = std::min<size_t>(jobs, names.size());
     for (size_t i = 0; i < count; ++i) workers.push_back(std::async(std::launch::async, worker));
     for (auto& result : workers) result.get();
+    for (const auto& [name, nanos] : measured) timings[name] = nanos;
+    saveTimings(timingsPath, timings, workDir);
+    {
+        auto failedSet = loadFailed(failedPath);
+        for (const auto& [name, ok] : outcomes) {
+            if (ok) failedSet.erase(name);
+            else failedSet.insert(name);
+        }
+        const std::set<std::string> knownNames(allNames.begin(), allNames.end());
+        for (auto it = failedSet.begin(); it != failedSet.end();) {
+            if (!knownNames.count(*it)) it = failedSet.erase(it);
+            else ++it;
+        }
+        saveFailed(failedPath, failedSet, workDir);
+    }
     std::cout << names.size() - failed << " passed, " << failed << " failed, " << names.size() << " total" << std::endl;
+    if (slowestCount > 0 && !measured.empty()) {
+        std::sort(measured.begin(), measured.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        const size_t show = std::min<size_t>(static_cast<size_t>(slowestCount), measured.size());
+        std::cout << "Slowest tests (top " << show << "):" << std::endl;
+        for (size_t i = 0; i < show; ++i)
+            std::cout << "  " << milliseconds(measured[i].second) << " ms  " << measured[i].first << std::endl;
+    }
     return failed ? 1 : 0;
 }
 
@@ -930,14 +1256,35 @@ static int test(const Options& options, const fs::path& bin) {
     auto compiler = project.tool("compiler", options.compiler, bin);
     auto clang = project.tool("clang", options.clang, bin);
     TestBuilder builder(project, compiler, clang, options, selected, bin);
+    Strings targets;
+    for (const auto& [id, files] : selected) {
+        (void)files;
+        if (!options.module.empty()) {
+            if (id != options.module) continue;
+        } else if (!options.includeReferences && !project.ownModules.count(id)) {
+            continue;
+        }
+        targets.push_back(id);
+    }
+    // Pre-compile missing test and dependency objects concurrently.
+    {
+        std::vector<TestBuilder::Unit> units;
+        for (const auto& id : targets) {
+            units.push_back({id, true, false});
+            const auto deps = project.plan(id);
+            for (const auto& [dep, unused] : deps) {
+                (void)unused;
+                if (dep != id) units.push_back({dep, false, false});
+            }
+        }
+        builder.precompile(units, std::max(1, options.jobs));
+    }
     int passed = 0, failed = 0, unmatched = 0;
     bool compared = false;
     if (options.compareSchedules)
         std::cout << "Candidates vary only schedules that dependency analysis accepted; "
                      "passing tests do not show that a schedule is free of races." << std::endl;
-    for (const auto& [id, files] : selected) {
-        (void)files;
-        if (!options.module.empty() && id != options.module) continue;
+    for (const auto& id : targets) {
         if (options.compareSchedules) {
             const auto parallel = builder.build(id, false);
             if (!parallel.tests) continue;
@@ -952,11 +1299,32 @@ static int test(const Options& options, const fs::path& bin) {
         }
         const auto built = builder.build(id, false);
         if (!built.tests) continue;
+        const auto timingsPath = builder.testsDir() / (project.projectName + "." + id + ".timings");
+        const auto failedPath = builder.testsDir() / (project.projectName + "." + id + ".failed");
+        const auto allNames = listModuleTests(built.executable);
+        auto selectedNames = selectTests(allNames, options, timingsPath, failedPath, id);
+        if (selectedNames.empty()) {
+            if (!options.onlyFailed) ++unmatched;
+            continue;
+        }
         std::cout << "== module " << id << std::endl;
-        Strings command{built.executable.u8string()};
-        if (options.list) command.push_back("--list");
-        command.insert(command.end(), options.filters.begin(), options.filters.end());
-        const int status = options.jobs > 1 && !options.list ? parallelTests(command, options.jobs) : duckbuild::execute(command);
+        if (options.list) {
+            for (const auto& name : selectedNames) std::cout << name << '\n';
+            std::cout.flush();
+            ++passed;
+            continue;
+        }
+        const bool directSerial = options.jobs == 1 && !options.isolate && options.excludes.empty() &&
+                                  !options.onlyFailed && options.maxMs == 0 && options.slowest == 0;
+        int status = 0;
+        if (directSerial) {
+            Strings command{built.executable.u8string()};
+            command.insert(command.end(), options.filters.begin(), options.filters.end());
+            status = duckbuild::execute(command);
+        } else {
+            status = runSelectedTests(built.executable, allNames, std::move(selectedNames), options.jobs,
+                                      timingsPath, failedPath, builder.workDir(), options.slowest, options.isolate);
+        }
         if (status == 0) ++passed;
         else if (status == 2 && !options.filters.empty()) ++unmatched;
         else {
@@ -978,20 +1346,16 @@ static int test(const Options& options, const fs::path& bin) {
         std::cout << "duck test: no tests found" << std::endl;
         return 0;
     }
+    if (options.onlyFailed && !passed) {
+        std::cout << "duck test: no failed tests to re-run" << std::endl;
+        return 0;
+    }
     if (!passed && unmatched) {
         std::cerr << "duck test: error: no test matches the filter\n";
         return 1;
     }
     if (!passed) std::cout << "duck test: no tests found" << std::endl;
     return 0;
-}
-
-using Clock = std::chrono::steady_clock;
-
-static std::string seconds(Clock::duration took) {
-    char text[32];
-    std::snprintf(text, sizeof(text), "%.1fs", std::chrono::duration<double>(took).count());
-    return text;
 }
 
 // Prints a "[N/X] tool subject time" line as each build step finishes, so a
@@ -1293,11 +1657,20 @@ static void help() {
         "Each step prints [done/total] as it finishes; --verbose also prints every tool command.\n"
         "--enable and --disable may be repeated. Tool overrides resolve from the working directory.\n"
         "\n"
-        "Usage: duck test PROJECT [--module MODULE] [--filter TEXT] [--jobs N] [--list] [build options above]\n"
+        "Usage: duck test PROJECT [--module MODULE] [--filter TEXT] [--exclude TEXT] [--failed]\n"
+        "                         [--fast | --max-ms N] [--jobs N] [--isolate] [--list] [--slowest N]\n"
+        "                         [--opt-deps] [--include-references] [build options above]\n"
         "Builds each module's T{ } tests into its own executable, separate from the program, and runs them.\n"
-        "--jobs N runs up to N test cases in separate processes (default 8, or 1 for --compare-schedules).\n"
+        "By default only modules declared in PROJECT are tested; use --include-references or --module to test\n"
+        "referenced library projects.\n"
+        "--jobs N runs up to N persistent worker processes (default cores - 1, or 1 for --compare-schedules).\n"
+        "--isolate spawns a fresh process per test case instead of reusing persistent workers.\n"
         "--module tests one module. --filter runs tests whose name contains TEXT and may be repeated.\n"
-        "--list prints test names without running them.\n"
+        "--exclude skips tests whose name contains TEXT and may be repeated.\n"
+        "--failed re-runs only tests that failed in previous runs.\n"
+        "--max-ms N runs only tests whose cached duration is at most N ms (plus uncached tests); --fast is --max-ms 500.\n"
+        "--list prints test names without running them. --slowest N prints the N slowest cases per module.\n"
+        "--opt-deps compiles dependency library objects at -O2 while keeping the tested module at -O0.\n"
         "--compare-schedules runs the tests repeatedly under the sequential schedule and each\n"
         "accepted parallel schedule, discards any that fail, and compares timings. --samples N\n"
         "sets the samples per schedule (default 5).\n";
@@ -1329,11 +1702,32 @@ static int mainImpl(const Strings& arguments) {
                 options.compareSchedules = true;
                 continue;
             }
+            if (testing && argument == "--include-references") {
+                options.includeReferences = true;
+                continue;
+            }
+            if (testing && argument == "--opt-deps") {
+                options.optDeps = true;
+                continue;
+            }
+            if (testing && argument == "--failed") {
+                options.onlyFailed = true;
+                continue;
+            }
+            if (testing && argument == "--fast") {
+                options.fast = true;
+                continue;
+            }
+            if (testing && argument == "--isolate") {
+                options.isolate = true;
+                continue;
+            }
             auto equals = argument.find('=');
             auto key = argument.substr(0, equals);
             if (key != "--module" && key != "--enable" && key != "--disable" && key != "--profile" && key != "--compiler" && key != "--clang" &&
                 !(!testing && (key == "--target" || key == "--emcc" || key == "--sysroot")) &&
-                !(testing && (key == "--filter" || key == "--samples" || key == "--jobs")))
+                !(testing && (key == "--filter" || key == "--exclude" || key == "--samples" || key == "--jobs" ||
+                              key == "--slowest" || key == "--max-ms")))
                 fail("unknown option: " + key);
             std::string value;
             if (equals != std::string::npos) value = argument.substr(equals + 1);
@@ -1344,15 +1738,18 @@ static int mainImpl(const Strings& arguments) {
             if (value.empty()) fail("missing value for " + key);
             if (key == "--enable") options.enable.push_back(value);
             else if (key == "--disable") options.disable.push_back(value);
-            else if (key == "--samples" || key == "--jobs") {
-                if (!std::regex_match(value, std::regex("[0-9]{1,5}")) || std::stoi(value) < 1)
+            else if (key == "--samples" || key == "--jobs" || key == "--slowest" || key == "--max-ms") {
+                if (!std::regex_match(value, std::regex("[0-9]{1,7}")) || std::stoi(value) < 1)
                     fail(key + " requires a positive whole number");
                 if (key == "--jobs") options.jobs = std::stoi(value);
+                else if (key == "--slowest") options.slowest = std::stoi(value);
+                else if (key == "--max-ms") options.maxMs = std::stoi(value);
                 else options.samples = std::stoi(value);
             }
-            else if (key == "--filter") {
+            else if (key == "--filter" || key == "--exclude") {
                 if (value.front() == '-') fail("a test filter cannot start with '-': " + value);
-                options.filters.push_back(value);
+                if (key == "--filter") options.filters.push_back(value);
+                else options.excludes.push_back(value);
             }
             else if (key == "--module") options.module = value;
             else if (key == "--target") {
@@ -1367,9 +1764,13 @@ static int mainImpl(const Strings& arguments) {
             else options.clang = value;
         }
         if (options.project.empty()) fail("a .dkp project is required");
-        if (options.jobs == 0) options.jobs = options.compareSchedules ? 1 : 8;
+        if (options.fast && options.maxMs > 0) fail("--fast and --max-ms cannot be combined");
+        if (options.fast) options.maxMs = 500;
+        if (options.jobs == 0) options.jobs = options.compareSchedules ? 1 : defaultTestJobs();
         if (options.jobs > 1 && options.compareSchedules) fail("--compare-schedules requires serial test execution");
         if (options.list && options.compareSchedules) fail("--list and --compare-schedules cannot be combined");
+        if (options.compareSchedules && (!options.excludes.empty() || options.onlyFailed || options.maxMs > 0))
+            fail("--compare-schedules cannot be combined with --exclude, --failed, --fast, or --max-ms");
         if (options.profile != "debug" && options.profile != "release") fail("profile must be debug or release");
 #ifdef _WIN32
         std::wstring executablePath(32768, L'\0');
