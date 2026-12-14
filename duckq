@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs duckq, the code search tool, as duckq.cmd does on Windows. Release
+# first: it parses every source of a project on each run.
+here=$(dirname "$0")
+for query in "$here/build/Release/duckq" "$here/build/duckq" "$here/build/Debug/duckq"; do
+    if [ -x "$query" ]; then exec "$query" "$@"; fi
+done
+echo "duckq not found. Run cmake -S . -B build -DCMAKE_BUILD_TYPE=Release and cmake --build build --target duckq." >&2
+exit 2

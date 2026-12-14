@@ -21,6 +21,8 @@ The executable prints `42`. Invoke the build tool directly with
 `build/duck build path/to/project.dkp` with a single-configuration Unix build.
 `duck.cmd` (Windows) and `./duck` (Linux) search `build/Release`, `build/Debug`
 and `build` for the executable. The tool runs on Windows and Linux.
+The project reader (`Project.h`) is shared with [duckq](../Tools/Query/README.md),
+which searches a project's code, so both see the same modules and files.
 
 ### Float math stays exact
 

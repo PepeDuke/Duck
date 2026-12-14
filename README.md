@@ -34,6 +34,8 @@ The separate [build tool](BuildTool/README.md) builds modular programs from
 `.dkp` projects, with explicit dependencies, optional modules, and native linking.
 Use `duck build PROJECT --target wasm64` to build a browser application with
 8-byte pointers. See the [web build instructions](BuildTool/README.md#building-for-a-browser).
+[duckq](Tools/Query/README.md) searches a project by the shape of its code: the
+query is Duck with holes, as in `duckq "_ :: Item()"` or `duckq "int _(Item&, ...)"`.
 The bootstrap also supports `extern "C"` native API declarations, typed pointers, C-layout structs, native callbacks,
 opaque `void*` handles, UTF-16 `string` and UTF-8 `name` values with deterministic cleanup,
 and native text arguments; see the

@@ -1,0 +1,29 @@
+// An item a player can carry.
+Item
+{
+    int Value = 7
+    string Label = "Spawn"
+
+    int Get()
+    {
+        return Value
+    }
+}
+
+World
+#{
+    int Spawned = 0
+
+    Item* Spawn(int value)
+    {
+        Item* made()
+        made.Value = value
+        Spawned += 1
+        return ::made
+    }
+
+    Item* Spawn()
+    {
+        return ::Spawn(1)
+    }
+}

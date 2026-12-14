@@ -1,0 +1,31 @@
+Player
+{
+    Pick(Item& item, int slot)
+    {
+        Hand :: World.Spawn(item.Value)
+        Rooms += slot
+        // TODO: drop the old item first
+    }
+
+    int Total(Item& a, Item& b)
+    {
+        return a.Get() + b.Get()
+    }
+}
+
+Tier : int
+#@{
+    Low, High: 10
+}
+
+Main()
+{
+    Player player(1)
+    item :: World.Spawn(5)
+    other : item
+    player.Pick(item, 2)
+    worker : P{ Print("Spawn") }
+    owner :: Item()
+    Print(player.Total(item, owner))
+    player..Update(0.5)
+}

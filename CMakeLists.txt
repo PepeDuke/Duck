@@ -41,6 +41,22 @@ else()
   endif()
 endif()
 
+# duckq searches a project's code by shape: it parses every source with the
+# compiler front end and reads projects as the build tool does.
+add_executable(duckq Tools/Query/main.cpp Tools/Query/Index.cpp Tools/Query/Query.cpp
+  Tools/Query/Search.cpp Tools/Query/Output.cpp)
+target_link_libraries(duckq PRIVATE duck_compiler)
+# The standard library's sources, read for its container names.
+target_compile_definitions(duckq PRIVATE DUCK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+if(MSVC)
+  target_compile_options(duckq PRIVATE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(duckq PRIVATE -Wall -Wextra -Wpedantic)
+  if(MINGW)
+    target_link_options(duckq PRIVATE -municode)
+  endif()
+endif()
+
 # clang compiles the IR duckc emits. apt.llvm.org installs it with its version
 # in the name, so look for those too.
 set(duck_clang_names clang)
@@ -445,6 +461,8 @@ if(BUILD_TESTING)
     add_test(NAME buildtool.integration COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/Tests/build_tool.py
       --builder $<TARGET_FILE:duck> --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG})
+    add_test(NAME tools.query COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/Tests/query_tool.py --query $<TARGET_FILE:duckq>)
     if(duck_linux_sysroot)
       # Also cross-build a Linux program with --target linux.
       set_tests_properties(buildtool.integration PROPERTIES ENVIRONMENT "DUCK_LINUX_SYSROOT=${duck_linux_sysroot}")

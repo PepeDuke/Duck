@@ -1,0 +1,32 @@
+// The one the user steers.
+// Speed is in world units per second.
+Player
+{
+    Item* Hand :: null
+    Item* Friend
+    int [] Rooms
+    float Speed = 2.0
+
+    Player(int start)
+    {
+        Rooms += start
+    }
+
+    Update(float deltaTime)
+    {
+        Speed += deltaTime
+        ?Friend.Get()
+        for room : Rooms
+            room += 1
+    }
+}
+#{
+    int Count = 0
+}
+T{
+    StartsWithOneRoom()
+    {
+        Player p(3)
+        T.AreEqual(p.Rooms.Len, (long)1)
+    }
+}

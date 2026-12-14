@@ -1,0 +1,12 @@
+version = 1
+
+[project]
+name = "QueryFixture"
+entry = "game"
+
+[modules.core]
+sources = ["Core/**/*.dk"]
+
+[modules.game]
+sources = ["Game/**/*.dk"]
+depends = ["core"]
