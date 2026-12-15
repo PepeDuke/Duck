@@ -544,6 +544,28 @@ class Upkeep(unittest.TestCase):
         with Server(self.folder):
             self.changes()
 
+    def test_flags_pick_the_code_searched(self):
+        project = self.folder / "Query.dkp"
+        plain = project.read_text(encoding="utf-8")
+        (self.folder / "Core/Flagged.dk").write_text(
+            "#if CHEATS\n{\nFlagged #{\nint WithCheats() { return 1 }\n}\n}\n"
+            "#else\n{\nFlagged #{\nint Without() { return 1 }\n}\n}\n", encoding="utf-8")
+
+        def found():
+            return [name for name in ("WithCheats", "Without") if duckq(name + "()", folder=self.folder).returncode == 0]
+        project.write_text(plain + "[defines]\nCHEATS = false\n[defines.debug]\nCHEATS = true\n", encoding="utf-8")
+        self.assertEqual(found(), ["WithCheats"])
+        # The source file is unchanged, but its facts are not.
+        project.write_text(plain + "[defines]\nCHEATS = false\n", encoding="utf-8")
+        self.assertEqual(found(), ["Without"])
+        # A change in an included file counts too.
+        shared = self.folder / "Query.flags.toml"
+        shared.write_text("[defines]\nCHEATS = true\n", encoding="utf-8")
+        project.write_text('include = "Query.flags.toml"\n' + plain, encoding="utf-8")
+        self.assertEqual(found(), ["WithCheats"])
+        shared.write_text("[defines]\nCHEATS = false\n", encoding="utf-8")
+        self.assertEqual(found(), ["Without"])
+
     def test_container_elsewhere_changes_a_parse(self):
         """Facts of an unchanged file are dropped when a name it uses gets a new meaning."""
         (self.folder / "Game/Use.dk").write_text("Use()\n{\n    Gadget thing(1)\n}\n", encoding="utf-8")

@@ -53,6 +53,9 @@ struct Options {
   std::string interface, interfaceKey;
   // Where to write what duckq keeps about this module's sources.
   std::string queryFacts;
+  // This module's --define arguments, sorted and one per line: the facts above
+  // only hold for sources preprocessed with the same ones.
+  std::string defineText;
   // The Net runtime library to link: the target's libduck_net.a or
   // duck_net.lib. Empty means the one beside duckc, built for its own system.
   std::string netRuntime;
@@ -188,6 +191,7 @@ void printHelp() {
                "             [--json-runtime LIBRARY] [--library | --test] [--sequential] [--release] [--dependency file.dk]\n"
                " [--import module.dki] [--interface module.dki [--interface-key KEY]]\n"
                " [--query-facts module.dkqi]\n"
+               "             [--define NAME=VALUE ...] [--dependency-project] [--dependency-define NAME=VALUE ...]\n"
                "             <source.dk> [more.dk ...] -o <output.ll>\n"
                "Emits LLVM IR; compile and link with clang output.ll -o program\n"
                "(on Linux add -fuse-ld=lld). native, the default, is the system duckc runs on.\n"
@@ -197,6 +201,9 @@ void printHelp() {
                "--import reads a dependency from its interface file instead of its sources.\n"
                "--interface also writes this module's interface file, recording KEY in it.\n"
                "--query-facts also writes an index of this module's sources for duckq.\n"
+               "--define sets a value for #if in this module's sources: true, false, an integer, or\n"
+               "text in double quotes. --dependency-define does so for the --dependency files after\n"
+               "it, until --dependency-project starts those of another project.\n"
                "--test builds a test runner from the T{ } blocks instead of the "
                "program;\nits executable takes --list and name filters.\n"
                "--sequential keeps every call on the calling thread. At run "
@@ -209,6 +216,9 @@ void printHelp() {
 // Flags and inputs may mix freely; the last two arguments are always -o <path>.
 std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &options) {
   std::vector<duck::InputFile> inputs;
+  duck::Defines own, theirs; // theirs: of the dependencies being read.
+  std::shared_ptr<const duck::Defines> shared; // A copy of theirs, for the files it applies to.
+  std::vector<std::string> defined;
 
   for (int i = 1; i < argc - 2; ++i) {
     std::string path = argv[i];
@@ -267,6 +277,26 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
       continue;
     }
 
+    if (path == "--define" || path == "--dependency-define") {
+      if (++i >= argc - 2) throw std::runtime_error(path + " requires NAME=VALUE");
+
+      if (path == "--define") {
+        duck::addDefine(own, argv[i]);
+        defined.push_back(argv[i]);
+      } else {
+        duck::addDefine(theirs, argv[i]);
+        shared = nullptr;
+      }
+
+      continue;
+    }
+
+    if (path == "--dependency-project") {
+      theirs.clear();
+      shared = nullptr;
+      continue;
+    }
+
     const bool dependency = path == "--dependency";
 
     if (dependency) {
@@ -276,7 +306,23 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
     }
 
     inputs.push_back({path, false, dependency});
+
+    if (dependency) {
+      if (!shared) shared = std::make_shared<const duck::Defines>(theirs);
+
+      inputs.back().defines = shared;
+    }
   }
+
+  // --define may follow the sources it is for.
+  const auto module = std::make_shared<const duck::Defines>(std::move(own));
+
+  for (auto &input : inputs)
+    if (!input.dependency) input.defines = module;
+
+  std::sort(defined.begin(), defined.end());
+
+  for (const auto &define : defined) options.defineText += define + "\n";
 
   return inputs;
 }
@@ -358,8 +404,9 @@ public:
     }
   }
   // A module without facts still compiles, so a failure is not reported.
-  void write(const std::string &path) {
+  void write(const std::string &path, const std::string &defines) {
     duckq::Store store;
+    store.plan = defines;
 
     for (auto &item : items)
       if (item.facts) store.files.push_back({item.path, item.facts});
@@ -657,7 +704,7 @@ int main(int argc, char **argv) {
     duck::phase("write output");
 
     if (queryFacts) {
-      queryFacts->write(options.queryFacts);
+      queryFacts->write(options.queryFacts, options.defineText);
       duck::phase("write query facts");
     }
 

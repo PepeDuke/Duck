@@ -2297,8 +2297,15 @@ and before name collection. It removes `#define`, evaluates `#if`, and copies
 only the active branch, without its braces. An inactive branch is skipped by
 brace matching alone, so it publishes no names and need not be valid Duck.
 
-Defines are file-scoped: a file's environment starts empty, so the result does
-not depend on the order of input files. Values are `bool`, int64, or string.
+Defines are file-scoped: a file's own never reach another, so the result does
+not depend on the order of input files. `--define NAME=VALUE` gives one to all
+of the module's sources: `true`, `false`, an integer, or text in double quotes
+(taken as it is, without escapes). A file may not `#define` such a name again.
+Dependencies read from source can belong to another project with other values,
+so `--dependency-define` sets those for the `--dependency` files after it, and
+`--dependency-project` drops them again. An interface file is already
+preprocessed and needs none. `duck build` passes all of these from the
+project's `[defines]`. Values are `bool`, int64, or string.
 Conditions are type-checked, and both sides of `&&` and `||` are always checked
 so a misspelled define cannot hide behind a short circuit. `#define` values
 never reach the parser, which keeps them out of ordinary expressions.

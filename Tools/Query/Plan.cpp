@@ -62,9 +62,9 @@ Plan Plan::read(const Selection &selection) {
         if (!touched.count(path)) touched.emplace(path, fileKey(path.u8string()));
     };
     std::map<fs::path, size_t> seen;
-    auto add = [&](const fs::path &path, const std::string &module, bool own) {
+    auto add = [&](const fs::path &path, const std::string &module, bool own, const std::string &defines) {
         const auto [at, added] = seen.emplace(path, plan.files.size());
-        if (added) plan.files.push_back({path.u8string(), FileRole::Source, module, own ? module : std::string()});
+        if (added) plan.files.push_back({path.u8string(), FileRole::Source, module, own ? module : std::string(), defines});
         else if (own && plan.files[at->second].ownModule.empty()) plan.files[at->second].ownModule = module;
     };
     auto remember = [](std::vector<std::string> &names, const std::string &name) {
@@ -95,7 +95,9 @@ Plan Plan::read(const Selection &selection) {
                         const bool own = project.ownModules.count(id) != 0;
                         remember(plan.modules, id);
                         if (own) remember(plan.ownModules, id);
-                        for (const auto &file : paths) add(file, id, own);
+                        std::string defines;
+                        for (const auto &define : project.modules.at(id).defines) defines += define + "\n";
+                        for (const auto &file : paths) add(file, id, own, defines);
                     }
                     remember(plan.buildFolders, project.buildDir.u8string());
                     ++loaded;
@@ -107,7 +109,7 @@ Plan Plan::read(const Selection &selection) {
         duckbuild::readLog = nullptr;
         if (!loaded) throw std::runtime_error(firstError);
     } else if (selection.folder.empty()) {
-        add(selection.origin, "", true);
+        add(selection.origin, "", true, "");
     } else {
         std::vector<fs::path> paths;
         watch(selection.origin);
@@ -120,7 +122,7 @@ Plan Plan::read(const Selection &selection) {
             } else if (it->path().extension() == ".dk" && it->is_regular_file()) paths.push_back(fs::canonical(it->path()));
         }
         std::sort(paths.begin(), paths.end());
-        for (const auto &path : paths) add(path, "", true);
+        for (const auto &path : paths) add(path, "", true, "");
     }
 
     // The standard library (Net, Http, Json, DB, Crypto) reaches duckc as
@@ -134,7 +136,7 @@ Plan Plan::read(const Selection &selection) {
         watch(library.path());
         for (const auto &item : fs::directory_iterator(library.path(), missing))
             if (item.path().extension() == ".dk" && !seen.count(item.path()))
-                plan.files.push_back({item.path().u8string(), FileRole::Standard, {}, {}});
+                plan.files.push_back({item.path().u8string(), FileRole::Standard, {}, {}, {}});
     }
 #endif
     for (const auto &[path, key] : touched) plan.watches.push_back({path.u8string(), key});
@@ -160,7 +162,7 @@ std::string Plan::save(const std::string &identity) const {
     out.number(watches.size());
     for (const auto &w : watches) out.text(w.path), out.number(w.key.size), out.number(std::uint64_t(w.key.time));
     out.number(files.size());
-    for (const auto &f : files) out.text(f.path), out.number(std::uint64_t(f.role)), out.text(f.module), out.text(f.ownModule);
+    for (const auto &f : files) out.text(f.path), out.number(std::uint64_t(f.role)), out.text(f.module), out.text(f.ownModule), out.text(f.defines);
     return std::move(out.bytes);
 }
 bool Plan::load(const std::string &bytes, const std::string &identity, Plan &plan) {
@@ -178,7 +180,7 @@ bool Plan::load(const std::string &bytes, const std::string &identity, Plan &pla
         }
         for (auto n = in.number(); n; --n) {
             PlannedFile f;
-            f.path = in.text(), f.role = FileRole(in.number()), f.module = in.text(), f.ownModule = in.text();
+            f.path = in.text(), f.role = FileRole(in.number()), f.module = in.text(), f.ownModule = in.text(), f.defines = in.text();
             plan.files.push_back(std::move(f));
         }
         return true;

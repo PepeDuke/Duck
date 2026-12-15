@@ -1,16 +1,12 @@
 #include "Literals.h"
 #include "Pipeline.h"
+#include <charconv>
 #include <limits>
+#include <stdexcept>
 
 namespace duck {
 namespace {
-// A #define value. Defines are typed so #if never guesses what a word means.
-struct Constant {
-  enum Kind { Bool, Integer, Text } kind = Bool;
-  bool truth = false;
-  long long number = 0;
-  std::string text;
-};
+using Constant = DefineValue;
 const char *kindName(Constant::Kind kind) {
   return kind == Constant::Bool ? "bool" : kind == Constant::Integer ? "integer" : "string";
 }
@@ -26,6 +22,7 @@ class Preprocessor {
     Constant value;
   };
   std::map<std::string, Definition> defines;
+  const Defines &given; // From outside the file: --define, or the project's [defines].
 
   bool punct(size_t k, Tok kind) const { return k < in.size() && !in[k].string && in[k].text == kind; }
   bool directive(size_t k, Tok word) const { return punct(k, Tok::Hash) && punct(k + 1, word); }
@@ -120,12 +117,11 @@ class Preprocessor {
 
     if (!isWord(t)) fail(t, "unexpected '" + t.text + "' in #define or #if expression");
 
-    const auto found = defines.find(t.text);
+    if (const auto found = defines.find(t.text); found != defines.end()) return found->second.value;
+    if (const auto found = given.find(t.text); found != given.end()) return found->second;
 
-    if (found == defines.end())
-      fail(t, "'" + t.text + "' is not defined here; a #define is visible from its line to the end of its file");
-
-    return found->second.value;
+    fail(t, "'" + t.text + "' is not defined here; a #define is visible from its line to the end of its file, "
+            "and a project's flags are those in its [defines]");
   }
   Constant unary() {
     const auto &t = current();
@@ -249,6 +245,9 @@ class Preprocessor {
     if (const auto existing = defines.find(in[nameAt].text); existing != defines.end())
       fail(in[nameAt], "'" + in[nameAt].text + "' is already defined at " + where(existing->second.name));
 
+    if (given.count(in[nameAt].text))
+      fail(in[nameAt], "'" + in[nameAt].text + "' is already defined for the whole project; remove this #define");
+
     if (in[nameAt].text == Tok::True || in[nameAt].text == Tok::False)
       fail(in[nameAt], "cannot #define '" + in[nameAt].text + "'");
 
@@ -318,7 +317,7 @@ class Preprocessor {
   }
 
 public:
-  explicit Preprocessor(std::vector<Token> &tokens) : in(tokens) {}
+  Preprocessor(std::vector<Token> &tokens, const Defines &given) : in(tokens), given(given) {}
   void run() {
     run(0, in.size());
     in.erase(in.begin() + long(kept), in.end());
@@ -326,8 +325,41 @@ public:
 };
 } // namespace
 
-std::vector<Token> preprocess(std::vector<Token> tokens) {
-  Preprocessor(tokens).run();
+std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given) {
+  Preprocessor(tokens, given).run();
   return tokens;
+}
+
+void addDefine(Defines &defines, const std::string &argument) {
+  const auto wrong = [&](const std::string &why) { throw std::runtime_error("invalid define '" + argument + "': " + why); };
+  const auto equals = argument.find('=');
+
+  if (equals == std::string::npos) wrong("expected NAME=VALUE");
+
+  const auto name = argument.substr(0, equals), text = argument.substr(equals + 1);
+  const auto letter = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; };
+  const auto digit = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+
+  if (name.empty() || !letter(name[0]) || !std::all_of(name.begin(), name.end(), [&](char c) { return letter(c) || digit(c); }) ||
+      name == "true" || name == "false")
+    wrong("the name must be an identifier");
+
+  DefineValue value;
+
+  if (text == "true" || text == "false") {
+    value.truth = text == "true";
+  } else if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+    value.kind = DefineValue::Text;
+    value.text = text.substr(1, text.size() - 2);
+  } else {
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value.number);
+
+    if (error != std::errc() || end != text.data() + text.size())
+      wrong("the value must be true, false, an int64, or text in double quotes");
+
+    value.kind = DefineValue::Integer;
+  }
+
+  if (!defines.emplace(name, std::move(value)).second) wrong("'" + name + "' is given twice");
 }
 } // namespace duck

@@ -13,7 +13,9 @@ struct StoredFile {
     Facts facts;
 };
 struct Store {
-    std::string plan; // See Plan.h. Empty in a file duckc wrote.
+    // See Plan.h. In a file duckc wrote, the defines its sources were
+    // preprocessed with, as in PlannedFile::defines.
+    std::string plan;
     std::vector<StoredFile> files;
 };
 // False when there is no such file, or it is damaged or from another build.

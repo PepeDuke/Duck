@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -16,6 +17,7 @@ struct InputFile {
   bool import = false;
   bool dependency = false;
   SourceId source = 0; // Registered before the workers start; unused for an interface.
+  std::shared_ptr<const Defines> defines; // For its #if; null for none. An interface is already preprocessed.
 };
 
 struct SourceFile {

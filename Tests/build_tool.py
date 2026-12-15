@@ -171,11 +171,142 @@ class Projects(unittest.TestCase):
 
     def test_invalid_cli(self):
         for args, error in [(("--module", "missing"), "unknown module"),
-                            (("--profile", "fast"), "debug or release"),
+                            (("--profile", "fast"), "unknown profile"),
                             (("--unknown",), "unknown option"),
                             (("--module",), "missing value")]:
             with self.subTest(args=args):
                 self.assertIn(error, self.invoke(*args, success=False).stderr)
+
+    FLAGS = '''[defines]
+CHEATS = false
+LEVEL = 1
+HOST = "local host"
+[defines.debug]
+CHEATS = true
+LEVEL = -3
+[defines.playtest]
+CHEATS = true
+'''
+
+    def flag_program(self):
+        self.write(BASE + self.FLAGS)
+        (self.root / "app.dk").write_text(
+            "#if CHEATS\n{\nint Cheats() { return 1 }\n}\n#else\n{\nint Cheats() { return 0 }\n}\n"
+            "Main() {\nPrint(Cheats())\nPrint(CoreLevel())\n"
+            '#if HOST == "local host"\n{\nPrint("local")\n}\n#else\n{\nPrint("remote")\n}\n}', encoding="utf-8")
+        (self.root / "core.dk").write_text(
+            "#if LEVEL < 0\n{\nint CoreLevel() { return 3 }\n}\n#else\n{\n#if LEVEL == 1\n{\n"
+            "int CoreLevel() { return 1 }\n}\n#else\n{\nint CoreLevel() { return 9 }\n}\n}", encoding="utf-8")
+
+    def flag_output(self, *args, profile="debug"):
+        self.invoke("--profile", profile, *args)
+        exe = self.root / ".duck/build" / profile / ("Demo.exe" if os.name == "nt" else "Demo")
+        return subprocess.check_output([str(exe)], text=True).split()
+
+    def test_flags_follow_the_profile(self):
+        self.flag_program()
+        self.assertEqual(self.flag_output(), ["1", "3", "local"])
+        self.assertEqual(self.flag_output(profile="release"), ["0", "1", "local"])
+        self.assertEqual(self.flag_output(profile="playtest"), ["1", "1", "local"])
+        self.assertIn("-O2", self.invoke("--profile", "playtest", "--define", "LEVEL=2", "--verbose").stdout)
+
+    def test_changed_flags_rebuild(self):
+        self.flag_program()
+        self.assertEqual(self.flag_output(), ["1", "3", "local"])
+        self.assertEqual(self.flag_output("--define", "CHEATS=false", "--define=LEVEL=2", "--define", 'HOST=a "b" \\'),
+                         ["0", "9", "remote"])
+        self.assertEqual(self.flag_output(), ["1", "3", "local"])
+        self.write(BASE + self.FLAGS.replace("LEVEL = -3", "LEVEL = 5"))
+        self.assertEqual(self.flag_output(), ["1", "9", "local"])
+
+    def test_included_flags(self):
+        self.flag_program()
+        (self.root / "demo.flags.toml").write_text(self.FLAGS, encoding="utf-8")
+        shared = BASE.replace("version = 1", 'version = 1\ninclude = "demo.flags.toml"')
+        self.write(shared)
+        self.assertEqual(self.flag_output(), ["1", "3", "local"])
+        self.write(shared + "[defines.release]\nLEVEL = 4\n")
+        self.assertEqual(self.flag_output(profile="release"), ["0", "9", "local"])
+        self.write(shared + "[defines]\nCHEATS = true\n")
+        self.assertIn("set twice", self.invoke(success=False).stderr)
+        self.write(shared.replace("demo.flags", "missing"))
+        self.assertIn("included file not found", self.invoke(success=False).stderr)
+        (self.root / "demo.flags.toml").write_text("version = 1\n", encoding="utf-8")
+        self.write(shared)
+        self.assertIn("unknown keys", self.invoke(success=False).stderr)
+
+    def test_invalid_flags(self):
+        cases = [
+            ("[defines]\nA = 1.5", "must be true, false, an integer or text"),
+            ("[defines]\nA-B = true", "letters, digits and _"),
+            ("[defines]\ntrue = true", "must start with a letter"),
+            ("[defines]\nA = true\n[defines.debug]\nB = true", "no default; add B to [defines]"),
+            ("[defines]\nA = true\n[defines.release]\nA = 1", "must be true or false"),
+            ("[defines.Debug]", "only in case"),
+        ]
+        for text, error in cases:
+            with self.subTest(text=text):
+                self.write(BASE + text)
+                self.assertIn(error, self.invoke(success=False).stderr)
+        self.write(BASE + self.FLAGS)
+        for args, error in [
+            (("--profile", "playtset"), "unknown profile 'playtset' (debug, playtest, release)"),
+            (("--define", "CHEETS=true"), "no such flag in [defines]; it has CHEATS, HOST, LEVEL"),
+            (("--define", "CHEATS"), "requires NAME=VALUE"),
+            (("--define", "CHEATS=1"), "must be true or false, not '1'"),
+            (("--define", "LEVEL=two"), "must be an integer"),
+            (("--define", "LEVEL=1", "--define", "LEVEL=2"), "given twice"),
+        ]:
+            with self.subTest(args=args):
+                self.assertIn(error, self.invoke(*args, success=False).stderr)
+        (self.root / "app.dk").write_text("#define CHEATS true\nMain() { }", encoding="utf-8")
+        self.assertIn("already defined for the whole project", self.invoke(success=False).stderr)
+
+    def test_flags_stay_in_their_project(self):
+        engine = self.root / "engine"
+        engine.mkdir()
+        # Both projects use the name FLAG, and only the engine's changes in release.
+        (engine / "core.dk").write_text(
+            "#if FLAG == 1\n{\nint Engine() { return 1 }\n}\n#else\n{\nint Engine() { return 2 }\n"
+            "int OnlyTwo() { return 2 }\n}", encoding="utf-8")
+        library = engine / "Engine.dkp"
+        flags = '[defines]\nFLAG = 2\n[defines.debug]\nFLAG = 1\n'
+        library.write_text('version = 1\n[project]\nname = "Engine"\nkind = "library"\n'
+                           '[modules.core]\nsources = ["core.dk"]\n' + flags, encoding="utf-8")
+        (self.root / "app.dk").write_text("#if FLAG\n{\nMain() { Print(Engine()) }\n}", encoding="utf-8")
+        self.write('version = 1\nreferences = ["engine/Engine.dkp"]\n[project]\nname = "Demo"\nentry = "app"\n'
+                   '[modules.app]\nsources = ["app.dk"]\ndepends = ["core"]\n'
+                   '[defines]\nFLAG = true\n[defines.mine]\n')
+        for _ in range(2):  # From the engine's sources, then from its interface.
+            self.assertEqual(self.flag_output(), ["1"])
+            (self.root / "app.dk").write_text("#if FLAG\n{\nMain() { Print(Engine() + 0) }\n}", encoding="utf-8")
+        # A profile the engine lacks leaves its defaults.
+        self.assertEqual(self.flag_output(profile="mine"), ["2"])
+
+    def test_flags_reach_duck_test(self):
+        self.write(BASE + self.FLAGS)
+        (self.root / "app.dk").write_text(
+            "Main() { }\nApp\n{\nint One() { return 1 }\n}\nT{\n#if CHEATS\n{\nWithCheats() { T.IsTrue(true) }\n}\n"
+            "#else\n{\nWithout() { T.IsTrue(true) }\n}\n}", encoding="utf-8")
+        self.assertIn("App.WithCheats", self.duck_test("--list"))
+        self.assertIn("App.Without", self.duck_test("--list", "--define", "CHEATS=false"))
+        self.assertIn("App.Without", self.duck_test("--list", "--profile", "release"))
+
+    def test_compiler_defines(self):
+        source, output = self.root / "one.dk", self.root / "one.ll"
+        source.write_text("Main()\n{\n#if CHEATS && LEVEL > 2\n{\nPrint(\"on\")\n}\n}", encoding="utf-8")
+
+        def compile(*args):
+            return subprocess.run([options.compiler, str(source), *args, "-o", str(output)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(compile("--define", "CHEATS=true", "--define", "LEVEL=3").returncode, 0)
+        for args, error in [((), "'CHEATS' is not defined here"), (("--define", "CHEATS"), "expected NAME=VALUE"),
+                            (("--define", "CHEATS=yes"), "the value must be true, false"),
+                            (("--define", "1=true"), "must be an identifier"),
+                            (("--define", "A=1", "--define", "A=2"), "given twice")]:
+            with self.subTest(args=args):
+                result = compile(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
 
     def test_separate_objects_and_optional_module(self):
         self.invoke("--enable", "extra")

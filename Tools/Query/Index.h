@@ -51,6 +51,7 @@ struct SourceFile {
 private:
     friend class Index;
     FileKey key;
+    std::string defines;        // PlannedFile::defines, which the facts and tokens were made with.
     bool changed = false;       // The facts are not in the index file.
     std::string collectError;   // Its names or macros clash with another file's.
     enum class Held : std::uint8_t { Unknown, Yes, No } held = Held::Unknown; // Whether parsed facts still hold.

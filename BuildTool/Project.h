@@ -5,6 +5,8 @@
 #include "vendor/tomlplusplus/toml.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -12,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace duckbuild {
@@ -194,11 +197,116 @@ inline Paths glob(const fs::path& root, const std::string& pattern) {
 }
 
 // What reading a project depends on: the file, the target (which picks what
-// {system} names in source patterns) and the modules switched on or off.
+// {system} names in source patterns), the modules switched on or off, and what
+// sets its flags: the profile and any NAME=VALUE given on top of it.
 struct ProjectOptions {
     fs::path project;
-    std::string target = "native";
-    Strings enable, disable;
+    std::string target = "native", profile = "debug";
+    Strings enable, disable, define;
+};
+
+// A project's flags: the values its sources can test with #if. [defines] lists
+// every flag with its default, and [defines.<profile>] what a profile changes.
+class Flags {
+    using Value = std::variant<bool, int64_t, std::string>; // A flag keeps the type of its default.
+    using Values = std::map<std::string, Value>;
+    Values defaults;
+    std::map<std::string, Values> profiles{{"debug", {}}, {"release", {}}};
+
+    static const char* typeName(const Value& value) {
+        return value.index() == 0 ? "true or false" : value.index() == 1 ? "an integer" : "text";
+    }
+    static void addValue(Values& values, const std::string& flag, const toml::node& node, const std::string& location) {
+        static const std::regex valid("[A-Za-z_][A-Za-z0-9_]*");
+        if (!std::regex_match(flag, valid) || flag == "true" || flag == "false")
+            fail(location + " must start with a letter or _ and contain only letters, digits and _");
+        Value value;
+        if (node.is_boolean()) value = *node.value<bool>();
+        else if (node.is_integer()) value = *node.value<int64_t>();
+        else if (node.is_string()) value = *node.value<std::string>();
+        else fail(location + " must be true, false, an integer or text");
+        if (!values.emplace(flag, std::move(value)).second) fail(location + " is set twice, here and in the included file");
+    }
+    std::string names() const {
+        std::string result;
+        for (const auto& [flag, value] : defaults) result += (result.empty() ? "" : ", ") + flag;
+        return result.empty() ? "it has none" : "it has " + result;
+    }
+
+public:
+    // Adds a [defines] table; a project can have one of its own and one included.
+    void add(const toml::node* node) {
+        if (!node) return;
+        if (!node->is_table()) fail("defines must be a table");
+        for (const auto& [key, value] : *node->as_table()) {
+            const std::string id(key.str()), location = "defines." + id;
+            if (!value.is_table()) {
+                addValue(defaults, id, value, location);
+                continue;
+            }
+            name(id, location); // Outputs go into a folder named after the profile.
+            for (const auto& [other, unused] : profiles) {
+                (void)unused;
+                if (other != id && lower(other) == lower(id)) fail(location + " differs from profile '" + other + "' only in case");
+            }
+            auto& profile = profiles[id];
+            for (const auto& [flag, changed] : *value.as_table())
+                addValue(profile, std::string(flag.str()), changed, location + "." + std::string(flag.str()));
+        }
+    }
+    void check() const {
+        for (const auto& [id, values] : profiles)
+            for (const auto& [flag, value] : values) {
+                const auto location = "defines." + id + "." + flag;
+                const auto found = defaults.find(flag);
+                if (found == defaults.end()) fail(location + " has no default; add " + flag + " to [defines]");
+                if (found->second.index() != value.index()) fail(location + " must be " + typeName(found->second) + ", as its default is");
+            }
+    }
+    void requireProfile(const std::string& id) const {
+        if (profiles.count(id)) return;
+        std::string known;
+        for (const auto& [other, unused] : profiles) {
+            (void)unused;
+            known += (known.empty() ? "" : ", ") + other;
+        }
+        fail("unknown profile '" + id + "' (" + known + "); a project adds one with [defines." + id + "]");
+    }
+    // Every flag as a duckc --define argument, sorted. A referenced project
+    // without the profile keeps its defaults.
+    Strings resolve(const std::string& profile, const Strings& given) const {
+        auto values = defaults;
+        if (const auto changed = profiles.find(profile); changed != profiles.end())
+            for (const auto& [flag, value] : changed->second) values[flag] = value;
+        std::set<std::string> seen;
+        for (const auto& argument : given) {
+            const auto equals = argument.find('=');
+            if (equals == std::string::npos) fail("--define requires NAME=VALUE: " + argument);
+            const auto flag = argument.substr(0, equals), text = argument.substr(equals + 1);
+            const auto found = values.find(flag);
+            if (found == values.end()) fail("--define " + flag + ": the project has no such flag in [defines]; " + names());
+            if (!seen.insert(flag).second) fail("--define " + flag + " is given twice");
+            bool valid = true;
+            if (std::holds_alternative<bool>(found->second)) {
+                valid = text == "true" || text == "false";
+                found->second = text == "true";
+            } else if (std::holds_alternative<int64_t>(found->second)) {
+                int64_t number = 0;
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+                valid = error == std::errc() && end == text.data() + text.size();
+                found->second = number;
+            } else found->second = text;
+            if (!valid) fail("--define " + flag + " must be " + typeName(found->second) + ", not '" + text + "'");
+        }
+        Strings result;
+        for (const auto& [flag, value] : values) {
+            if (const auto* truth = std::get_if<bool>(&value)) result.push_back(flag + (*truth ? "=true" : "=false"));
+            else if (const auto* number = std::get_if<int64_t>(&value)) result.push_back(flag + "=" + std::to_string(*number));
+            else result.push_back(flag + "=\"" + std::get<std::string>(value) + "\"");
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
 };
 struct Link {
     Strings libraries, directories;
@@ -208,6 +316,7 @@ struct Link {
 };
 struct Module : Link {
     Strings patterns, depends;
+    Strings defines; // Its project's flags, as Flags::resolve gives them.
     bool enabled = true;
     Module(const toml::table& config, const std::string& id) : Link(config, id),
         patterns(strings(config.get("sources"), id + ".sources", true)),
@@ -246,7 +355,7 @@ public:
 #endif
         system = options.target == "native" ? host : options.target == "wasm64" ? "Web" : "Linux";
         auto data = toml::parse_file(path.u8string());
-        table(&data, {"version", "project", "modules", "toolchain", "link", "references"}, "project file");
+        table(&data, {"version", "project", "modules", "toolchain", "link", "references", "include", "defines"}, "project file");
         auto version = data.get("version");
         if (!version || !version->is_integer() || version->value<int64_t>() != 1)
             fail("project file requires version = 1");
@@ -264,6 +373,20 @@ public:
                 toolchain[std::string(key.str())] = string(&value, "toolchain." + std::string(key.str()));
         }
         if (auto node = data.get("link")) link = Link(table(node, {"libraries", "library_paths"}, "link"), "link");
+        Flags flags;
+        if (auto included = data.get("include")) {
+            // Flags that several project files of one program share.
+            const auto file = root / fs::u8path(string(included, "include"));
+            if (readLog && readLog->touched) readLog->touched(file);
+            if (!fs::is_regular_file(file)) fail("included file not found: " + file.u8string());
+            auto shared = toml::parse_file(file.u8string());
+            table(&shared, {"defines"}, "included file " + file.filename().u8string());
+            flags.add(shared.get("defines"));
+        }
+        flags.add(data.get("defines"));
+        flags.check();
+        if (activeProjects.size() == 1) flags.requireProfile(options.profile); // Not for a referenced project.
+        const auto defines = flags.resolve(options.profile, options.define);
         auto node = data.get("modules");
         if (!node || !node->is_table() || node->as_table()->empty())
             fail("modules must contain at least one module table");
@@ -271,7 +394,7 @@ public:
         for (const auto& [key, value] : *node->as_table()) {
             auto id = name(std::string(key.str()), "module name");
             const auto& module = table(&value, {"sources", "depends", "enabled", "libraries", "library_paths"}, "modules." + id);
-            modules.emplace(id, Module(module, id));
+            modules.emplace(id, Module(module, id)).first->second.defines = defines;
             ownModules.insert(id);
             declarations.emplace_back(value.source().begin, id);
         }
@@ -281,6 +404,7 @@ public:
             ProjectOptions childOptions;
             childOptions.project = root / fs::u8path(reference);
             childOptions.target = options.target;
+            childOptions.profile = options.profile;
             ProjectFile child(childOptions, activeProjects);
             if (!child.entry.empty()) fail("referenced project must be a library: " + reference);
             auto rebaseLink = [&](Link& value) {

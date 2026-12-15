@@ -32,7 +32,7 @@ using duckbuild::run;
 
 using namespace duckbuild;
 struct Options : ProjectOptions {
-    std::string module, profile = "debug", compiler, clang, emcc, sysroot;
+    std::string module, compiler, clang, emcc, sysroot;
     Strings filters, excludes;
     bool list = false, compareSchedules = false, verbose = false, includeReferences = false, optDeps = false,
          onlyFailed = false, fast = false, isolate = false;
@@ -227,6 +227,7 @@ static Strings compileCommand(const Project& project, const Plan& sources, const
     Strings command{compiler};
     if (!mode.empty()) command.push_back(mode);
     if (sequential) command.push_back("--sequential");
+    Strings applied; // The flags of the dependency sources listed last.
     for (const auto& dependency : project.modules.at(id).depends) {
         if (interfaces) {
             if (auto found = interfaces->fresh.find(dependency); found != interfaces->fresh.end()) {
@@ -234,9 +235,16 @@ static Strings compileCommand(const Project& project, const Plan& sources, const
                 continue;
             }
         }
+        // Sources are read with their own project's flags, not this module's.
+        if (const auto& defines = project.modules.at(dependency).defines; defines != applied) {
+            command.push_back("--dependency-project");
+            for (const auto& define : defines) command.insert(command.end(), {"--dependency-define", define});
+            applied = defines;
+        }
         auto found = std::find_if(sources.begin(), sources.end(), [&](const auto& item) { return item.first == dependency; });
         for (const auto& source : found->second) command.insert(command.end(), {"--dependency", source.u8string()});
     }
+    for (const auto& define : project.modules.at(id).defines) command.insert(command.end(), {"--define", define});
     const auto own = std::find_if(sources.begin(), sources.end(), [&](const auto& item) { return item.first == id; });
     for (const auto& file : own->second) command.push_back(file.u8string());
     command.insert(command.end(), {"-o", ir.u8string()});
@@ -302,7 +310,7 @@ static std::string storedKey(const fs::path& path) {
 }
 
 // A module's key covers the compiler binary, its own sources' paths and text,
-// and its dependencies' keys, which cover theirs: a dependency's container
+// its project's flags, and its dependencies' keys, which cover theirs: a dependency's container
 // names change how the module's own files parse.
 using ModuleKeys = std::map<std::string, std::string>;
 
@@ -314,6 +322,7 @@ static ModuleKeys moduleKeys(const Project& project, const Plan& sources, const 
         Strings parts{"duck-interface 2", id};
         parts.insert(parts.end(), tool.begin(), tool.end());
         for (const auto& file : files) parts.insert(parts.end(), {file.u8string(), readFile(file)});
+        for (const auto& define : project.modules.at(id).defines) parts.insert(parts.end(), {"--define", define});
         for (const auto& dependency : project.modules.at(id).depends) parts.push_back(keys.at(dependency));
         keys[id] = hashOf(parts);
     }
@@ -1372,8 +1381,11 @@ static void build(const Options& options, const fs::path& bin) {
 static void help() {
     std::cout << "Build modular Duck projects (.dkp, TOML syntax)\n"
         "Usage: duck build PROJECT [--module MODULE] [--enable MODULE] [--disable MODULE]\n"
-        "                        [--profile debug|release] [--compiler PATH] [--clang PATH] [--verbose]\n"
+        "                        [--profile NAME] [--define FLAG=VALUE] [--compiler PATH] [--clang PATH] [--verbose]\n"
         "                        [--target native|linux|linux-arm64|wasm64] [--sysroot PATH] [--emcc PATH]\n"
+        "--profile is debug (the default, not optimized), release, or one the project adds with a\n"
+        "[defines.NAME] table; every profile but debug is optimized. --define sets one of the project's\n"
+        "[defines] flags for this build only and may be repeated.\n"
         "--target linux and linux-arm64 build Linux programs from any system with clang and lld. From another\n"
         "system they need a Linux sysroot (Tools/linux-sysroot.sh): --sysroot, toolchain.linux_sysroot\n"
         "(linux_arm64_sysroot) or DUCK_LINUX_SYSROOT (DUCK_LINUX_ARM64_SYSROOT). Net programs also need\n"
@@ -1449,7 +1461,7 @@ static int mainImpl(const Strings& arguments) {
             }
             auto equals = argument.find('=');
             auto key = argument.substr(0, equals);
-            if (key != "--module" && key != "--enable" && key != "--disable" && key != "--profile" && key != "--compiler" && key != "--clang" &&
+            if (key != "--module" && key != "--enable" && key != "--disable" && key != "--profile" && key != "--define" && key != "--compiler" && key != "--clang" &&
                 !(!testing && (key == "--target" || key == "--emcc" || key == "--sysroot")) &&
                 !(testing && (key == "--filter" || key == "--exclude" || key == "--samples" || key == "--jobs" ||
                               key == "--slowest" || key == "--max-ms")))
@@ -1463,6 +1475,7 @@ static int mainImpl(const Strings& arguments) {
             if (value.empty()) fail("missing value for " + key);
             if (key == "--enable") options.enable.push_back(value);
             else if (key == "--disable") options.disable.push_back(value);
+            else if (key == "--define") options.define.push_back(value);
             else if (key == "--samples" || key == "--jobs" || key == "--slowest" || key == "--max-ms") {
                 if (!std::regex_match(value, std::regex("[0-9]{1,7}")) || std::stoi(value) < 1)
                     fail(key + " requires a positive whole number");
@@ -1496,7 +1509,6 @@ static int mainImpl(const Strings& arguments) {
         if (options.list && options.compareSchedules) fail("--list and --compare-schedules cannot be combined");
         if (options.compareSchedules && (!options.excludes.empty() || options.onlyFailed || options.maxMs > 0))
             fail("--compare-schedules cannot be combined with --exclude, --failed, --fast, or --max-ms");
-        if (options.profile != "debug" && options.profile != "release") fail("profile must be debug or release");
 #ifdef _WIN32
         std::wstring executablePath(32768, L'\0');
         auto length = GetModuleFileNameW(nullptr, executablePath.data(), static_cast<DWORD>(executablePath.size()));

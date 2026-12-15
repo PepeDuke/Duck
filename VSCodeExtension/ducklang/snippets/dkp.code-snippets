@@ -35,6 +35,18 @@
             "$0"
         ]
     },
+    "Build flags": {
+        "prefix": "defines",
+        "description": "Flags for #if, and what a debug build changes",
+        "body": [
+            "[defines]",
+            "${1:CHEATS} = ${2:false}",
+            "",
+            "[defines.debug]",
+            "$1 = ${3:true}",
+            "$0"
+        ]
+    },
     "Native link settings": {
         "prefix": "link",
         "description": "Native libraries and their search paths",

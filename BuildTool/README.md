@@ -176,6 +176,58 @@ rejected. Files within a module are sorted and deduplicated; only `.dk` source
 files are accepted. Disabled modules need not have sources present, but their
 declared dependency graph must still be valid.
 
+## Build flags and profiles
+
+`[defines]` lists a project's flags, which its sources test with `#if`:
+
+```toml
+[defines]              # every flag and its default, which is also what release uses
+CHEATS = false
+DEV_CONSOLE = false
+LOG_LEVEL = 1
+
+[defines.debug]        # what debug changes
+CHEATS = true
+DEV_CONSOLE = true
+LOG_LEVEL = 3
+
+[defines.playtest]     # a profile of your own: release, but with cheats
+CHEATS = true
+```
+
+```powershell
+.\duck.cmd build Game.dkp                                  # debug
+.\duck.cmd build Game.dkp --profile release
+.\duck.cmd build Game.dkp --profile playtest
+.\duck.cmd build Game.dkp --profile release --define CHEATS=true
+```
+
+- A value is `true`, `false`, an integer or text. Every profile and `--define`
+  must keep the type of the default.
+- A profile starts from `[defines]` and changes only what it lists. `--define`,
+  which may be repeated, comes last. Neither can name a flag that `[defines]`
+  does not have, so a misspelled one is an error.
+- `[defines.<name>]` adds a profile, even when empty. Only `debug` builds with
+  `-O0`; every other profile is optimized like `release`. Each has its own
+  output folder, `<build_dir>/<profile>`.
+- Flags work only in `#if` and `#define`. A source file may not `#define` the
+  name of a flag, so it cannot override the project.
+- Flags belong to the project that lists them. A referenced project has its
+  own, resolved for the same profile; one without that profile uses its
+  defaults. `--define` reaches only the project being built.
+- Changing a flag rebuilds the modules of its project and those that depend on
+  them. `duck test` takes the same options, and `duckq` searches the code of a
+  debug build.
+
+Project files of one program can share their flags. `include` names a TOML file,
+relative to the project file, that holds only `[defines]` tables. The project
+file can add flags and profiles, but not set a value the included file sets:
+
+```toml
+version = 1
+include = "Game.flags.toml"
+```
+
 ## Separate modules and selection
 
 ```powershell
@@ -203,7 +255,8 @@ Each module produces `<module>.ll` and `<module>.o`, and a library module also
 `<module>.dki` (see below). Linking uses the selected
 object list, never a wildcard of output files. Disabled artifacts may remain
 on disk but are excluded. Outputs live under `<build_dir>/debug` or
-`<build_dir>/release`. These profiles select `-O0` and `-O2`; source-level debug
+`<build_dir>/release`, or the folder of another [profile](#build-flags-and-profiles).
+`debug` selects `-O0` and the others `-O2`; source-level debug
 information is not implemented. Temporary artifacts are published only after
 the requested compilation/link operations succeed. A failed build returns
 nonzero and preserves previous successful artifacts, which are not new results.
@@ -241,7 +294,7 @@ Distributing libraries without sources is future work.
 
 Builds are incremental. Each compiled module also publishes `<module>.stamp`,
 and the executable `<name>.stamp`, recording a key of everything the output
-was built from: the module's interface key (its sources, its dependencies'
+was built from: the module's interface key (its sources and flags, its dependencies'
 keys, and the compiler), clang, the optimization level, and whether it is the
 entry module; for the link, every object's key, the link flags, the identity
 of library files given by path, and clang. A module whose outputs and stamp

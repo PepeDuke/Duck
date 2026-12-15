@@ -25,7 +25,7 @@
       }
     },
     {
-      "match": "^\\s*(version|name|entry|build_dir|sources|depends|enabled|compiler|clang|library_paths|libraries)\\s*(=)",
+      "match": "^\\s*(version|include|name|entry|build_dir|sources|depends|enabled|compiler|clang|library_paths|libraries)\\s*(=)",
       "captures": {
         "1": {
           "name": "keyword.other.key.dkp"

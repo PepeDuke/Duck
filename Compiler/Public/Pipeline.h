@@ -41,10 +41,23 @@ struct Fragment {
 // Finds one file's container and enum declarations where collectContainerNames
 // does, so it also works on a file that does not parse.
 std::vector<Fragment> collectFragments(const std::vector<Token> &tokens);
+// A #define value. Defines are typed so #if never guesses what a word means.
+struct DefineValue {
+  enum Kind : std::uint8_t { Bool, Integer, Text } kind = Bool;
+  bool truth = false;
+  long long number = 0;
+  std::string text;
+};
+using Defines = std::map<std::string, DefineValue>;
+// Adds a define written as on duckc's command line: NAME=VALUE, with true,
+// false, an integer, or text in double quotes (taken as it is, no escapes).
+// Throws std::runtime_error when it is none of these or the name is taken.
+void addDefine(Defines &defines, const std::string &argument);
 // Resolves #define, #if, and #else over one file's tokens, before any names
 // are collected, so an inactive branch publishes nothing. A define is visible
 // from its line to the end of its file and to nothing but #if and #define.
-std::vector<Token> preprocess(std::vector<Token> tokens);
+// `given` holds those from outside the file, which it may not define again.
+std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given = {});
 // A macro is kept as syntax: its parameter types and body stay tokens until a
 // call expands them in the caller's grammar context.
 struct MacroParameter {

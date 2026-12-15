@@ -195,7 +195,8 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
 
       texts[i] = buffer;
       read[i] = true;
-      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr));
+      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
+                                 file.defines ? *file.defines : Defines());
     } catch (...) {
       failures[i] = std::current_exception();
     }
@@ -223,7 +224,8 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
       texts[i] = buffer;
       read[i] = true;
       SourceFile source{file.dependency, {}, {i, 0}, {}, {}};
-      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr));
+      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
+                                 file.defines ? *file.defines : Defines());
 
       if (options.lexed) options.lexed(i, source, texts[i]);
 

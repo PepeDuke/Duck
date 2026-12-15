@@ -102,12 +102,14 @@ void Index::refresh() {
     last = std::chrono::steady_clock::now();
     lexedFiles = parsedFiles = 0;
     std::unordered_map<std::string, Facts> stored;
+    std::unordered_map<std::string, std::string> storedDefines; // What those facts were made with.
     if (!started) {
         Store store;
         if (cache && readStore(selection.indexFile(), store)) {
             if (!Plan::load(store.plan, selection.identity(), plan)) plan = {};
             for (auto &file : store.files)
                 if (file.facts) stored.emplace(std::move(file.path), std::move(file.facts));
+            for (const auto &file : plan.files) storedDefines.emplace(file.path, file.defines);
         }
         phase("read the index");
     }
@@ -135,8 +137,12 @@ void Index::refresh() {
             if (const auto at = old.find(path); at != old.end()) next[i] = std::move(files[at->second]);
             next[i].path = path;
             if (const auto at = stored.find(path); at != stored.end()) {
-                next[i].facts = at->second;
-                next[i].key = at->second.key();
+                const auto defines = storedDefines.find(path);
+                if (defines != storedDefines.end() && defines->second == plan.files[i].defines) {
+                    next[i].facts = at->second;
+                    next[i].key = at->second.key();
+                    next[i].defines = plan.files[i].defines;
+                }
             }
         }
         files = std::move(next);
@@ -149,10 +155,11 @@ void Index::refresh() {
     std::unordered_map<std::string, size_t> missing;
     for (size_t i = 0; i < files.size(); ++i) {
         auto &file = files[i];
-        if (file.facts && file.key == keys[i]) continue;
+        if (file.facts && file.key == keys[i] && file.defines == plan.files[i].defines) continue;
         SourceFile fresh;
         fresh.path = file.path;
         fresh.key = keys[i];
+        fresh.defines = plan.files[i].defines;
         fresh.changed = true;
         file = std::move(fresh);
         missing.emplace(file.path, i);
@@ -184,7 +191,8 @@ void Index::refresh() {
 }
 
 // A build may have left facts for files the index lacks (see duckc's
-// --query-facts). They are used when they are from the same file version.
+// --query-facts). They are used when they are from the same file version, and
+// from a build with the same flags: a release one can lack whole branches.
 void Index::borrowBuildFacts(std::unordered_map<std::string, size_t> missing) {
     for (const auto &build : plan.buildFolders) {
         std::error_code error;
@@ -197,7 +205,8 @@ void Index::borrowBuildFacts(std::unordered_map<std::string, size_t> missing) {
                 if (!readStore(item.path(), store)) continue;
                 for (const auto &stored : store.files) {
                     const auto at = missing.find(stored.path);
-                    if (at == missing.end() || !stored.facts || stored.facts.key() != files[at->second].key) continue;
+                    if (at == missing.end() || !stored.facts || stored.facts.key() != files[at->second].key ||
+                        store.plan != files[at->second].defines) continue;
                     files[at->second].facts = stored.facts;
                     missing.erase(at);
                 }
@@ -208,7 +217,19 @@ void Index::borrowBuildFacts(std::unordered_map<std::string, size_t> missing) {
 
 std::unique_ptr<duck::Frontend> Index::lex(const std::vector<size_t> &batch) {
     std::vector<duck::InputFile> inputs;
-    for (const auto i : batch) inputs.push_back({files[i].path});
+    std::unordered_map<std::string, std::shared_ptr<const duck::Defines>> parsed; // Most files share one set.
+    for (const auto i : batch) {
+        inputs.push_back({files[i].path});
+        if (files[i].defines.empty()) continue;
+        auto &defines = parsed[files[i].defines];
+        if (!defines) {
+            duck::Defines values;
+            std::istringstream lines(files[i].defines);
+            for (std::string line; std::getline(lines, line);) duck::addDefine(values, line);
+            defines = std::make_shared<const duck::Defines>(std::move(values));
+        }
+        inputs.back().defines = defines;
+    }
     duck::FrontendOptions options;
     options.tolerant = true;
     options.workers = threads();

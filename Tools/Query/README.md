@@ -220,7 +220,7 @@ code shapes, signatures and outlines can't see inside it.
 ## Limits
 
 - Code is searched after preprocessing, so only the `#if` branch that the current
-  `#define`s select is seen. A function written in both branches is found once.
+  `#define`s select is seen, with the project's flags as a debug build has them. A function written in both branches is found once.
   Name and string searches are affected the same way; comment searches read the
   raw text, so they see every branch.
 - Test assertions (`T.IsTrue(...)`) can't be queried as code: the compiler replaces

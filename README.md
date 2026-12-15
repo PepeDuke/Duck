@@ -3180,6 +3180,23 @@ A `#define` holds a `bool`, integer, or string, and can be built from earlier de
 
 ```
 
+Values that depend on the build go into the project file instead. `[defines]` lists every flag with its default, and `[defines.<profile>]` what a profile changes. `--profile` picks the profile:
+
+``` toml
+[defines]              # every flag and its default, which is also what release uses
+CHEATS = false
+LOG_LEVEL = 1
+
+[defines.debug]        # what debug changes
+CHEATS = true
+LOG_LEVEL = 3
+
+[defines.playtest]     # your own profile: release, but with cheats
+CHEATS = true
+```
+
+Every file of the project can then test `#if CHEATS` without a `#define`, and may not `#define` the name again. `duck build Game.dkp --define CHEATS=true` sets a flag for one build. See [build flags and profiles](BuildTool/README.md#build-flags-and-profiles).
+
 ## Life cycle in Duck
 Common program structure in C++ is to have some kind of Start function that allocates stuff on the heap, Like loads world that run for the duration of the program's life, or if switched destroyed and re-initialized with new world. The issue is that most objects in the world need to get initialized under the world, this may be true for some that want a reference back to the world but not for all. Or if we have start and stop functionality where we add new objects to the world and want to remove them at the end of play.
 
