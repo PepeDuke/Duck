@@ -14,10 +14,14 @@ Request Request::parse(const std::vector<std::string> &words, const fs::path &wo
 
     // The shell splits an unquoted query into words; joining them with spaces
     // gives the query back, so `duckq _ :: Item() in Player` needs no quotes.
-    std::string query;
+    std::vector<std::string> query;
     auto endQuery = [&](const std::string &before) {
         if (query.empty()) throw std::runtime_error("`" + before + "` needs a query before it");
-        request.queries.push_back(std::move(query));
+        if (auto places = Place::parseAll(query, workingFolder); !places.empty()) request.places.insert(request.places.end(), places.begin(), places.end());
+        else {
+            request.queries.emplace_back();
+            for (const auto &word : query) request.queries.back() += (request.queries.back().empty() ? "" : " ") + word;
+        }
         query.clear();
     };
     std::vector<std::string> *into = nullptr; // The scopes being read, after the queries.
@@ -38,10 +42,11 @@ Request Request::parse(const std::vector<std::string> &words, const fs::path &wo
             endQuery("or");
             if (i + 1 == words.size()) throw std::runtime_error("`or` needs a query after it");
         } else if (into) into->push_back(words[i]);
-        else query += (query.empty() ? "" : " ") + words[i];
+        else query.push_back(words[i]);
     }
     if (into) endScopes();
     else endQuery("or");
+    if (request.queries.empty() && into) throw std::runtime_error("`" + opened + "` narrows a search, and there are only files before it");
 
     if (request.queries.size() == 1 && request.queries[0].rfind("list ", 0) == 0) {
         static const char *const kinds[] = {"containers", "functions", "enums", "statics", "tests", "modules", "files"};
@@ -61,8 +66,11 @@ bool Request::readsInput() const {
 }
 
 Selection Request::selection(const LoadOptions &load, const fs::path &workingFolder) const {
-    if (load.project.empty() && !places.empty()) return selectionFor(places.front());
+    std::error_code missing;
+    const bool here = load.project.empty() && !places.empty() && fs::is_regular_file(places.front().path, missing);
+    if (here && queries.empty()) return selectionFor(places.front());
     auto selection = Selection::find(load, workingFolder);
+    if (here && selection.projects.empty()) return selectionFor(places.front());
     // Outside every project, a path to search in says which one is meant.
     if (load.project.empty() && selection.projects.empty())
         for (const auto &scope : scopes) {
@@ -83,9 +91,10 @@ std::vector<Range> resolveScopes(const std::vector<std::string> &scopes, const s
             const auto piped = pipedRanges(input, workingFolder, index, unknown);
             ranges.insert(ranges.end(), piped.begin(), piped.end());
         } else if (const auto place = Place::parse(scope, workingFolder); place && place->kind != Place::Kind::File) {
-            const auto file = fileOf(*place, index);
+            const auto known = located({*place}, index).front();
+            const auto file = fileOf(known, index);
             if (file == index.files.size()) throw std::runtime_error(scope + " is not in this project");
-            ranges.push_back(rangeOf(*place, file, index));
+            ranges.push_back(rangeOf(known, file, index));
         } else {
             const auto named = scopeRanges(scope, workingFolder, index);
             ranges.insert(ranges.end(), named.begin(), named.end());

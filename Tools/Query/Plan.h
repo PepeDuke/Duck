@@ -36,7 +36,8 @@ struct PlannedFile {
     std::string module;    // The first module listing it.
     std::string ownModule; // The first one of the project itself, not of a referenced one; may be empty.
     // The flags #if sees in it, one NAME=VALUE per line: its project's, as a
-    // debug build has them. Facts made with other ones are of other code.
+    // debug build has them. Those that differ between the projects listing it
+    // are left out, as having no one value. Facts made with other ones are out of date.
     std::string defines;
 };
 struct Plan {

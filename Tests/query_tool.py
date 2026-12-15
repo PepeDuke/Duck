@@ -447,6 +447,64 @@ class Reading(unittest.TestCase):
             left = sum(map(int, re.findall(r"(\d+) left out", said)))
             self.assertEqual(len(re.findall(r"^\S+\.dk:\d+: ", text, re.M)) + left, places, query)
 
+    def test_places_come_first(self):
+        """Every place is listed apart from the code, which a reader may cut short."""
+        _, _, text, said = self.read("Lives", "or", "Mark(0)", "or", "Mark(1)")
+        listed = dict(re.findall(r"^duckq:   (\S+\.dk): (.*)$", said, re.M))
+        for path, line, what in re.findall(r"^(\S+\.dk):(\d+): (?:function|lines) (.+?)(?: \(.*)?$", text, re.M):
+            self.assertIn(what, listed[path])
+        lines = [int(n) for places in listed.values() for part in places.split("; ") for n in part.split()[0].split(",")]
+        _, marked, _, _ = self.read("--full", "Lives", "or", "Mark(0)", "or", "Mark(1)")
+        self.assertEqual(lines, marked)
+        # One place needs no list, and a long one stops and says so.
+        self.assertNotIn("duckq:   ", self.read("Mark(0)")[3])
+        said = self.read("*a*")[3]
+        self.assertLess(len(said), 2300)
+        # Many matches in one function are counted, not all numbered.
+        self.assertRegex(self.read("Step(...)")[3], r"\d+,\d+,\d+\+\d+ ")
+        # Piped on together with the code, the list adds nothing to the search.
+        code = self.read("Mark(0)", "or", "Mark(1)")
+        counts = [duckq("-c", "Step(...)", "in", "-", folder=BIG, piped=p).stdout for p in (code[2], code[3] + code[2])]
+        self.assertEqual(counts[0], counts[1])
+
+    def test_files(self):
+        """-r with a file shows its code; a file too long stops between two functions and says how to read on."""
+        _, _, text, said = self.read("Game/Player.dk")
+        source = (BIG / "Game/Player.dk").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(re.findall(r"^ +\d+ \| (.*)$", text, re.M), source)
+        self.assertEqual(said, "")
+        path, many = "Game/Many.dk", (BIG / "Game/Many.dk").read_text(encoding="utf-8").splitlines()
+        shown, _, text, said = self.read("Many.dk")
+        self.assertEqual(shown, list(range(1, len(shown) + 1)))
+        self.assertLess(len(text), 25000)
+        stops, count, after = map(int, re.search(rf"{path} stops at line (\d+) of (\d+); read on with {path}:(\d+)-", said).groups())
+        self.assertEqual((stops, count, after), (len(shown), len(many), len(shown) + 1))
+        rest = duckq("-r", f"{path}:{after}-", folder=BIG).stdout
+        self.assertEqual([int(n) for n in re.findall(r"^ +(\d+) \| ", rest, re.M)], list(range(after, len(many) + 1)))
+        self.assertEqual(self.read("--full", "Many.dk")[0], list(range(1, len(many) + 1)))
+
+    def test_files_and_searches(self):
+        # A match in the file is marked there, and not shown again.
+        shown, marked, text, said = self.read("Player.dk", "or", "Update", "or", "Mark(1)")
+        at = [h["line"] for h in json.loads(duckq("--json", "Update", "in", "Player.dk", folder=BIG).stdout)]
+        self.assertEqual(text.count("Game/Player.dk:"), 1)
+        self.assertEqual(marked[:len(at)], at)
+        self.assertRegex(text, r"Game/(Huge|Many)\.dk:\d+: function")
+        # The matches keep their room next to a file that takes all of it, also inside it.
+        for args in (["Many.dk", "or", "Mark(0)"], ["Mark(0)", "or", "Many.dk"], ["Many.dk", "or", "Often(...)", "in", "Many.dk"]):
+            shown, marked, text, said = self.read(*args)
+            self.assertEqual(len(marked), 30 if "Often(...)" in args else 2, args)
+            self.assertIn("stops at line", said)
+            self.assertLess(len(text), 25000)
+        # Lines asked for by number always show, with matches in them marked.
+        shown, marked, _, _ = self.read("Huge.dk:1-400", "or", "Mark(0)")
+        self.assertEqual((shown[:400], len(marked)), (list(range(1, 401)), 2))
+        # Without -r, a file is its outline.
+        both = duckq("Player.dk", "or", "Mark(0)", folder=BIG).stdout
+        self.assertEqual(both, duckq("Player.dk", folder=BIG).stdout + duckq("Mark(0)", folder=BIG).stdout)
+        hits = json.loads(duckq("--json", "Player.dk", "or", "Mark(0)", folder=BIG).stdout)
+        self.assertEqual(len(hits), both.count("\n"))
+
     def test_between_functions(self):
         """A match outside every function shows what is around it, once."""
         shown, marked, text, said = self.read("Lives", "or", "Rooms", "in", "Limits")
@@ -552,7 +610,13 @@ class Upkeep(unittest.TestCase):
             "#else\n{\nFlagged #{\nint Without() { return 1 }\n}\n}\n", encoding="utf-8")
 
         def found():
-            return [name for name in ("WithCheats", "Without") if duckq(name + "()", folder=self.folder).returncode == 0]
+            """Those this project compiles; the other one is marked."""
+            names = []
+            for name in ("WithCheats", "Without"):
+                hit, = json.loads(duckq("--json", name + "()", folder=self.folder).stdout)
+                self.assertEqual(hit.get("condition"), None if hit.get("compiled", True) else {"WithCheats": "#if CHEATS", "Without": "#else of #if CHEATS"}[name])
+                names += [name] if hit.get("compiled", True) else []
+            return names
         project.write_text(plain + "[defines]\nCHEATS = false\n[defines.debug]\nCHEATS = true\n", encoding="utf-8")
         self.assertEqual(found(), ["WithCheats"])
         # The source file is unchanged, but its facts are not.
@@ -565,6 +629,87 @@ class Upkeep(unittest.TestCase):
         self.assertEqual(found(), ["WithCheats"])
         shared.write_text("[defines]\nCHEATS = false\n", encoding="utf-8")
         self.assertEqual(found(), ["Without"])
+
+    def test_every_branch_is_searched(self):
+        (self.folder / "Core/Flagged.dk").write_text("""#if FAST
+{
+    Engine
+    {
+        int Speed
+        Go() { Start(1) }
+        #if TURBO && !FAST
+        {
+            Boost() { Start(2) }
+        }
+        #else
+        {
+            Boost() { Start(3) }
+        }
+    }
+}
+#else
+{
+    Engine
+    {
+        int Speed
+        Go() { Start(4) }
+    }
+}
+Start(int n)
+{
+    #if FAST
+    {
+        int loud = n
+    }
+    #else
+    {
+        int loud = 0
+    }
+    Print(loud)
+}
+""", encoding="utf-8")
+        project = self.folder / "Query.dkp"
+        plain = project.read_text(encoding="utf-8")
+
+        def lines(*args):
+            """Line to what it is marked with, the same with and without an index."""
+            shown = duckq(*args, folder=self.folder)
+            self.assertNotIn("does not parse", shown.stderr.replace("Broken.dk:4:1: does not parse", ""))
+            self.assertEqual(shown.stdout, duckq("--no-cache", *args, folder=self.folder).stdout)
+            return {int(n): mark for n, mark in re.findall(r"^Core/Flagged\.dk:(\d+):.*?(?:  ?\((#[^()]*)\))?$", shown.stdout, re.M)}
+
+        # Without a value for the flags, with FAST off, and with both known.
+        for defines, first, other in (("", "#if FAST", "#else of #if FAST"), ("FAST = false\n", "#if FAST, off", ""),
+                                      ("FAST = true\nTURBO = true\n", "", "#else of #if FAST, off")):
+            project.write_text(plain + ("[defines]\n" + defines if defines else ""), encoding="utf-8")
+            calls = lines("Start(...)")
+            self.assertEqual(list(calls), [6, 9, 13, 22])
+            self.assertEqual((calls[6], calls[22]), (first, other))
+            self.assertEqual(lines("int Speed"), {5: first, 21: other})
+            self.assertEqual(lines("int loud = _"), {29: first, 33: other})
+            self.assertEqual(lines("Start()"), {25: ""})
+            self.assertEqual(lines("FAST"), {1: "", 7: first, 27: ""})
+            self.assertEqual(list(lines("Flagged.dk")), [3, 5, 6, 9, 13, 19, 21, 22, 25])
+        self.assertEqual(lines("Boost()"), {9: "#if TURBO && !FAST, off", 13: ""})
+
+        # Projects that disagree on a flag: it is neither on nor off.
+        (self.folder / "Other.dkp").write_text(plain + "[defines]\nFAST = false\nTURBO = true\n", encoding="utf-8")
+        self.assertEqual(lines("int Speed"), {5: "#if FAST", 21: "#else of #if FAST"})
+
+    def test_files_by_name(self):
+        (self.folder / "Core/Deep").mkdir()
+        (self.folder / "Core/Deep/Player.dk").write_text("Diver\n{\n    int Depth\n}\n", encoding="utf-8")
+        both = duckq("Player.dk", folder=self.folder).stdout
+        self.assertIn("Core/Deep/Player.dk:1:", both)
+        self.assertIn("Game/Player.dk:", both)
+        self.assertNotIn("PlayerMore", both)
+        self.assertEqual(duckq("Deep/Player.dk:3", folder=self.folder).returncode, 0)
+        result = duckq("Player.dk:3", folder=self.folder)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("\n  Core/Deep/Player.dk:3\n  Game/Player.dk:3\n", result.stderr)
+        self.assertEqual([h for h, in [(h["file"],) for h in json.loads(duckq("--json", "Depth", "in", "Player.dk", folder=self.folder).stdout)]], ["Core/Deep/Player.dk"])
+        self.assertIn("no file Nobody.dk", duckq("Nobody.dk", folder=self.folder).stderr)
+        self.assertIn("only files before it", duckq("Player.dk", "in", "Core", folder=self.folder).stderr)
 
     def test_container_elsewhere_changes_a_parse(self):
         """Facts of an unchanged file are dropped when a name it uses gets a new meaning."""

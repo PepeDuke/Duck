@@ -386,7 +386,9 @@ public:
 
     if (item.path.empty()) return;
 
-    item.facts = duckq::lexicalFacts(item.key, text, source.tokens, source.comments, "");
+    if (duckq::mayBranch(text)) return; // duckq wants the code of every branch, and only one is here.
+
+    item.facts = duckq::lexicalFacts(item.key, text, source.tokens, source.comments, {}, "");
     item.text = text;
   }
   void parsed(const duck::Inputs &inputs, const std::vector<duck::ParsedSource> &results) {
@@ -400,7 +402,7 @@ public:
       auto &item = items[source.order.first];
 
       if (item.facts)
-        item.facts = duckq::parsedFacts(item.facts, item.text, &results[s].unit, "", environment.seenBy(item.facts.nameHashes));
+        item.facts = duckq::parsedFacts(item.facts, item.text, {&results[s].unit}, "", environment.seenBy(item.facts.nameHashes));
     }
   }
   // A module without facts still compiles, so a failure is not reported.

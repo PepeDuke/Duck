@@ -191,8 +191,8 @@ void Index::refresh() {
 }
 
 // A build may have left facts for files the index lacks (see duckc's
-// --query-facts). They are used when they are from the same file version, and
-// from a build with the same flags: a release one can lack whole branches.
+// --query-facts). They are used when they are from the same file version. The
+// flags of the build don't matter: it leaves out every file that tests one.
 void Index::borrowBuildFacts(std::unordered_map<std::string, size_t> missing) {
     for (const auto &build : plan.buildFolders) {
         std::error_code error;
@@ -205,8 +205,7 @@ void Index::borrowBuildFacts(std::unordered_map<std::string, size_t> missing) {
                 if (!readStore(item.path(), store)) continue;
                 for (const auto &stored : store.files) {
                     const auto at = missing.find(stored.path);
-                    if (at == missing.end() || !stored.facts || stored.facts.key() != files[at->second].key ||
-                        store.plan != files[at->second].defines) continue;
+                    if (at == missing.end() || !stored.facts || stored.facts.key() != files[at->second].key) continue;
                     files[at->second].facts = stored.facts;
                     missing.erase(at);
                 }
@@ -238,7 +237,7 @@ std::unique_ptr<duck::Frontend> Index::lex(const std::vector<size_t> &batch) {
     options.lexed = [this, &batch](size_t k, const duck::SourceFile &source, const std::string &text) {
         auto &file = files[batch[k]];
         if (file.facts) return;
-        file.facts = lexicalFacts(file.key, text, source.tokens, source.comments, "");
+        file.facts = lexicalFacts(file.key, text, source.tokens, source.comments, source.branches, "");
     };
     auto front = std::make_unique<duck::Frontend>(std::move(inputs), fs::path(), std::move(options));
     duck::SourceTexts texts;
@@ -254,7 +253,7 @@ std::unique_ptr<duck::Frontend> Index::lex(const std::vector<size_t> &batch) {
             // declares clashes with another file.
             if (source.tokens.empty()) {
                 if (!file.facts.has(LexFailed)) {
-                    file.facts = lexicalFacts(file.key, text, source.tokens, source.comments, message(front->failure(k)));
+                    file.facts = lexicalFacts(file.key, text, source.tokens, source.comments, source.branches, message(front->failure(k)));
                     file.changed = true;
                 }
             } else file.collectError = message(front->failure(k));
@@ -315,7 +314,7 @@ bool Index::mayMatch(size_t index, const Filter &filter, bool ignoreCase) {
         }
         if (!found) return false;
     }
-    if (!filter.kinds.empty() && parsedFactsHold(file) && !facts.has(ParseFailed))
+    if (!filter.kinds.empty() && parsedFactsHold(file) && !facts.has(ParseFailed) && !facts.has(ParsedPartly))
         for (const auto &kinds : filter.kinds)
             if (!(facts.statementKinds() & kinds.statements) && !(facts.expressionKinds() & kinds.expressions)) return false;
     return true;
@@ -330,7 +329,7 @@ void Index::need(const std::vector<size_t> &wanted, Level level) {
         auto &file = files[i];
         if (file.facts.has(LexFailed)) continue;
         const bool held = parsedFactsHold(file);
-        const bool tree = file.unit && file.unitEnvironment == environment.seenBy(file.facts.nameHashes);
+        const bool tree = !file.units.empty() && file.unitEnvironment == environment.seenBy(file.facts.nameHashes);
         const bool parse = !held || (level == Level::Tree && !tree && !file.facts.has(ParseFailed));
         if (!parse && (level != Level::Tokens || !file.tokens.empty())) continue;
         if (file.loaded != SIZE_MAX) ready.push_back({i, file.loaded, parse});
@@ -350,19 +349,31 @@ void Index::need(const std::vector<size_t> &wanted, Level level) {
         duck::parallelFor(items.size(), [&](size_t k) {
             const auto &item = items[k];
             auto &file = files[item.file];
-            if (level == Level::Tokens) file.tokens = std::move(front.inputs.sources[item.place].tokens);
+            if (level == Level::Tokens) {
+                auto &source = front.inputs.sources[item.place];
+                file.tokens.clear();
+                file.tokens.push_back(std::move(source.tokens));
+                for (auto &other : source.branches.others) file.tokens.push_back(std::move(other));
+                if (!source.branches.directives.empty()) file.tokens.push_back(std::move(source.branches.directives));
+            }
             if (level == Level::Tokens || chosen[item.place]) file.loaded = SIZE_MAX; // The loader's tokens are gone.
             if (!item.parse) return;
             const auto seen = environment.seenBy(file.facts.nameHashes);
             auto error = file.collectError;
-            if (error.empty() && parsed[item.place].failure) error = message(parsed[item.place].failure);
-            file.unit.reset();
-            if (error.empty()) {
-                file.unit = std::make_unique<duck::Program>(std::move(parsed[item.place].unit));
+            file.units.clear();
+            if (auto &own = parsed[item.place]; error.empty()) {
+                if (own.failure) error = message(own.failure);
+                else {
+                    if (own.othersFailure) error = message(own.othersFailure);
+                    file.units.push_back(std::move(own.unit));
+                }
+                for (auto &other : own.others) file.units.push_back(std::move(other));
                 file.unitEnvironment = seen;
             }
             if (file.held == SourceFile::Held::Yes) return;
-            file.facts = parsedFacts(file.facts, file.text, file.unit.get(), error, seen);
+            std::vector<const duck::Program *> units;
+            for (const auto &unit : file.units) units.push_back(&unit);
+            file.facts = parsedFacts(file.facts, file.text, units, error, seen);
             file.held = SourceFile::Held::Yes;
             file.changed = true;
         });
@@ -432,11 +443,11 @@ void Index::trim() {
     size_t total = 0;
     for (auto &file : files) {
         file.loaded = SIZE_MAX;
-        if (file.unit || !file.tokens.empty()) total += file.text.size();
+        if (!file.units.empty() || !file.tokens.empty()) total += file.text.size();
     }
     if (total <= KeptText) return;
     for (auto &file : files) {
-        file.unit.reset();
+        file.units.clear();
         file.tokens = {};
         file.text = {};
         file.lineStarts = {};

@@ -20,6 +20,7 @@ struct Hit {
     bool partial = false, outline = false;
     struct Part { int line, endLine; };
     std::vector<Part> parts{};
+    bool asked = false; // Asked for by its place, so its long lines are never cut.
 };
 struct SearchOptions {
     bool ignoreCase = false;
@@ -41,6 +42,9 @@ struct Found {
 Found search(const Query &query, Index &index, const SearchOptions &options);
 // A path as someone wrote it, from a folder. Takes /c/Epic as Git Bash writes it.
 fs::path writtenPath(const std::string &written, const fs::path &workingFolder);
+// The files a name without all of its folders means: Frame.dk, or Vulkan/Frame.dk.
+// Searched ones, or else those of referenced projects.
+std::vector<size_t> filesNamed(const std::string &written, const Index &index);
 // Adds what another query found, each place once, in file and line order.
 void merge(Found &into, Found more);
 // Drops hits that the options' scopes leave out.

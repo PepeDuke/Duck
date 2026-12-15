@@ -271,8 +271,6 @@ struct Searcher {
     void code(const Query &query, const std::vector<size_t> &files) {
         std::vector<std::vector<Hit>> found(files.size());
         duck::parallelFor(files.size(), [&](size_t k) {
-            const auto *unit = index.files[files[k]].unit.get();
-            if (!unit) return;
             auto hit = [&](const Token &token) {
                 const auto &t = written(token);
                 const auto file = fileOf.find(t.source);
@@ -293,15 +291,15 @@ struct Searcher {
                         if (stmtsFit(*query.statements, list, true, start)) hit(list[start]->token);
                 };
             }
-            walk.unit(*unit);
+            for (const auto &unit : index.files[files[k]].units) walk.unit(unit);
         });
         for (auto &own : found) hits.insert(hits.end(), std::make_move_iterator(own.begin()), std::make_move_iterator(own.end()));
     }
 
     void declarations(const Query &query, const std::vector<size_t> &files) {
-        for (const auto i : files) {
-            const auto *unit = index.files[i].unit.get();
-            if (!unit) continue;
+        for (const auto i : files)
+        for (const auto &parsed : index.files[i].units) {
+            const auto *unit = &parsed;
             if (query.signature) {
                 auto add = [&](const duck::Function &f) {
                     if (signatureFits(*query.signature, f))
@@ -431,7 +429,7 @@ struct Searcher {
             std::set<int> headers; // Lines that declare a container or enum of that name.
             for (const auto &fragment : facts.fragments)
                 if (fits(facts.text(fragment.name))) headers.insert(fragment.isEnum ? -fragment.line : fragment.line);
-            const auto &tokens = index.files[i].tokens;
+            for (const auto &tokens : index.files[i].tokens)
             for (size_t k = 0; k < tokens.size(); ++k) {
                 bool here = true;
                 for (size_t part = 0; part < parts.size() && here; ++part) {
@@ -576,7 +574,7 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
     if (query.kind == QueryKind::Code) found.withoutReceiver = searcher.withoutReceiver(query, codeFiles);
     for (size_t i = 0; i < index.files.size(); ++i) {
         found.candidates += size_t(searcher.looked[i]);
-        if (searcher.looked[i] && (index.files[i].facts.flags() & (LexFailed | ParseFailed))) found.unparsed.push_back(i);
+        if (searcher.looked[i] && (index.files[i].facts.flags() & (LexFailed | ParseFailed | ParsedPartly))) found.unparsed.push_back(i);
     }
     found.hits = std::move(searcher.hits);
     return found;
@@ -602,6 +600,19 @@ std::string pathKey(const fs::path &path) {
     return name;
 }
 } // namespace
+
+std::vector<size_t> filesNamed(const std::string &written, const Index &index) {
+    const auto name = fs::u8path(written);
+    const auto key = pathKey(name);
+    std::vector<size_t> own, others;
+    if (name.has_root_path() || key.compare(0, 2, "..") == 0) return own;
+    for (size_t i = 0; i < index.files.size(); ++i) {
+        const auto path = pathKey(fs::u8path(index.files[i].path));
+        if (path.size() > key.size() && path[path.size() - key.size() - 1] == '/' && path.compare(path.size() - key.size(), key.size(), key) == 0)
+            (index.files[i].searched ? own : others).push_back(i);
+    }
+    return own.empty() ? others : own;
+}
 
 std::vector<Range> scopeRanges(const std::string &scope, const fs::path &workingFolder, Index &index) {
     std::vector<Range> ranges;
@@ -629,6 +640,8 @@ std::vector<Range> scopeRanges(const std::string &scope, const fs::path &working
     };
     if (path) {
         under();
+        if (ranges.empty() && scope.size() > 3 && scope.compare(scope.size() - 3, 3, ".dk") == 0)
+            for (const auto i : filesNamed(scope, index)) ranges.push_back({i, 1, LastLine});
         if (ranges.empty()) throw std::runtime_error("no source files under " + scope);
         return ranges;
     }

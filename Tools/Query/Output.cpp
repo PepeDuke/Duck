@@ -21,6 +21,14 @@ std::string number(int value, int width) {
     return std::string(size_t(std::max(0, width - int(text.size()))), ' ') + text;
 }
 
+// " (#if MCP, off)" for code that this project, or some of it, does not compile.
+std::string condition(const Hit &h, const Index &index) {
+    const auto &facts = index.files[h.file].facts;
+    const auto *branch = facts.branchAt(h.line, h.column);
+    if (!branch) return {};
+    return " (" + std::string(facts.text(branch->condition)) + (branch->state == duck::Branch::Off ? ", off)" : ")");
+}
+
 constexpr size_t LongLine = 240;
 
 // At most LongLine bytes of a line around a column, with … where some are missing.
@@ -40,6 +48,7 @@ void printCode(std::ostream &out, const Hit &h, Index &index, const OutputOption
     out << index.files[h.file].display << ':' << h.line << ": " << kindWord(h.kind);
     if (!h.name.empty()) out << ' ' << h.name;
     if (!h.note.empty()) out << ' ' << h.note;
+    out << condition(h, index);
     // All of its lines, so that `in -` covers them too. It comes last.
     if (h.partial) out << " (" << h.firstLine << '-' << h.endLine << ')';
     out << '\n';
@@ -55,7 +64,7 @@ void printCode(std::ostream &out, const Hit &h, Index &index, const OutputOption
             while (mark != h.marked.end() && mark->line < line) ++mark;
             const bool marked = mark != h.marked.end() && mark->line == line;
             auto text = index.lineText(h.file, line);
-            if (options.cutCode) text = cut(text, marked ? mark->column : 1);
+            if (options.cutCode && !h.asked) text = cut(text, marked ? mark->column : 1);
             out << (marked ? "> " : "  ") << number(line, width) << " | " << text << '\n';
             if ((written += text.size() + size_t(width) + 6) > enough) return;
         }
@@ -71,6 +80,10 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
         out << (i ? ",\n " : "\n ") << "{\"kind\": " << jsonString(kindWord(h.kind));
         if (!h.name.empty()) out << ", \"name\": " << jsonString(h.name);
         if (!h.note.empty()) out << ", \"note\": " << jsonString(h.note);
+        if (const auto *branch = file.facts.branchAt(h.line, h.column)) {
+            out << ", \"condition\": " << jsonString(std::string(file.facts.text(branch->condition)));
+            if (branch->state == duck::Branch::Off) out << ", \"compiled\": false";
+        }
         out << ", \"module\": " << jsonString(file.module) << ", \"file\": " << jsonString(file.display)
             << ", \"line\": " << h.line << ", \"column\": " << h.column << ", \"endLine\": " << h.endLine
             << ", \"text\": " << jsonString(trimmed(index.lineText(h.file, h.line)));
@@ -132,7 +145,8 @@ void print(std::ostream &out, const std::vector<Hit> &hits, Index &index, const 
         if (declaration(h.kind)) text += std::string(kindWord(h.kind)) + "  ";
         const auto whole = index.lineText(h.file, h.line);
         const auto code = trimmed(whole);
-        return text + (options.cutLines ? cut(code, h.column - int(whole.size() - code.size())) : code);
+        const auto mark = condition(h, index);
+        return text + (options.cutLines ? cut(code, h.column - int(whole.size() - code.size())) : code) + (mark.empty() ? "" : " " + mark);
     };
     for (size_t i = 0; i < hits.size();) {
         const auto &h = hits[i];

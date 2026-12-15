@@ -2296,6 +2296,8 @@ or sign/zero extend exactly as at runtime.
 and before name collection. It removes `#define`, evaluates `#if`, and copies
 only the active branch, without its braces. An inactive branch is skipped by
 brace matching alone, so it publishes no names and need not be valid Duck.
+duckq, which searches code that is not compiled too, asks for the file again with
+other branches taken until each was (`Branches` in `Pipeline.h`); duckc never does.
 
 Defines are file-scoped: a file's own never reach another, so the result does
 not depend on the order of input files. `--define NAME=VALUE` gives one to all

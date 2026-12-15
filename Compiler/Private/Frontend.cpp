@@ -50,7 +50,7 @@ void addInterface(Inputs &inputs, const std::string &text, const std::string &pa
     stampSource(file.tokens, registerSource(file.source));
     collectContainerNames(file.tokens, inputs.containerNames);
     collectMacros(file.tokens, inputs.macros);
-    inputs.sources.push_back({true, std::move(file.tokens), {}, {}, {}});
+    inputs.sources.push_back({true, std::move(file.tokens), {}, {}, {}, {}});
   }
 }
 
@@ -108,6 +108,8 @@ void Frontend::lexAll(SourceTexts &sourceTexts) {
       try {
         collectContainerNames(inputs.sources[i].tokens, inputs.containerNames);
         collectMacros(inputs.sources[i].tokens, inputs.macros);
+
+        for (const auto &other : inputs.sources[i].branches.others) collectContainerNames(other, inputs.containerNames);
       } catch (...) {
         failures[i] = std::current_exception();
       }
@@ -186,7 +188,7 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
   std::vector<SourceFile> lexed;
 
   if (options.tolerant) {
-    SourceFile source{file.dependency, {}, {i, 0}, {}, {}};
+    SourceFile source{file.dependency, {}, {i, 0}, {}, {}, {}};
 
     try {
       readSource(buffer, file.path, outputPath);
@@ -196,7 +198,7 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
       texts[i] = buffer;
       read[i] = true;
       source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
-                                 file.defines ? *file.defines : Defines());
+                                 file.defines ? *file.defines : Defines(), source.branches);
     } catch (...) {
       failures[i] = std::current_exception();
     }
@@ -218,12 +220,12 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
       size_t index = 0;
 
       for (auto &part : readInterface(buffer, file.path, key))
-        lexed.push_back({true, std::move(part.tokens), {i, index++}, std::move(part.source), {}});
+        lexed.push_back({true, std::move(part.tokens), {i, index++}, std::move(part.source), {}, {}});
     } else {
       readSource(buffer, file.path, outputPath);
       texts[i] = buffer;
       read[i] = true;
-      SourceFile source{file.dependency, {}, {i, 0}, {}, {}};
+      SourceFile source{file.dependency, {}, {i, 0}, {}, {}, {}};
       source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
                                  file.defines ? *file.defines : Defines());
 
@@ -255,6 +257,15 @@ void Frontend::parse(SourceFile &source, ParsedSource &result) {
     }
   } catch (...) {
     result.failure = std::current_exception();
+  }
+
+  for (auto &other : source.branches.others) {
+    try {
+      result.others.push_back(keepTokens ? duck::parse(other, inputs.containerNames, inputs.macros)
+                                         : duck::parse(std::move(other), inputs.containerNames, inputs.macros));
+    } catch (...) {
+      if (!result.othersFailure) result.othersFailure = std::current_exception();
+    }
   }
 }
 } // namespace duck

@@ -30,12 +30,16 @@ struct SourceFile {
   // stamped onto the tokens once the workers stop.
   std::string unregistered;
   std::vector<Comment> comments; // When FrontendOptions::lexed asks for them.
+  Branches branches;             // Of its #if, when tolerant.
 };
 
 struct ParsedSource {
   Program unit;
   std::vector<Token> interface; // What importers read, when writing an interface file.
   std::exception_ptr failure;
+  // Of SourceFile::branches.others: those that parse, and why one does not.
+  std::vector<Program> others;
+  std::exception_ptr othersFailure;
 };
 
 struct Inputs {
@@ -55,7 +59,7 @@ struct FrontendOptions {
   // For tools that read code which may not compile. A file that fails keeps
   // its failure and the others still load; each input is exactly one source,
   // in order, with no tokens when it could not be lexed. A byte order mark is
-  // skipped.
+  // skipped. The code of every #if branch is loaded, also of those not taken.
   bool tolerant = false;
   // Threads that read, lex and parse.
   size_t workers = 4;

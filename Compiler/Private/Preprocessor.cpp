@@ -1,5 +1,6 @@
 #include "Literals.h"
 #include "Pipeline.h"
+#include <array>
 #include <charconv>
 #include <limits>
 #include <stdexcept>
@@ -23,6 +24,18 @@ class Preprocessor {
   };
   std::map<std::string, Definition> defines;
   const Defines &given; // From outside the file: --define, or the project's [defines].
+  // For all branches: which were taken by this pass or an earlier one, with
+  // everything inside them, by the position of their #if.
+public:
+  struct Coverage {
+    Branches &found;
+    bool first = true;
+    std::map<size_t, std::array<bool, 2>> done; // #if, #else.
+    std::set<size_t> defines;
+  };
+
+private:
+  Coverage *all;
 
   bool punct(size_t k, Tok kind) const { return k < in.size() && !in[k].string && in[k].text == kind; }
   bool directive(size_t k, Tok word) const { return punct(k, Tok::Hash) && punct(k + 1, word); }
@@ -255,20 +268,59 @@ class Preprocessor {
     defines[in[nameAt].text] = {in[nameAt], std::move(value)};
     return last - 1;
   }
+  std::string written(size_t first, size_t last) const {
+    std::string text;
+
+    for (size_t k = first; k < last; ++k) {
+      const bool tight = k == first || punct(k - 1, Tok::Bang) || punct(k - 1, Tok::LeftParen) || punct(k, Tok::RightParen);
+      text += (tight ? "" : " ") + (in[k].string ? "\"" + in[k].text.str() + "\"" : in[k].text.str());
+    }
+
+    return text;
+  }
+  void keepDirective(size_t first, size_t last) {
+    all->found.directives.insert(all->found.directives.end(), in.begin() + long(first), in.begin() + long(last));
+  }
+  Branch::State state(size_t first, size_t last, const Token &keyword) {
+    try {
+      const auto value = evaluate(first, last, keyword);
+      return value.kind != Constant::Bool ? Branch::Unknown : value.truth ? Branch::On : Branch::Off;
+    } catch (const std::exception &) {
+      return Branch::Unknown;
+    }
+  }
+  // The branch this pass takes: the active one first, then one with code no
+  // pass has seen.
+  bool takesElse(size_t k, Branch::State condition) const {
+    const bool active = condition == Branch::Off;
+
+    if (all->first) return active;
+
+    const auto &done = all->done.at(k);
+    return done[active] && !done[!active] ? !active : active;
+  }
+
   // Only the active branch is copied, with its braces removed, so its
   // declarations land in the surrounding scope. An inactive branch must only
   // balance its braces; nothing inside it is read.
-  size_t conditional(size_t k) {
+  size_t conditional(size_t k, bool &complete) {
     requireLineStart(k);
     const auto &keyword = in[k + 1];
     size_t last = k + 2;
 
     while (last < in.size() && !punct(last, Tok::Newline) && !punct(last, Tok::LeftBrace) && !punct(last, Tok::Eof)) ++last;
 
-    const auto condition = evaluate(k + 2, last, keyword);
+    Branch::State condition;
 
-    if (condition.kind != Constant::Bool)
-      fail(keyword, std::string("#if requires a bool condition, got ") + kindName(condition.kind));
+    if (all) condition = state(k + 2, last, keyword);
+    else {
+      const auto value = evaluate(k + 2, last, keyword);
+
+      if (value.kind != Constant::Bool)
+        fail(keyword, std::string("#if requires a bool condition, got ") + kindName(value.kind));
+
+      condition = value.truth ? Branch::On : Branch::Off;
+    }
 
     const size_t open = skipLines(last);
 
@@ -276,21 +328,40 @@ class Preprocessor {
 
     const size_t close = closing(open, "#if");
 
-    if (condition.truth) run(open + 1, close);
-
-    size_t finish = close;
+    size_t finish = close, elseOpen = 0;
     const size_t elseAt = skipLines(close + 1);
 
     if (directive(elseAt, Tok::Else)) {
-      const size_t elseOpen = skipLines(elseAt + 2);
+      elseOpen = skipLines(elseAt + 2);
 
       if (!punct(elseOpen, Tok::LeftBrace)) fail(in[elseAt + 1], "#else requires a { ... } block");
 
-      const size_t elseClose = closing(elseOpen, "#else");
+      finish = closing(elseOpen, "#else");
+    }
 
-      if (!condition.truth) run(elseOpen + 1, elseClose);
+    if (all && all->done.emplace(k, std::array<bool, 2>{false, !elseOpen}).second) {
+      const auto text = "#if " + written(k + 2, last);
+      auto region = [&](size_t from, size_t to, std::string name, Branch::State state) {
+        all->found.regions.push_back({in[from].line, in[from].column, in[to].line, in[to].column, std::move(name), state});
+      };
+      keepDirective(k + 2, last);
+      region(open, close, text, condition);
 
-      finish = elseClose;
+      if (elseOpen)
+        region(elseOpen, finish, "#else of " + text,
+               condition == Branch::On ? Branch::Off : condition == Branch::Off ? Branch::On : Branch::Unknown);
+    }
+
+    const bool otherwise = all ? takesElse(k, condition) : condition == Branch::Off;
+    bool whole = true;
+
+    if (!otherwise) whole = run(open + 1, close);
+    else if (elseOpen) whole = run(elseOpen + 1, finish);
+
+    if (all) {
+      auto &done = all->done.at(k);
+      done[otherwise] = done[otherwise] || whole;
+      complete = complete && done[0] && done[1];
     }
 
     if (!punct(finish + 1, Tok::Newline) && !punct(finish + 1, Tok::RightBrace) && !punct(finish + 1, Tok::Eof))
@@ -298,13 +369,32 @@ class Preprocessor {
 
     return finish;
   }
-  void run(size_t first, size_t last) {
+  // Whether every branch in it has been taken by now; only known for all branches.
+  bool run(size_t first, size_t last) {
+    bool complete = true;
+
     for (size_t k = first; k < last; ++k) {
-      if (directive(k, Tok::Define)) k = define(k);
-      else if (directive(k, Tok::If)) k = conditional(k);
+      if (directive(k, Tok::Define)) k = all ? tolerantDefine(k) : define(k);
+      else if (directive(k, Tok::If)) k = conditional(k, complete);
       else if (directive(k, Tok::Else)) fail(in[k + 1], "#else without a matching #if");
       else keep(k);
     }
+
+    return complete;
+  }
+  size_t tolerantDefine(size_t k) {
+    size_t last = k + 2;
+
+    while (last < in.size() && !punct(last, Tok::Newline) && !punct(last, Tok::Eof)) ++last;
+
+    if (all->defines.insert(k).second) keepDirective(k + 2, last);
+
+    try {
+      define(k);
+    } catch (const std::exception &) {
+    }
+
+    return last - 1;
   }
 
   // A write lands at or behind k, never past it, so every token still to be
@@ -317,16 +407,40 @@ class Preprocessor {
   }
 
 public:
-  Preprocessor(std::vector<Token> &tokens, const Defines &given) : in(tokens), given(given) {}
-  void run() {
-    run(0, in.size());
+  Preprocessor(std::vector<Token> &tokens, const Defines &given, Coverage *all = nullptr) : in(tokens), given(given), all(all) {}
+  bool run() {
+    const bool complete = run(0, in.size());
     in.erase(in.begin() + long(kept), in.end());
+    return complete;
   }
 };
 } // namespace
 
 std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given) {
   Preprocessor(tokens, given).run();
+  return tokens;
+}
+
+std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given, Branches &all) {
+  Preprocessor::Coverage coverage{all};
+  bool directives = false;
+
+  for (size_t k = 0; k + 1 < tokens.size() && !directives; ++k)
+    directives = !tokens[k].string && tokens[k].text == Tok::Hash && !tokens[k + 1].string && tokens[k + 1].text == Tok::If;
+
+  // Most files have no #if, and need no copy.
+  const auto original = directives ? tokens : std::vector<Token>();
+
+  if (Preprocessor(tokens, given, &coverage).run()) return tokens;
+
+  coverage.first = false;
+
+  for (bool complete = false; !complete;) {
+    auto other = original;
+    complete = Preprocessor(other, given, &coverage).run();
+    all.others.push_back(std::move(other));
+  }
+
   return tokens;
 }
 

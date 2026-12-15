@@ -1,6 +1,8 @@
 #include "Facts.h"
 #include "FrontendId.h"
 #include <algorithm>
+#include <set>
+#include <tuple>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -13,7 +15,7 @@ namespace duckq {
 using duck::Tok;
 using duck::Token;
 
-static_assert(sizeof(FragmentFact) == 32 && sizeof(BlockFact) == 12 && sizeof(TextFact) == 16 && sizeof(DeclarationFact) == 36,
+static_assert(sizeof(FragmentFact) == 32 && sizeof(BlockFact) == 12 && sizeof(TextFact) == 16 && sizeof(DeclarationFact) == 32 && sizeof(BranchFact) == 28,
               "records are written to index files as they are in memory");
 static_assert(sizeof(Facts::Head) % 8 == 0, "a block starts and ends on eight bytes");
 
@@ -200,6 +202,7 @@ public:
     std::vector<BlockFact> blocks;
     std::vector<TextFact> literals, comments;
     std::vector<DeclarationFact> declarations;
+    std::vector<BranchFact> branches;
     std::string pool;
 
     Span put(std::string_view text) {
@@ -215,11 +218,12 @@ public:
         head.literalCount = std::uint32_t(literals.size());
         head.commentCount = std::uint32_t(comments.size());
         head.declarationCount = std::uint32_t(declarations.size());
+        head.branchCount = std::uint32_t(branches.size());
         head.poolSize = std::uint32_t(pool.size());
         size_t bytes = sizeof head + nameHashes.size() * 8 + pool.size() +
                        (names.size() + containerNames.size()) * sizeof(Span) + fragments.size() * sizeof(FragmentFact) +
                        blocks.size() * sizeof(BlockFact) + (literals.size() + comments.size()) * sizeof(TextFact) +
-                       declarations.size() * sizeof(DeclarationFact);
+                       declarations.size() * sizeof(DeclarationFact) + branches.size() * sizeof(BranchFact);
         bytes = (bytes + 7) / 8 * 8;
         head.bytes = bytes;
 
@@ -233,7 +237,7 @@ public:
         };
         auto all = [&](const auto &v) { copy(v.data(), v.size() * sizeof(*v.data())); };
         copy(&head, sizeof head);
-        all(nameHashes), all(names), all(containerNames), all(fragments), all(blocks), all(literals), all(comments), all(declarations);
+        all(nameHashes), all(names), all(containerNames), all(fragments), all(blocks), all(literals), all(comments), all(declarations), all(branches);
         copy(pool.data(), pool.size());
         auto *written = reinterpret_cast<Facts::Head *>(data);
         written->check = hashText({data + 8, bytes - 8});
@@ -260,6 +264,7 @@ public:
         take(facts.literals, head->literalCount);
         take(facts.comments, head->commentCount);
         take(facts.declarations, head->declarationCount);
+        take(facts.branches, head->branchCount);
         facts.pool = at;
         return facts;
     }
@@ -300,7 +305,9 @@ struct Lines {
 } // namespace
 
 Facts lexicalFacts(const FileKey &key, const std::string &text, const std::vector<Token> &tokens,
-                   const std::vector<duck::Comment> &comments, const std::string &error) {
+                   const std::vector<duck::Comment> &comments, const duck::Branches &branches, const std::string &error) {
+    std::vector<const std::vector<Token> *> views{&tokens};
+    for (const auto &other : branches.others) views.push_back(&other);
     FactsBuilder b;
     b.head.size = key.size;
     b.head.time = key.time;
@@ -312,11 +319,18 @@ Facts lexicalFacts(const FileKey &key, const std::string &text, const std::vecto
     // Every word once. Token texts are interned, so equal words have equal ids.
     std::vector<std::pair<std::uint64_t, const std::string *>> words;
     words.reserve(tokens.size() / 2);
-    for (const auto &t : tokens) {
+    auto add = [&](const Token &t) {
         if (word(t)) words.emplace_back(std::uint64_t(t.text.kind()) << 32 | t.text.literal(), &t.text.str());
-        else if (t.string && !t.character) b.literals.push_back({b.put(t.text.str()), t.line, t.column});
-        if (!t.string && t.text == Tok::Macro) b.head.flags |= DefinesMacros;
-    }
+    };
+    std::set<std::pair<int, int>> literals; // Only needed when there are several views.
+    for (const auto *view : views)
+        for (const auto &t : *view) {
+            add(t);
+            if (t.string && !t.character && (views.size() == 1 || literals.emplace(t.line, t.column).second))
+                b.literals.push_back({b.put(t.text.str()), t.line, t.column});
+            if (!t.string && t.text == Tok::Macro) b.head.flags |= DefinesMacros;
+        }
+    for (const auto &t : branches.directives) add(t);
     std::sort(words.begin(), words.end());
     words.erase(std::unique(words.begin(), words.end(), [](const auto &a, const auto &c) { return a.first == c.first; }), words.end());
     for (const auto &w : words) {
@@ -325,13 +339,33 @@ Facts lexicalFacts(const FileKey &key, const std::string &text, const std::vecto
     }
     std::sort(b.nameHashes.begin(), b.nameHashes.end());
     for (const auto &c : comments) b.comments.push_back({b.put(c.text), c.line, c.column});
+    for (const auto &r : branches.regions)
+        b.branches.push_back({b.put(r.condition), std::uint32_t(r.state), r.line, r.column, r.endLine, r.endColumn});
 
     if (error.empty()) {
         const Lines lines(text);
         std::set<std::string> names;
-        duck::collectContainerNames(tokens, names);
+        for (const auto *view : views) duck::collectContainerNames(*view, names);
         for (const auto &name : names) b.containerNames.push_back(b.put(name));
-        for (const auto &f : duck::collectFragments(tokens)) {
+        // A container around an #if is in every view, with other blocks in each perhaps.
+        std::vector<duck::Fragment> fragments;
+        for (const auto *view : views)
+            for (auto &f : duck::collectFragments(*view)) {
+                const auto same = std::find_if(fragments.begin(), fragments.end(), [&](const duck::Fragment &o) {
+                    return view != &tokens && o.line == f.line && o.name == f.name && o.isEnum == f.isEnum;
+                });
+                if (same == fragments.end()) {
+                    fragments.push_back(std::move(f));
+                    continue;
+                }
+                same->endLine = std::max(same->endLine, f.endLine);
+                for (const auto &block : f.blocks)
+                    if (std::none_of(same->blocks.begin(), same->blocks.end(), [&](const duck::Block &o) { return o.kind == block.kind && o.line == block.line; }))
+                        same->blocks.push_back(block);
+            }
+        if (views.size() > 1)
+            std::stable_sort(fragments.begin(), fragments.end(), [](const duck::Fragment &a, const duck::Fragment &c) { return a.line < c.line; });
+        for (const auto &f : fragments) {
             b.fragments.push_back({b.put(f.name), f.isEnum, f.line, f.endLine, lines.leadingComments(f.line),
                                    std::uint32_t(b.blocks.size()), std::uint32_t(f.blocks.size())});
             for (const auto &block : f.blocks) b.blocks.push_back({std::uint32_t(block.kind), block.line, block.endLine});
@@ -340,7 +374,7 @@ Facts lexicalFacts(const FileKey &key, const std::string &text, const std::vecto
     return b.build();
 }
 
-Facts parsedFacts(const Facts &lexical, const std::string &text, const duck::Program *unit, const std::string &error,
+Facts parsedFacts(const Facts &lexical, const std::string &text, const std::vector<const duck::Program *> &units, const std::string &error,
                   std::uint64_t environment) {
     FactsBuilder b;
     const auto *from = reinterpret_cast<const Facts::Head *>(lexical.bytes().data());
@@ -348,51 +382,70 @@ Facts parsedFacts(const Facts &lexical, const std::string &text, const duck::Pro
     auto copy = [](auto &to, const auto &slice) { to.assign(slice.begin(), slice.end()); };
     copy(b.nameHashes, lexical.nameHashes), copy(b.names, lexical.names), copy(b.containerNames, lexical.containerNames);
     copy(b.fragments, lexical.fragments), copy(b.blocks, lexical.blocks);
-    copy(b.literals, lexical.literals), copy(b.comments, lexical.comments);
+    copy(b.literals, lexical.literals), copy(b.comments, lexical.comments), copy(b.branches, lexical.branches);
     b.pool.assign(lexical.text({0, from->poolSize}));
     b.head.environment = environment;
-    b.head.flags = (b.head.flags | Parsed) & ~std::uint32_t(ParseFailed);
+    b.head.flags = (b.head.flags | Parsed) & ~std::uint32_t(ParseFailed | ParsedPartly);
     b.head.statements = b.head.expressions = 0;
-    b.head.error = {};
-    if (!unit) {
-        b.head.flags |= ParseFailed;
-        b.head.error = b.put(error);
-        return b.build();
-    }
+    b.head.error = b.put(error);
+    if (!error.empty()) b.head.flags |= units.empty() ? ParseFailed : ParsedPartly;
+    if (units.empty()) return b.build();
 
     static_assert(size_t(duck::StmtKind::PipeAssign) < 64 && size_t(duck::ExprKind::Move) < 64, "a bit for every kind");
     Walk walk;
     walk.onStmt = [&](const duck::Stmt &s) { b.head.statements |= std::uint64_t(1) << unsigned(s.kind); };
     walk.onExpr = [&](const duck::Expr &e) { b.head.expressions |= std::uint64_t(1) << unsigned(e.kind); };
-    walk.unit(*unit);
+    for (const auto *unit : units) walk.unit(*unit);
 
     const Lines lines(text);
+    // What is outside the #if is in every unit.
+    std::set<std::tuple<int, int, HitKind>> known;
+    auto again = [&](int line, int column, HitKind kind) { return units.size() > 1 && !known.emplace(line, column, kind).second; };
     auto function = [&](const duck::Function &f) {
         const auto info = describe(f);
         const int line = f.name.line;
+        if (again(line, f.name.column, info.kind)) return;
         b.declarations.push_back({b.put(info.display()), std::uint32_t(info.container.size()), std::uint32_t(info.kind), line,
                                   f.name.column, std::max(line, f.bodyClose.text.empty() ? line : f.bodyClose.line),
-                                  lines.leadingComments(line), 0});
+                                  lines.leadingComments(line)});
     };
     auto field = [&](HitKind kind, const Token &name, const std::string &container, const std::string &display) {
         const auto &t = written(name);
+        if (again(t.line, t.column, kind)) return;
         b.declarations.push_back({b.put(display), std::uint32_t(container.size()), std::uint32_t(kind), t.line, t.column, t.line,
-                                  t.line, 0});
+                                  t.line});
     };
-    for (const auto &f : *unit)
-        if (userFunction(f)) function(f);
-    for (const auto &f : unit->tests) function(f);
-    for (const auto &record : unit->records)
-        for (const auto &f : record.fields)
-            if (!f.parentView) {
-                const auto &container = record.name.text.str();
-                field(HitKind::Field, f.name, container, container + "." + f.name.text.str());
-            }
-    for (const auto &f : unit->statics) {
-        const auto &name = f.name.text.str();
-        const auto dot = name.rfind('.');
-        field(HitKind::Static, f.name, dot == std::string::npos ? std::string() : name.substr(0, dot), name);
+    for (const auto *unit : units) {
+        for (const auto &f : *unit)
+            if (userFunction(f)) function(f);
+        for (const auto &f : unit->tests) function(f);
+        for (const auto &record : unit->records)
+            for (const auto &f : record.fields)
+                if (!f.parentView) {
+                    const auto &container = record.name.text.str();
+                    field(HitKind::Field, f.name, container, container + "." + f.name.text.str());
+                }
+        for (const auto &f : unit->statics) {
+            const auto &name = f.name.text.str();
+            const auto dot = name.rfind('.');
+            field(HitKind::Static, f.name, dot == std::string::npos ? std::string() : name.substr(0, dot), name);
+        }
     }
     return b.build();
+}
+
+const BranchFact *Facts::branchAt(int line, int column) const {
+    for (const auto &b : branches)
+        if (b.state != duck::Branch::On && std::tie(b.line, b.column) < std::tie(line, column) && std::tie(line, column) < std::tie(b.endLine, b.endColumn)) return &b;
+    return nullptr;
+}
+
+bool mayBranch(std::string_view text) {
+    for (size_t at = 0; (at = text.find('#', at)) != std::string_view::npos;) {
+        at = text.find_first_not_of(" \t", at + 1);
+        if (at == std::string_view::npos) return false;
+        if (text.substr(at, 2) == "if" || text.substr(at, 6) == "define") return true;
+    }
+    return false;
 }
 } // namespace duckq

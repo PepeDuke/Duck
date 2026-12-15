@@ -45,8 +45,10 @@ struct SourceFile {
     std::string module;
     bool searched = true; // False for a file read only for its declarations (a referenced project).
     Facts facts;
-    std::unique_ptr<duck::Program> unit; // Null until a query needs it, and when parsing failed.
-    std::vector<duck::Token> tokens;     // After preprocessing; only when a query needs them.
+    // Loaded when a query needs them. The first is the file as it compiles; a
+    // file with #if has more, with other branches taken. Code outside them is in all.
+    std::vector<duck::Program> units;              // Those that parse.
+    std::vector<std::vector<duck::Token>> tokens;  // The last has the words of #if and #define.
 
 private:
     friend class Index;

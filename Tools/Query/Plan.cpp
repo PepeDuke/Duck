@@ -2,6 +2,7 @@
 #include "Store.h"
 #include "../../BuildTool/Project.h"
 #include <algorithm>
+#include <sstream>
 #include <atomic>
 #include "Workers.h"
 
@@ -62,10 +63,26 @@ Plan Plan::read(const Selection &selection) {
         if (!touched.count(path)) touched.emplace(path, fileKey(path.u8string()));
     };
     std::map<fs::path, size_t> seen;
+    std::map<size_t, std::map<std::string, std::string>> flags; // Of files in projects with other flags: name to line, empty when they disagree.
+    auto settle = [&](size_t file, const std::string &defines) {
+        auto &known = flags[file];
+        for (const std::string &lines : {plan.files[file].defines, defines}) {
+            std::istringstream in(lines);
+            for (std::string line; std::getline(in, line);)
+                if (const auto [at, added] = known.emplace(line.substr(0, line.find('=')), line); !added && at->second != line) at->second.clear();
+        }
+        plan.files[file].defines.clear();
+        for (const auto &[name, line] : known)
+            if (!line.empty()) plan.files[file].defines += line + "\n";
+    };
     auto add = [&](const fs::path &path, const std::string &module, bool own, const std::string &defines) {
         const auto [at, added] = seen.emplace(path, plan.files.size());
         if (added) plan.files.push_back({path.u8string(), FileRole::Source, module, own ? module : std::string(), defines});
-        else if (own && plan.files[at->second].ownModule.empty()) plan.files[at->second].ownModule = module;
+        else {
+            auto &file = plan.files[at->second];
+            if (own && file.ownModule.empty()) file.ownModule = module;
+            if (file.defines != defines) settle(at->second, defines);
+        }
     };
     auto remember = [](std::vector<std::string> &names, const std::string &name) {
         if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);

@@ -46,9 +46,12 @@ struct DeclarationFact {
     std::uint32_t kind;        // HitKind
     std::int32_t line, column; // Of its name.
     std::int32_t endLine, firstLine;
-    // The #if region it sits under, 0 for always. Only active branches are
-    // indexed today; the field is here so indexing all of them changes no format.
-    std::uint32_t condition;
+};
+// The code of one #if or #else, from its '{' to its '}'.
+struct BranchFact {
+    Span condition;      // "#if MCP"
+    std::uint32_t state; // duck::Branch::State, with the flags the facts were made with.
+    std::int32_t line, column, endLine, endColumn;
 };
 struct TextFact {
     Span text;
@@ -77,6 +80,7 @@ enum FactFlags : std::uint32_t {
     DefinesMacros = 2,
     Parsed = 4,         // Declarations and kinds are known, or ParseFailed is set.
     ParseFailed = 8,
+    ParsedPartly = 16,  // Some #if branches parse and others do not.
 };
 
 // What other files contribute to how a file parses: the container names and
@@ -120,6 +124,10 @@ public:
     Slice<BlockFact> blocks;
     Slice<TextFact> literals, comments;
     Slice<DeclarationFact> declarations;
+    Slice<BranchFact> branches; // An outer one before those inside it.
+
+    // The outermost branch around a place that is not surely compiled, or null.
+    const BranchFact *branchAt(int line, int column) const;
 
     // The whole block, for writing it out.
     std::string_view bytes() const { return {reinterpret_cast<const char *>(head), head ? size_t(head->bytes) : 0}; }
@@ -138,7 +146,7 @@ public:
         Span error;
         std::uint32_t nameCount, containerNameCount, fragmentCount, blockCount, literalCount, commentCount, declarationCount;
         std::uint32_t poolSize;
-        std::uint32_t reserved;
+        std::uint32_t branchCount;
     };
 
 private:
@@ -149,12 +157,17 @@ private:
 };
 
 // Makes a file's facts: first from its tokens, then completed by a parse.
-// `tokens` and `comments` are as the tolerant front end gives them.
+// They cover the code of every #if branch: what is in several is kept once.
+// `tokens`, `comments` and `branches` are as the tolerant front end gives them.
 Facts lexicalFacts(const FileKey &key, const std::string &text, const std::vector<duck::Token> &tokens,
-                   const std::vector<duck::Comment> &comments, const std::string &error);
-// `unit` is null when parsing failed with `error`.
-Facts parsedFacts(const Facts &lexical, const std::string &text, const duck::Program *unit, const std::string &error,
+                   const std::vector<duck::Comment> &comments, const duck::Branches &branches, const std::string &error);
+// `units` are those that parse, of the tokens and of branches.others. `error`
+// is why one does not.
+Facts parsedFacts(const Facts &lexical, const std::string &text, const std::vector<const duck::Program *> &units, const std::string &error,
                   std::uint64_t environment);
+// Whether a source may have an #if or a #define. duckc drops the branches it
+// does not compile, so it makes no facts for such a file.
+bool mayBranch(std::string_view text);
 
 // ---- The syntax tree ----
 // Where a token was written: a token copied from a macro body is reported at

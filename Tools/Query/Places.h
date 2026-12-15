@@ -23,6 +23,10 @@ struct Place {
     // Every word as a place; empty unless all of them are.
     static std::vector<Place> parseAll(const std::vector<std::string> &words, const fs::path &workingFolder);
 };
+// Finds the files of places written without all of their folders. A name that
+// several files have means all of them, unless the place is a line in one:
+// then, and when no file has the name, throws std::runtime_error.
+std::vector<Place> located(const std::vector<Place> &places, const Index &index);
 // The project the file belongs to, or the file alone when it has none.
 Selection selectionFor(const Place &place);
 // Where the place's file is in the index; index.files.size() when it is not there.

@@ -129,6 +129,30 @@ std::vector<Place> Place::parseAll(const std::vector<std::string> &words, const 
     return places;
 }
 
+std::vector<Place> located(const std::vector<Place> &places, const Index &index) {
+    std::vector<Place> found;
+    for (const auto &place : places) {
+        std::error_code error;
+        if (fs::is_regular_file(place.path, error)) {
+            found.push_back(place);
+            continue;
+        }
+        const auto name = place.written.substr(0, place.written.rfind(".dk") + 3);
+        const auto files = filesNamed(name, index);
+        if (files.empty()) throw std::runtime_error("no file " + name + " here or in this project");
+        if (files.size() > 1 && place.kind != Place::Kind::File) {
+            std::string all;
+            for (const auto file : files) all += "\n  " + index.files[file].display + place.written.substr(name.size());
+            throw std::runtime_error(place.written + " can be in " + std::to_string(files.size()) + " files:" + all);
+        }
+        for (const auto file : files) {
+            found.push_back(place);
+            found.back().path = fs::u8path(index.files[file].path);
+        }
+    }
+    return found;
+}
+
 Selection selectionFor(const Place &place) {
     std::error_code error;
     if (!fs::is_regular_file(place.path, error)) throw std::runtime_error("no file " + place.path.generic_u8string());

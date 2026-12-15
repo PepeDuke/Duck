@@ -58,6 +58,25 @@ void addDefine(Defines &defines, const std::string &argument);
 // from its line to the end of its file and to nothing but #if and #define.
 // `given` holds those from outside the file, which it may not define again.
 std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given = {});
+// The code of one #if or #else, from its '{' to its '}'.
+struct Branch {
+  int line, column, endLine, endColumn;
+  std::string condition; // As written: "#if MCP", or "#else of #if MCP".
+  // Unknown when the condition has no value here, as without the project's flags.
+  enum State : std::uint8_t { On, Off, Unknown } state;
+};
+// What preprocess() leaves out, for tools that read all code of a file.
+struct Branches {
+  std::vector<Branch> regions; // An outer one before those inside it.
+  // The whole file again with other branches taken, as often as it needs for
+  // every branch to be in one of them. Each could be compiled by itself, so
+  // what two branches both declare never clashes.
+  std::vector<std::vector<Token>> others;
+  std::vector<Token> directives; // What follows #define and #if: flags and their values.
+};
+// Returns the same tokens, with the first branch taken for an unknown
+// condition, and a #define it cannot make sense of ignored.
+std::vector<Token> preprocess(std::vector<Token> tokens, const Defines &given, Branches &all);
 // A macro is kept as syntax: its parameter types and body stay tokens until a
 // call expands them in the caller's grammar context.
 struct MacroParameter {

@@ -71,7 +71,8 @@ duckq "*Desync*" or "*Mirror*" or "Spawn(...)" in Net
 # duckq: found *Desync* 13, *Mirror* 9, Spawn(...) 0
 ```
 
-`or`, `in` and `not in` are words of their own, outside the quotes of a query.
+`or`, `in` and `not in` are words of their own, outside the quotes of a query. Files can
+stand among the queries, see [below](#reading-what-was-found).
 
 ### Scope
 
@@ -88,6 +89,9 @@ duckq Spit in Source/World Net/Client
 duckq "_.Row(...)" in Source not in Source/UI Tests
 duckq "Spawn(...)" in Game/Player.dk:100-240
 ```
+
+A file needs only as many of its folders as tell it apart: `in Player.dk`. When several
+have that name, all of them are searched.
 
 ### Reading what was found
 
@@ -107,6 +111,12 @@ standard error says what is missing:
 
     duckq: 39 matches in 9 functions and 1 other place; 4 shown in part
 
+With more than one place, all of them follow, by file, so an answer that was cut short
+(by `| head`, say) still tells where the rest is. `60+3` means three more matching
+lines, and the list stops after about 2,000 characters:
+
+    duckq:   Game/Player.dk: 15 Player.Update; 40,52,60+3 Player.Draw
+
 `-C <n>` sets the lines around each match instead, and `--full` removes the limit.
 
 Code can also be read by its place:
@@ -116,9 +126,26 @@ Code can also be read by its place:
 | `duckq Game/Player.dk:316` | the whole function around line 316 |
 | `duckq Game/Player.dk:660-1110` | those lines; `660,1110` and `660-` work too. Says which functions they cut through |
 | `duckq Game/Player.dk` | an outline of the file |
+| `duckq -r Game/Player.dk` | its code |
 
-Several places may follow each other. This also works for files of other projects, and
-for those of none.
+Several places may follow each other, and the name of a file is enough: `Player.dk`
+means every file of the project called that. A line can only be in one, so
+`Player.dk:316` lists them when there are more. This also works for files of other
+projects, and for those of none, by their path.
+
+`or` joins files and searches, so one command reads some files and finds where they are
+used. `in` narrows only the searches:
+
+```powershell
+duckq -r Picture.dk Agent.dk or "*Picture*" in Frame.dk Swapchain.dk
+```
+
+Matches inside such a file are marked in it and not shown again. Every match gets its
+line first, then the files their code, then the matches more around them. A file that
+does not fit stops between two functions, and standard error says how to read on:
+
+    duckq: Source/Engine/Agent.dk stops at line 319 of 378; read on with Source/Engine/Agent.dk:320-, which has
+    duckq:   Source/Engine/Agent.dk: 320-327 QuaxelAgentLink.Reply; 329-335 QuaxelAgentLink.Refuse
 
 ### Pipes
 
@@ -160,7 +187,7 @@ and `?` in a Unix shell, and quotes.
 |---|---|
 | `-p <path>` | a `.dkp` project, a folder or a `.dk` file. Without it duckq uses the project files of the nearest folder, from the working folder upward, that has any. All of them are searched together (`Game.dkp`, `Game.Web.dkp`, `Game.Server.dkp`, …), for every system their `{system}` patterns can name, so platform-only files are found too. With no project file it searches every `.dk` under the working folder. |
 | `--refs` | also search the modules of referenced library projects. They are always read, so their containers and macros parse correctly either way. |
-| `--json` | results as JSON: `kind`, `name`, `module`, `file`, `line`, `column`, `endLine`, `text`, plus `firstLine` and `code` for results that show code |
+| `--json` | results as JSON: `kind`, `name`, `module`, `file`, `line`, `column`, `endLine`, `text`, plus `firstLine` and `code` for results that show code, and `condition` (with `"compiled": false` when it is off) for code under an `#if` that may not be compiled |
 | `-c`, `--count` | only the number of results |
 | `-C <n>` | n lines of context around each one-line result, as `grep -C` does |
 | `-r`, `--read` | the code around each result, as much as fits in one answer |
@@ -210,6 +237,17 @@ Median of 14 queries on Hellfeather, in milliseconds, whole process:
 `DUCKQ_TIMINGS=1` prints how long each phase took, and how many files were lexed and
 parsed.
 
+## Code under `#if`
+
+The code of every `#if` and `#else` is searched, whatever the flags are. A result that
+this project does not compile says so:
+
+    Source/Show/Dev/AgentState.dk:82:39: out.String("person", Talk.Speaker)  (#if MCP, off)
+
+Without `off`, duckq can't tell: the projects that list the file give the flag different
+values, or no project gives it one. Flags are as a debug build has them, and code that
+is on has no mark. A flag's own name finds the places that test it: `duckq MCP`.
+
 ## Files that don't parse
 
 A file that fails to parse gives a warning with its position, when the query could
@@ -219,10 +257,8 @@ code shapes, signatures and outlines can't see inside it.
 
 ## Limits
 
-- Code is searched after preprocessing, so only the `#if` branch that the current
-  `#define`s select is seen, with the project's flags as a debug build has them. A function written in both branches is found once.
-  Name and string searches are affected the same way; comment searches read the
-  raw text, so they see every branch.
+- A macro defined differently in two `#if` branches is expanded as the active one says,
+  also in the other branch.
 - Test assertions (`T.IsTrue(...)`) can't be queried as code: the compiler replaces
   them while it parses. Search for the text around them or use `Name T{`.
 - Parameter names in a signature query are ignored: `_ _(float deltaTime)` also
@@ -247,7 +283,10 @@ code shapes, signatures and outlines can't see inside it.
   parser and the facts into them, so a changed compiler ignores old ones.
 - `Index.cpp` brings the facts up to date and loads text, tokens or syntax trees of
   the files a query asks for. Reading, lexing and parsing is `duck::Frontend`, the
-  loader duckc itself uses.
+  loader duckc itself uses. For duckq it also gives every file with an `#if` again with
+  other branches taken, until all were. Each version parses by itself, so a function in
+  both branches never clashes, and their facts are merged. duckc compiles only one, so
+  its builds leave such files out of the facts they write.
 - `Query.cpp` sorts a query by shape. A code shape is parsed as the body of a
   synthetic function; a declaration shape is parsed as a function or a field of a
   synthetic container. Holes become names the compiler never produces. It also
@@ -262,6 +301,7 @@ code shapes, signatures and outlines can't see inside it.
   that found nothing.
 - `Read.cpp` gathers results by function for `-r` and shares out the room. A file is
   made of functions and the stretches between them, so every line belongs to one.
+  Files asked for with `-r` take their room from the same budget.
 - `Output.cpp` prints `file:line:column: source line` results, code blocks, or JSON.
 - `Command.cpp` runs one command; `Server.cpp` runs them for other processes, over a
   named pipe on Windows and a Unix socket elsewhere.
