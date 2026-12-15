@@ -6,7 +6,7 @@
 
 namespace duckq {
 namespace {
-const char *const Usage = R"(duckq: search Duck code by writing the code you are looking for
+const char *const Usage = R"HELP(duckq: search Duck code by writing the code you are looking for
 
 usage: duckq [options] <query> [in <scope>]
        duckq [options] list containers|functions|enums|statics|tests|modules|files
@@ -38,6 +38,12 @@ wildcard. Its shape says what it finds:
 Add `in <scope>` to search only inside a module, a container, a function
 written with (), or a folder or file: duckq _ :: _ in Player.Update()
 
+Results can be piped on, and `in -` searches only inside what is piped in:
+duckq results, or lines starting with path.dk or path.dk:line, as rg writes.
+A query of just - is read from the pipe, so it needs no quoting.
+  duckq "Update()" | duckq "Spawn(...)" in -      calls made in any Update
+  git diff --name-only | duckq "_ :: _" in -      moves in the changed files
+
 options:
   -p <path>     a .dkp project, a folder or a .dk file (default: every .dkp
                 in the nearest folder that has one, else every .dk here)
@@ -54,7 +60,7 @@ options:
 it, until --stop or half an hour without a query.
 
 Exit status: 0 when something was found, 1 when nothing was, 2 on an error.
-)";
+)HELP";
 
 struct Options {
     LoadOptions load;
@@ -129,7 +135,14 @@ int listFiles(Index &index, std::ostream &out) {
     return files.empty() ? 1 : 0;
 }
 
-int answer(Options &options, Index &index, std::ostream &out, std::ostream &error) {
+bool queryFromInput(const std::vector<std::string> &words) {
+    return !words.empty() && words[0] == "-" && (words.size() == 1 || (words.size() == 3 && words[1] == "in"));
+}
+bool scopeFromInput(const std::vector<std::string> &words) {
+    return words.size() >= 3 && words[words.size() - 2] == "in" && words.back() == "-";
+}
+
+int answer(Options &options, const std::string &input, const fs::path &workingFolder, Index &index, std::ostream &out, std::ostream &error) {
     auto &words = options.words;
     // `list <kind>`, unless `list` is a name being searched for.
     static const std::pair<const char *, ListKind> kinds[] = {{"containers", ListKind::Containers}, {"functions", ListKind::Functions},
@@ -152,12 +165,21 @@ int answer(Options &options, Index &index, std::ostream &out, std::ostream &erro
     // The shell splits an unquoted query into words; joining them with spaces
     // gives the query back, so `duckq _ :: Item() in Player` needs no quotes.
     std::string scope;
+    const bool pipedQuery = queryFromInput(words), pipedScope = scopeFromInput(words);
+    if (pipedQuery && pipedScope) throw std::runtime_error("only one of the query and the scope can be piped in");
     if (words.size() >= 3 && words[words.size() - 2] == "in") {
         scope = words.back();
         words.resize(words.size() - 2);
     }
     std::string written;
     for (const auto &w : words) written += (written.empty() ? "" : " ") + w;
+    if (pipedQuery) {
+        written = input;
+        written.erase(std::remove(written.begin(), written.end(), '\r'), written.end());
+        const auto last = written.find_last_not_of(" \t\n");
+        written.resize(last == std::string::npos ? 0 : last + 1);
+        if (written.empty()) throw std::runtime_error("`-` reads the query from standard input, but nothing was piped in");
+    }
 
     const auto query = Query::parse(written, index);
     if (options.explain) {
@@ -165,7 +187,13 @@ int answer(Options &options, Index &index, std::ostream &out, std::ostream &erro
         return 0;
     }
     std::vector<Range> ranges;
-    if (!scope.empty()) {
+    if (pipedScope) {
+        size_t unknown = 0;
+        ranges = pipedRanges(input, workingFolder, index, unknown);
+        options.search.scope = &ranges;
+        if (unknown)
+            error << "duckq: note: " << unknown << " of the piped .dk files " << (unknown == 1 ? "is" : "are") << " not in this project, so not searched\n";
+    } else if (!scope.empty()) {
         ranges = scopeRanges(scope, index);
         options.search.scope = &ranges;
     }
@@ -173,7 +201,7 @@ int answer(Options &options, Index &index, std::ostream &out, std::ostream &erro
     index.phase(("search " + std::to_string(found.candidates) + " files that could match").c_str());
     for (const auto i : found.unparsed) warn(error, index.files[i]);
     print(out, found.hits, index, options.output);
-    if (found.hits.empty() && !options.output.json && !options.output.count) error << "duckq: nothing matches " << written << '\n';
+    if (found.hits.empty() && !options.output.json && !options.output.count) error << "duckq: nothing matches " << written << (pipedScope && ranges.empty() ? ": nothing was piped in to search" : "") << '\n';
     // Without this an empty answer reads as "nobody calls it".
     if (found.withoutReceiver)
         error << "duckq: note: " << found.withoutReceiver << (found.hits.empty() ? "" : " more")
@@ -207,7 +235,16 @@ bool servable(const std::vector<std::string> &arguments, LoadOptions &load) {
     }
 }
 
-Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &workingFolder, std::ostream &out,
+bool readsInput(const std::vector<std::string> &arguments) {
+    try {
+        const auto options = readOptions(arguments);
+        return !options.help && (queryFromInput(options.words) || scopeFromInput(options.words));
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &workingFolder, const std::string &input, std::ostream &out,
                    std::ostream &error, bool timings, Resident *resident) {
     Outcome outcome;
     Resident own;
@@ -233,7 +270,7 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
         index.refresh();
         index.view(options.load.references, workingFolder);
         try {
-            outcome.status = answer(options, index, out, error);
+            outcome.status = answer(options, input, workingFolder, index, out, error);
             index.phase("answer");
         } catch (const std::exception &e) {
             error << "duckq: " << e.what() << '\n';

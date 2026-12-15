@@ -35,10 +35,10 @@ MODE = []  # Options every query of a test class gets.
 ITEM, PLAYER, MORE = "Core/Item.dk", "Game/Player.dk", "Game/PlayerMore.dk"
 
 
-def duckq(*args, folder=None, timings=False):
+def duckq(*args, folder=None, timings=False, piped=None):
     env = {**os.environ, "DUCKQ_TIMINGS": "1"} if timings else os.environ
     return subprocess.run([options.query, *MODE, *args], cwd=folder or FIXTURE, capture_output=True, text=True,
-                          encoding="utf-8", timeout=60, env=env)
+                          encoding="utf-8", timeout=60, env=env, **({"input": piped} if piped is not None else {}))
 
 
 def index_files(folder):
@@ -198,6 +198,61 @@ class Shapes(unittest.TestCase):
         self.assertNotIn("note:", duckq("_.Spawn(1)", "in", "Player").stderr)
         self.assertNotIn("note:", duckq("Spawn(...)").stderr)
         self.assertNotIn("note:", duckq("_.Get(...)").stderr)
+
+    def lines(self, piped, *args):
+        result = duckq("--json", *args, piped=piped)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        return [(hit["file"], hit["line"]) for hit in json.loads(result.stdout)]
+
+    def test_piped_scope(self):
+        everywhere = [(ITEM, 27), (MORE, 5), (MORE, 24)]
+        # A declaration printed with its code covers that code.
+        picks = duckq("Pick()").stdout
+        self.assertEqual(self.lines(picks, "Spawn(...)", "in", "-"), [(MORE, 5)])
+        self.assertEqual(self.lines(duckq("Player").stdout, "Spawn(...)", "in", "-"), [(MORE, 5)])
+        # Any other line covers itself, also with context around it.
+        calls = duckq("Spawn(...)").stdout
+        self.assertEqual(self.lines(calls, "_ :: _", "in", "-"), [(MORE, 5), (MORE, 24)])
+        self.assertEqual(self.lines(duckq("-C", "2", "Spawn(...)").stdout, "_ :: _", "in", "-"), [(MORE, 5), (MORE, 24)])
+        # Three in a row.
+        again = duckq("Spawn(...)", "in", "-", piped=picks).stdout
+        self.assertEqual(self.lines(again, "Hand :: _", "in", "-"), [(MORE, 5)])
+        # What other programs write: paths, path:line:text, ./, backslashes, full paths, CRLF.
+        self.assertEqual(self.lines(f"README.md\n{MORE}\n", "Spawn(...)", "in", "-"), everywhere[1:])
+        self.assertEqual(self.lines(f"./{MORE}:24:    item :: World.Spawn(5)\r\n", "Spawn(...)", "in", "-"), [(MORE, 24)])
+        self.assertEqual(self.lines(f"{(FIXTURE / MORE).as_posix()}:5:9: error: x\n", "Spawn(...)", "in", "-"), [(MORE, 5)])
+        if os.name == "nt":
+            self.assertEqual(self.lines(".\\" + MORE.replace("/", "\\") + ":5:x\n", "Spawn(...)", "in", "-"), [(MORE, 5)])
+        self.assertEqual(self.lines(f"{MORE}:5\n{ITEM}\n{MORE}:24\n{MORE}:5\n", "Spawn(...)", "in", "-"), everywhere)
+
+    def test_piped_scope_problems(self):
+        nothing = duckq("Spawn(...)", "in", "-", piped="")
+        self.assertEqual((nothing.returncode, nothing.stdout), (1, ""))  # Never the whole project.
+        self.assertIn("nothing was piped in", nothing.stderr)
+        for piped, problem in ((duckq("--json", "Spawn(...)").stdout, "--json"), ("3\n", "names no .dk files"),
+                               ("Else/Where.dk:3: x\n", "none of the piped .dk files")):
+            result = duckq("Spawn(...)", "in", "-", piped=piped)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(problem, result.stderr)
+        self.assertIn("1 of the piped .dk files is not", duckq("Spawn(...)", "in", "-", piped=f"Else.dk\n{MORE}\n").stderr)
+
+    def test_piped_query(self):
+        self.assertEqual(self.lines("// TODO\n", "-"), found("// TODO"))
+        self.assertEqual(self.lines('"Spawn"\r\n', "-"), found('"Spawn"'))
+        self.assertEqual(self.lines("Spawn(...)", "-", "in", "Player"), [(MORE, 5)])
+        self.assertEqual(self.lines("Hand :: _\nRooms += _\n", "-"), [(MORE, 5)])  # A run of statements.
+        for args in (["-"], ["-", "in", "-"]):
+            self.assertEqual(duckq(*args, piped="").returncode, 2)
+
+    def test_input_is_left_alone_unless_asked_for(self):
+        process = subprocess.Popen([options.query, *MODE, "-c", "Spawn(...)"], cwd=FIXTURE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(process.stdout.read().strip(), "3")  # Answers although the pipe stays open.
+            self.assertEqual(process.wait(20), 0)
+        finally:
+            process.kill()
+            process.stdin.close()
+            process.stdout.close()
 
     def test_filters_hide_nothing(self):
         """Looking into every file finds what looking into those that could match does."""

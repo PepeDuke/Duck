@@ -290,7 +290,7 @@ std::uint64_t build() {
 }
 } // namespace
 
-bool askServer(const std::vector<std::string> &arguments, const fs::path &workingFolder, Answer &answer) {
+bool askServer(const std::vector<std::string> &arguments, const fs::path &workingFolder, const std::string &input, Answer &answer) {
     try {
         LoadOptions load;
         if (!servable(arguments, load)) return false;
@@ -304,6 +304,7 @@ bool askServer(const std::vector<std::string> &arguments, const fs::path &workin
         request.text(workingFolder.u8string());
         request.number(arguments.size());
         for (const auto &a : arguments) request.text(a);
+        request.text(input);
         std::string reply;
         if (!connection.send(request.bytes) || !connection.receive(reply, AnswerLimit)) return false;
         ByteReader in(reply);
@@ -358,7 +359,7 @@ int serve(const std::vector<std::string> &arguments) {
             if (!load.project.empty()) first.insert(first.end(), {"-p", load.project.u8string()});
             first.insert(first.end(), {"list", "files"});
             std::ostringstream ignored;
-            auto outcome = runCommand(first, folder, ignored, std::cerr, false, &resident);
+            auto outcome = runCommand(first, folder, {}, ignored, std::cerr, false, &resident);
             if (outcome.writer.joinable()) outcome.writer.join();
             if (!resident.index) return outcome.status;
             resident.index->trim();
@@ -386,8 +387,9 @@ int serve(const std::vector<std::string> &arguments) {
                     const auto workingFolder = fs::u8path(in.text());
                     std::vector<std::string> asked(size_t(std::min<std::uint64_t>(in.number(), message.size())));
                     for (auto &a : asked) a = in.text();
+                    const std::string input(in.text());
                     std::ostringstream out, problems;
-                    outcome = runCommand(asked, workingFolder, out, problems, timings, &resident);
+                    outcome = runCommand(asked, workingFolder, input, out, problems, timings, &resident);
                     reply.number(std::uint64_t(Reply::Answered));
                     reply.number(std::uint64_t(outcome.status));
                     reply.text(out.str());

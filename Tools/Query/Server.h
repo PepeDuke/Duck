@@ -15,5 +15,5 @@ struct Answer {
     int status = 0;
     std::string out, error;
 };
-bool askServer(const std::vector<std::string> &arguments, const fs::path &workingFolder, Answer &answer);
+bool askServer(const std::vector<std::string> &arguments, const fs::path &workingFolder, const std::string &input, Answer &answer);
 } // namespace duckq

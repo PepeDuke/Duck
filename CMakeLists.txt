@@ -72,7 +72,8 @@ target_compile_definitions(duckq PRIVATE DUCK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE
 set(DUCKQ_INSTALL_DIR "" CACHE PATH "Folder on PATH that each Release build copies duckq into")
 if(DUCKQ_INSTALL_DIR)
   add_custom_command(TARGET duckq POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Release>,copy_if_different,true> $<TARGET_FILE:duckq> ${DUCKQ_INSTALL_DIR}/$<TARGET_FILE_NAME:duckq>
+    COMMAND ${CMAKE_COMMAND} -DCONFIG=$<CONFIG> -DFROM=$<TARGET_FILE:duckq> -DTO=${DUCKQ_INSTALL_DIR}/$<TARGET_FILE_NAME:duckq>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/Tools/Query/Install.cmake
     VERBATIM)
 endif()
 if(MSVC)

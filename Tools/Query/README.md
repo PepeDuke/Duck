@@ -20,8 +20,8 @@ cmake --build build --config Release --target duckq
 ```
 
 To call `duckq` from any folder, name a folder that is on PATH. Each Release build
-then copies duckq there. Stop a running server first: Windows can't replace a
-program in use.
+then copies duckq there. A `duckq serve` that runs from there keeps running, but a
+newer duckq doesn't use it: stop it and start it again.
 
 ```powershell
 cmake -S . -B build -DDUCKQ_INSTALL_DIR="$HOME\.local\bin"
@@ -69,6 +69,32 @@ duckq "_ :: _" in Player.Update()
 duckq "Spawn(...)" in game
 duckq Spit in "*Landmark*"
 duckq Spit in Source/World
+```
+
+### Pipes
+
+Results go to standard output, one per line, and notes and errors to standard error,
+so `head`, `grep`, `sort` and `Select-Object` work as usual. `in -` takes the scope
+from a pipe and searches only there:
+
+```powershell
+duckq "Update()" | duckq "Spawn(...)" in -       # calls of Spawn made in any Update
+git diff --name-only | duckq "_ :: _" in -       # ownership moves in the changed files
+rg -l -g "*.dk" "boss" . | duckq "Spawn(...)" in -
+```
+
+- A declaration shown with its code (`Update()`, `Player`) covers all of that code. Any
+  other result covers only its own line.
+- Other programs' lines must start with `path.dk` (the whole file) or `path.dk:line`.
+  Paths are read from the working folder, so run both commands in the same one.
+- An empty pipe gives no results, never the whole project. `--json` can't be piped back in.
+- Without the `in -`, duckq ignores what is piped in.
+
+A query of just `-` is read from the pipe. It needs no quoting and can have several lines:
+
+```powershell
+'"hello"' | duckq -
+'// TODO' | duckq - in game
 ```
 
 ### Quoting

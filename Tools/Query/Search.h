@@ -33,6 +33,12 @@ Found search(const Query &query, Index &index, const SearchOptions &options);
 // The lines `in <scope>` names: a module, a container, or a function written with ().
 // Throws std::runtime_error when nothing has that name.
 std::vector<Range> scopeRanges(const std::string &scope, Index &index);
+// The lines `in -` names, from text another program wrote: duckq's own results,
+// or lines that start with path.dk or path.dk:line, as rg, git and compilers
+// write. A declaration printed with its code covers all of that code, another
+// line only itself, and a path alone the whole file. `unknown` counts the named
+// .dk files that are not searched.
+std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingFolder, const Index &index, size_t &unknown);
 
 enum class ListKind : std::uint8_t { Containers, Functions, Enums, Statics, Tests };
 std::vector<Hit> list(ListKind kind, Index &index);

@@ -6,21 +6,45 @@
 #include <sstream>
 #ifdef _WIN32
 #define NOMINMAX
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
 #endif
 
 namespace {
+// Everything piped in. False when standard input is a keyboard, where waiting
+// for text would look like hanging.
+bool readInput(std::string &input) {
+#ifdef _WIN32
+    if (_isatty(_fileno(stdin))) return false;
+    _setmode(_fileno(stdin), _O_BINARY);
+#else
+    if (isatty(fileno(stdin))) return false;
+#endif
+    char buffer[65536];
+    for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, stdin)) > 0;) input.append(buffer, n);
+    if (input.compare(0, 3, "\xEF\xBB\xBF") == 0) input.erase(0, 3); // PowerShell may add a byte order mark.
+    return true;
+}
 int run(const std::vector<std::string> &arguments) {
     if (arguments.size() > 1 && arguments[1] == "serve") return duckq::serve(arguments);
     const auto folder = std::filesystem::current_path();
+    std::string input;
+    if (duckq::readsInput(arguments) && !readInput(input)) {
+        std::cerr << "duckq: `-` reads what another command pipes in, as in: duckq \"Update()\" | duckq \"Spawn(...)\" in -\n";
+        return 2;
+    }
     duckq::Answer answer;
     duckq::Outcome outcome;
-    if (duckq::askServer(arguments, folder, answer)) {
+    if (duckq::askServer(arguments, folder, input, answer)) {
         std::cerr << answer.error;
         outcome.status = answer.status;
     } else {
         std::ostringstream out;
-        outcome = duckq::runCommand(arguments, folder, out, std::cerr, duckq::timingsWanted());
+        outcome = duckq::runCommand(arguments, folder, input, out, std::cerr, duckq::timingsWanted());
         answer.out = out.str();
     }
     const auto &text = answer.out;
@@ -46,5 +70,9 @@ int wmain(int argc, wchar_t **argv) {
     return run(arguments);
 }
 #else
-int main(int argc, char **argv) { return run(std::vector<std::string>(argv, argv + argc)); }
+int main(int argc, char **argv) {
+    // `duckq ... | head` may leave before the answer is written; the index still has to be.
+    std::signal(SIGPIPE, SIG_IGN);
+    return run(std::vector<std::string>(argv, argv + argc));
+}
 #endif

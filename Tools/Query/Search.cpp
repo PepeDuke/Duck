@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <functional>
+#include <sstream>
 #include <unordered_map>
 
 namespace duckq {
@@ -456,12 +457,22 @@ struct Searcher {
 
     void finish() {
         if (options.scope) {
-            const auto &ranges = *options.scope;
+            // Sorted and joined where they overlap: a piped scope can be as long as the hits.
+            auto ranges = *options.scope;
+            std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return std::tie(a.file, a.line) < std::tie(b.file, b.line); });
+            size_t kept = 0;
+            for (const auto &r : ranges) {
+                if (kept && ranges[kept - 1].file == r.file && r.line <= ranges[kept - 1].endLine)
+                    ranges[kept - 1].endLine = std::max(ranges[kept - 1].endLine, r.endLine);
+                else ranges[kept++] = r;
+            }
+            ranges.resize(kept);
             hits.erase(std::remove_if(hits.begin(), hits.end(),
                                       [&](const Hit &h) {
-                                          for (const auto &r : ranges)
-                                              if (r.file == h.file && h.line >= r.line && h.line <= r.endLine) return false;
-                                          return true;
+                                          const auto after = std::upper_bound(ranges.begin(), ranges.end(), h, [](const Hit &hit, const Range &r) {
+                                              return std::tie(hit.file, hit.line) < std::tie(r.file, r.line);
+                                          });
+                                          return after == ranges.begin() || std::prev(after)->file != h.file || std::prev(after)->endLine < h.line;
                                       }),
                        hits.end());
         }
@@ -558,6 +569,81 @@ std::vector<Range> scopeRanges(const std::string &scope, Index &index) {
                 if (nameMatches(name, std::string(facts.text(fragment.name)))) ranges.push_back({i, fragment.line, fragment.endLine});
         }
     if (ranges.empty()) throw std::runtime_error("nothing named " + scope + " to search in");
+    return ranges;
+}
+
+std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingFolder, const Index &index, size_t &unknown) {
+    const auto key = [](const fs::path &path) {
+        auto name = path.lexically_normal().generic_u8string();
+#ifdef _WIN32
+        name = lower(name);
+#endif
+        return name;
+    };
+    std::unordered_map<std::string, size_t> files;
+    for (size_t i = 0; i < index.files.size(); ++i)
+        if (index.files[i].searched) files.emplace(key(fs::u8path(index.files[i].path)), i);
+    std::unordered_map<std::string, size_t> known; // By path as written; index.files.size() for one not searched.
+    auto lineNumber = [](const std::string &s, size_t &at) {
+        int value = 0;
+        while (at < s.size() && std::isdigit(static_cast<unsigned char>(s[at])) && value < LastLine / 10 - 1) value = value * 10 + (s[at++] - '0');
+        return value;
+    };
+
+    std::vector<Range> ranges;
+    unknown = 0;
+    bool anyText = false, named = false;
+    bool declared = false; // The last line named a declaration, so its code may follow.
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto start = line.find_first_not_of(" \t");
+        if (start == std::string::npos) {
+            declared = false; // A blank line ends a declaration's code.
+            continue;
+        }
+        // "   57 |     Update(...)": code of the declaration above.
+        if (size_t at = start; declared && std::isdigit(static_cast<unsigned char>(line[at]))) {
+            const int number = lineNumber(line, at);
+            if (line.compare(at, 2, " |") == 0) {
+                ranges.back().line = std::min(ranges.back().line, number);
+                ranges.back().endLine = std::max(ranges.back().endLine, number);
+                continue;
+            }
+        }
+        declared = false;
+        if (!anyText && line[start] == '[') throw std::runtime_error("`in -` reads plain results; leave out --json in the search before it");
+        anyText = true;
+        // The path ends at the first ".dk" that ends a word. A context line,
+        // "path.dk-33-  code", is not a result.
+        size_t end = line.find(".dk", start);
+        while (end != std::string::npos && end + 3 < line.size() && line[end + 3] != ':' && line[end + 3] != '-' && line[end + 3] != ' ')
+            end = line.find(".dk", end + 3);
+        if (end == std::string::npos) continue;
+        end += 3;
+        if (end < line.size() && line[end] == '-') continue;
+        const auto written = line.substr(start, end - start);
+        auto found = known.find(written);
+        if (found == known.end()) {
+            const auto file = files.find(key(workingFolder / fs::u8path(written)));
+            found = known.emplace(written, file == files.end() ? index.files.size() : file->second).first;
+            unknown += file == files.end();
+        }
+        named = true;
+        if (found->second == index.files.size()) continue;
+        Range range{found->second, 1, LastLine};
+        if (end < line.size() && line[end] == ':') {
+            const int number = lineNumber(line, ++end);
+            if (number) {
+                range.line = range.endLine = number;
+                declared = line.compare(end, 2, ": ") == 0; // No column: duckq's heading above code.
+            }
+        }
+        ranges.push_back(range);
+    }
+    if (anyText && !named)
+        throw std::runtime_error("what was piped in names no .dk files; `in -` takes duckq results or lines starting with path.dk or path.dk:line");
+    if (named && ranges.empty()) throw std::runtime_error("none of the piped .dk files are in this project; run both searches in the same folder");
     return ranges;
 }
 
