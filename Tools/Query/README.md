@@ -5,7 +5,8 @@ you write the code you are looking for and leave out what doesn't matter.
 
 - `_` stands for any one name, type or expression.
 - `...` stands for any number of arguments, parameters or statements.
-- `*` inside a name is a wildcard: `On*`, `*Item*`.
+- `*` inside a name is a wildcard: `On*`, `*Item*`, `On*(...)`, `_.Max* = _`. It must
+  touch the name; with spaces, `a * b` is a multiplication, and `Item* x` is a pointer.
 
 duckq parses every source file with the compiler's own front end, so `World.Spawn(x)`
 and `Spawn ( x )` are the same call, a string never matches a name, and one
@@ -16,6 +17,15 @@ type-check, so it also works on code that doesn't compile yet.
 cmake --build build --config Release --target duckq
 .\duckq.cmd "_ :: Item()"           # Windows
 ./duckq "_ :: Item()"               # Linux
+```
+
+To call `duckq` from any folder, name a folder that is on PATH. Each Release build
+then copies duckq there. Stop a running server first: Windows can't replace a
+program in use.
+
+```powershell
+cmake -S . -B build -DDUCKQ_INSTALL_DIR="$HOME\.local\bin"
+cmake --build build --config Release --target duckq
 ```
 
 ## What a query finds
@@ -45,6 +55,7 @@ name with `()` is a function and a name without is a container.
 | `"hello"` | string literals containing hello |
 | `// TODO` | comments containing TODO |
 | `Spawn`, when no container is called that | every declaration and use of the name |
+| `_.Playing` | the same for a name after any receiver or none; `Cutscene.Playing` only where it is written that way |
 
 Several statements, one per line, find that run of statements anywhere in a body.
 
@@ -77,20 +88,51 @@ and `?` in a Unix shell, and quotes.
 | `-c`, `--count` | only the number of results |
 | `-C <n>` | n lines of context around each one-line result, as `grep -C` does |
 | `-i` | ignore case in names, strings and comments |
-| `--explain` | print how the query was read, including the syntax tree it matches, without searching |
+| `--explain` | print how the query was read, without searching: the syntax tree it matches, and what a file must contain to be looked into |
+| `--no-cache` | neither read nor write the index, and don't ask a server |
 
 `duckq list containers|functions|enums|statics|tests|modules|files` lists what the
 project has.
 
-`DUCKQ_TIMINGS=1` prints how long each loading phase took. Hellfeather (261 files
-across six project variants) loads in about 0.4 s with a Release build.
-
 The exit status is 0 when something was found, 1 when nothing was, and 2 on an
 error, as with grep.
 
+## Speed: the index and the server
+
+There is nothing to set up. The first query reads the project, and while its answer
+prints, a second thread writes what it learned to `.duck/index/` beside the project
+file. Later queries read only files that changed, and parse only files that could
+match. `duck build` leaves the same facts beside each module's object, so the first
+query after a build has little to read. Deleting `.duck/index` is always safe.
+
+For many queries in a row, `duckq serve` keeps the project in memory. Every other
+`duckq` about that project then asks it, with the same output:
+
+```powershell
+duckq serve              # in its own terminal; -p <path> for another project
+duckq serve --stop
+```
+
+It checks every file's time on each request, so edits show at once. It stops by
+itself after half an hour without a query, and only answers the user who started it.
+On Windows a running server also keeps `duckq.exe` from being rebuilt.
+
+Median of 14 queries on Hellfeather, in milliseconds, whole process:
+
+| | main (115 files) | multiplayer (251 files) |
+|---|---|---|
+| before the index | 255 | 474 |
+| `--no-cache` | 81 | 182 |
+| with the index | 21 | 26 |
+| with a server | 12 | 18 |
+
+`DUCKQ_TIMINGS=1` prints how long each phase took, and how many files were lexed and
+parsed.
+
 ## Files that don't parse
 
-A file that fails to parse gives a warning with its position. It is still searched
+A file that fails to parse gives a warning with its position, when the query could
+have matched something in it; `duckq list files` marks them all. Such a file is still searched
 for names, strings and comments, and its containers are still found by name, but
 code shapes, signatures and outlines can't see inside it.
 
@@ -100,28 +142,44 @@ code shapes, signatures and outlines can't see inside it.
   `#define`s select is seen. A function written in both branches is found once.
   Name and string searches are affected the same way; comment searches read the
   raw text, so they see every branch.
+- Test assertions (`T.IsTrue(...)`) can't be queried as code: the compiler replaces
+  them while it parses. Search for the text around them or use `Name T{`.
 - Parameter names in a signature query are ignored: `_ _(float deltaTime)` also
   finds `Intensity(float age)`.
-- `_.Foo(...)` doesn't find a method called without a receiver inside its own
-  container, since that looks the same as a call to a free function.
+- `_.Foo(...)` doesn't show a method called without a receiver inside its own
+  container, since that looks the same as a call to a free function. A note says how
+  many such places there are; `Foo(...)` finds both.
 
 ## How it works
 
-- `Index.cpp` reads the project through `BuildTool/Project.h`, the same reader `duck`
-  uses, with its glob cache on so variants that list the same folders walk them once.
-  It lexes and preprocesses every file, collects container names and macros from all
-  of them (and from `Standard/`), then parses each file on its own so one broken file
-  doesn't hide the rest. Lexing and parsing run on several threads, as in duckc. It also finds each container fragment's lines
-  from the tokens, and each file's comments from the raw text, since the lexer drops
-  them.
+- `Plan.cpp` finds the files through `BuildTool/Project.h`, the same reader `duck`
+  uses, for every variant and system. It remembers the time of each project file and
+  searched folder, and the list holds until one of them changes.
+- `Facts.cpp` describes what is kept about a file: every name in it (as sorted
+  hashes), its container fragments, declarations, strings and comments, and which
+  kinds of statements and expressions it has. Facts are flat records, the same in
+  memory and on disk. How a file parses also depends on the containers and macros of
+  other files, so its facts carry a hash of those it mentions and are dropped when
+  that changes.
+- `Store.cpp` reads and writes index files (`.dkqi`): one per project, replaced in
+  one step, checked by hash. `FrontendId.cmake` hashes the sources of the lexer, the
+  parser and the facts into them, so a changed compiler ignores old ones.
+- `Index.cpp` brings the facts up to date and loads text, tokens or syntax trees of
+  the files a query asks for. Reading, lexing and parsing is `duck::Frontend`, the
+  loader duckc itself uses.
 - `Query.cpp` sorts a query by shape. A code shape is parsed as the body of a
   synthetic function; a declaration shape is parsed as a function or a field of a
-  synthetic container. Holes become names the compiler never produces.
+  synthetic container. Holes become names the compiler never produces. It also
+  lists the names and kinds a file must have to match, which is checked on the facts
+  before the file is parsed. `--every-file` skips that check, to test it.
 - `Search.cpp` matches the pattern's syntax tree against every statement and
   expression. Node kinds and operator tokens must be equal, names may hold
   wildcards, and holes match anything. A part the pattern leaves out matches
   anything too.
 - `Output.cpp` prints `file:line:column: source line` results, code blocks, or JSON.
+- `Command.cpp` runs one command; `Server.cpp` runs them for other processes, over a
+  named pipe on Windows and a Unix socket elsewhere.
 
 Tests: `Tests/query_tool.py`, run by CTest as `tools.query`, against
-`Tests/QueryFixture` (`Game/Broken.dk` fails to parse on purpose).
+copies of `Tests/QueryFixture` (`Game/Broken.dk` fails to parse on purpose). Every
+query runs with the index, without it and through a server.

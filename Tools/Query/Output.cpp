@@ -19,7 +19,7 @@ std::string number(int value, int width) {
     return std::string(size_t(std::max(0, width - int(text.size()))), ' ') + text;
 }
 
-void printJson(std::ostream &out, const std::vector<Hit> &hits, const Index &index) {
+void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
     out << "[";
     for (size_t i = 0; i < hits.size(); ++i) {
         const auto &h = hits[i];
@@ -28,10 +28,10 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, const Index &ind
         if (!h.name.empty()) out << ", \"name\": " << jsonString(h.name);
         out << ", \"module\": " << jsonString(file.module) << ", \"file\": " << jsonString(file.display)
             << ", \"line\": " << h.line << ", \"column\": " << h.column << ", \"endLine\": " << h.endLine
-            << ", \"text\": " << jsonString(trimmed(file.lineText(h.line)));
+            << ", \"text\": " << jsonString(trimmed(index.lineText(h.file, h.line)));
         if (h.code) {
             std::string code;
-            for (int line = h.firstLine; line <= h.endLine; ++line) code += file.lineText(line) + "\n";
+            for (int line = h.firstLine; line <= h.endLine; ++line) code += index.lineText(h.file, line) + "\n";
             out << ", \"firstLine\": " << h.firstLine << ", \"code\": " << jsonString(code);
         }
         out << "}";
@@ -60,7 +60,7 @@ std::string jsonString(const std::string &text) {
     return out + "\"";
 }
 
-void print(std::ostream &out, const std::vector<Hit> &hits, const Index &index, const OutputOptions &options) {
+void print(std::ostream &out, const std::vector<Hit> &hits, Index &index, const OutputOptions &options) {
     if (options.count) {
         out << hits.size() << '\n';
         return;
@@ -73,7 +73,7 @@ void print(std::ostream &out, const std::vector<Hit> &hits, const Index &index, 
         const auto &file = index.files[h.file];
         std::string text = file.display + ':' + std::to_string(h.line) + ':' + std::to_string(h.column) + ": ";
         if (declaration(h.kind)) text += std::string(kindWord(h.kind)) + "  ";
-        return text + trimmed(file.lineText(h.line));
+        return text + trimmed(index.lineText(h.file, h.line));
     };
     for (size_t i = 0; i < hits.size();) {
         const auto &h = hits[i];
@@ -84,7 +84,7 @@ void print(std::ostream &out, const std::vector<Hit> &hits, const Index &index, 
             out << '\n';
             const int width = int(std::to_string(h.endLine).size());
             for (int line = h.firstLine; line <= h.endLine; ++line)
-                out << "  " << number(line, width) << " | " << file.lineText(line) << '\n';
+                out << "  " << number(line, width) << " | " << index.lineText(h.file, line) << '\n';
             out << '\n';
             ++i;
             continue;
@@ -102,7 +102,7 @@ void print(std::ostream &out, const std::vector<Hit> &hits, const Index &index, 
             ++end;
         if (i) out << "--\n";
         const int from = std::max(1, h.line - options.context);
-        const int to = std::min(file.lineCount(), hits[end - 1].line + options.context);
+        const int to = std::min(index.lineCount(h.file), hits[end - 1].line + options.context);
         size_t next = i;
         for (int line = from; line <= to; ++line) {
             bool printed = false;
@@ -111,7 +111,7 @@ void print(std::ostream &out, const std::vector<Hit> &hits, const Index &index, 
                 printed = true;
                 ++next;
             }
-            if (!printed) out << file.display << '-' << line << "-  " << file.lineText(line) << '\n';
+            if (!printed) out << file.display << '-' << line << "-  " << index.lineText(h.file, line) << '\n';
         }
         i = end;
     }

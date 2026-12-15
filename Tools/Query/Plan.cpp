@@ -1,0 +1,189 @@
+#include "Plan.h"
+#include "Store.h"
+#include "../../BuildTool/Project.h"
+#include <algorithm>
+#include <atomic>
+#include "Workers.h"
+
+namespace duckq {
+namespace {
+// The project files of the nearest folder, from `start` upward, that has any.
+// A folder can hold several variants (Game.dkp, Game.Web.dkp, Game.Server.dkp):
+// all of them are searched together, so no platform's files are missed.
+std::vector<fs::path> findProjects(const fs::path &start) {
+    for (auto folder = start;; folder = folder.parent_path()) {
+        std::vector<fs::path> found;
+        std::error_code error;
+        for (const auto &item : fs::directory_iterator(folder, error))
+            if (item.path().extension() == ".dkp" && item.is_regular_file(error)) found.push_back(item.path());
+        if (!found.empty()) {
+            std::sort(found.begin(), found.end());
+            return found;
+        }
+        if (folder == folder.parent_path()) return {};
+    }
+}
+} // namespace
+
+Selection Selection::find(const LoadOptions &options, const fs::path &workingFolder) {
+    Selection selection;
+    if (options.project.empty()) {
+        selection.projects = findProjects(workingFolder);
+        selection.origin = selection.projects.empty() ? workingFolder : selection.projects.front().parent_path();
+        selection.folder = selection.origin;
+        return selection;
+    }
+    const auto project = workingFolder / options.project;
+    if (!fs::exists(project)) throw std::runtime_error("not found: " + options.project.u8string());
+    selection.origin = fs::canonical(project);
+    if (selection.origin.extension() == ".dkp") {
+        selection.projects.push_back(selection.origin);
+        selection.origin = selection.origin.parent_path();
+    }
+    if (fs::is_directory(selection.origin)) selection.folder = selection.origin;
+    return selection;
+}
+std::string Selection::identity() const {
+    auto text = origin.u8string();
+    for (const auto &project : projects) text += "\n" + project.u8string();
+    return text;
+}
+fs::path Selection::indexFile() const {
+    static const char digits[] = "0123456789abcdef";
+    std::string name;
+    for (auto h = hashText(identity()); name.size() < 16; h >>= 4) name += digits[h & 15];
+    return folder / ".duck" / "index" / (name + ".dkqi");
+}
+
+Plan Plan::read(const Selection &selection) {
+    Plan plan;
+    std::map<fs::path, FileKey> touched;
+    auto watch = [&](const fs::path &path) {
+        if (!touched.count(path)) touched.emplace(path, fileKey(path.u8string()));
+    };
+    std::map<fs::path, size_t> seen;
+    auto add = [&](const fs::path &path, const std::string &module, bool own) {
+        const auto [at, added] = seen.emplace(path, plan.files.size());
+        if (added) plan.files.push_back({path.u8string(), FileRole::Source, module, own ? module : std::string()});
+        else if (own && plan.files[at->second].ownModule.empty()) plan.files[at->second].ownModule = module;
+    };
+    auto remember = [](std::vector<std::string> &names, const std::string &name) {
+        if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
+    };
+
+    if (!selection.projects.empty()) {
+        // Every project, for every system its {system} patterns can name, so
+        // Windows-, Linux- and Web-only files are all found. A file belongs to
+        // the first module that lists it.
+        duckbuild::ReadLog log;
+        log.touched = watch;
+        duckbuild::readLog = &log;
+        std::string firstError;
+        size_t loaded = 0;
+        for (const auto &path : selection.projects) {
+            bool systems = false; // Whether any pattern depends on the system.
+            for (const char *target : {"native", "linux", "wasm64"}) {
+                if (target != std::string("native") && !systems) break;
+                try {
+                    duckbuild::ProjectOptions options;
+                    options.project = path;
+                    options.target = target;
+                    const duckbuild::ProjectFile project(options);
+                    for (const auto &[id, module] : project.modules)
+                        for (const auto &pattern : module.patterns) systems = systems || pattern.find("{system}") != std::string::npos;
+                    for (const auto &[id, paths] : project.plan("")) {
+                        const bool own = project.ownModules.count(id) != 0;
+                        remember(plan.modules, id);
+                        if (own) remember(plan.ownModules, id);
+                        for (const auto &file : paths) add(file, id, own);
+                    }
+                    remember(plan.buildFolders, project.buildDir.u8string());
+                    ++loaded;
+                } catch (const std::exception &error) {
+                    if (firstError.empty()) firstError = path.filename().u8string() + ": " + error.what();
+                }
+            }
+        }
+        duckbuild::readLog = nullptr;
+        if (!loaded) throw std::runtime_error(firstError);
+    } else if (selection.folder.empty()) {
+        add(selection.origin, "", true);
+    } else {
+        std::vector<fs::path> paths;
+        watch(selection.origin);
+        for (auto it = fs::recursive_directory_iterator(selection.origin, fs::directory_options::skip_permission_denied);
+             it != fs::recursive_directory_iterator(); ++it) {
+            const auto name = it->path().filename().u8string();
+            if (it->is_directory()) {
+                if (name.empty() || name[0] == '.' || name == "build") it.disable_recursion_pending();
+                else watch(it->path());
+            } else if (it->path().extension() == ".dk" && it->is_regular_file()) paths.push_back(fs::canonical(it->path()));
+        }
+        std::sort(paths.begin(), paths.end());
+        for (const auto &path : paths) add(path, "", true);
+    }
+
+    // The standard library (Net, Http, Json, DB, Crypto) reaches duckc as
+    // built-in interfaces; its container names come from its sources here.
+#ifdef DUCK_SOURCE_DIR
+    std::error_code missing;
+    const auto standard = fs::u8path(DUCK_SOURCE_DIR) / "Standard";
+    watch(standard);
+    for (const auto &library : fs::directory_iterator(standard, missing)) {
+        if (!library.is_directory()) continue;
+        watch(library.path());
+        for (const auto &item : fs::directory_iterator(library.path(), missing))
+            if (item.path().extension() == ".dk" && !seen.count(item.path()))
+                plan.files.push_back({item.path().u8string(), FileRole::Standard, {}, {}});
+    }
+#endif
+    for (const auto &[path, key] : touched) plan.watches.push_back({path.u8string(), key});
+    return plan;
+}
+
+bool Plan::current() const {
+    std::atomic<bool> same{true};
+    duck::parallelFor(watches.size(), [&](size_t i) {
+        if (same && fileKey(watches[i].path) != watches[i].key) same = false;
+    });
+    return same;
+}
+
+std::string Plan::save(const std::string &identity) const {
+    ByteWriter out;
+    out.text(identity);
+    auto texts = [&](const std::vector<std::string> &values) {
+        out.number(values.size());
+        for (const auto &value : values) out.text(value);
+    };
+    texts(modules), texts(ownModules), texts(buildFolders);
+    out.number(watches.size());
+    for (const auto &w : watches) out.text(w.path), out.number(w.key.size), out.number(std::uint64_t(w.key.time));
+    out.number(files.size());
+    for (const auto &f : files) out.text(f.path), out.number(std::uint64_t(f.role)), out.text(f.module), out.text(f.ownModule);
+    return std::move(out.bytes);
+}
+bool Plan::load(const std::string &bytes, const std::string &identity, Plan &plan) {
+    try {
+        ByteReader in(bytes);
+        if (in.text() != identity) return false;
+        auto texts = [&](std::vector<std::string> &values) {
+            for (auto n = in.number(); n; --n) values.push_back(in.text());
+        };
+        texts(plan.modules), texts(plan.ownModules), texts(plan.buildFolders);
+        for (auto n = in.number(); n; --n) {
+            Watch w;
+            w.path = in.text(), w.key.size = in.number(), w.key.time = std::int64_t(in.number());
+            plan.watches.push_back(std::move(w));
+        }
+        for (auto n = in.number(); n; --n) {
+            PlannedFile f;
+            f.path = in.text(), f.role = FileRole(in.number()), f.module = in.text(), f.ownModule = in.text();
+            plan.files.push_back(std::move(f));
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+} // namespace duckq

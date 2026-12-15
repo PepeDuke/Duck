@@ -11,11 +11,36 @@
 namespace duck {
 // Stage artifacts belong to the caller. No stage uses global mutable state,
 // except the table of source paths that tokens index (see SourceId).
-std::vector<Token> lex(const std::string &source, SourceId sourceName = 0);
+// A comment: where its marker is, and its text without the markers.
+struct Comment {
+  int line, column;
+  std::string text;
+};
+// With `comments`, also keeps the comments, which are no tokens; a source that
+// fails to lex leaves those before the error.
+std::vector<Token> lex(const std::string &source, SourceId sourceName = 0, std::vector<Comment> *comments = nullptr);
 // Collects type names across all units, qualified by the static bodies that
 // enclose them (`Name.Space`). An enum name is recorded both as Name and as
 // #@Name so the parser can tell enums from containers.
 void collectContainerNames(const std::vector<Token> &tokens, std::set<std::string> &names);
+// One brace block of a container declaration. `Player { } #{ } T{ }` is one
+// fragment with three blocks.
+enum class BlockKind : std::uint8_t { Instance, Static, Getter, Setter, Test, Enum };
+struct Block {
+  BlockKind kind;
+  int line, endLine;
+};
+// One declaration of a container or enum. The same name can have several, in
+// one file or many: they merge.
+struct Fragment {
+  std::string name; // Qualified, as in Game.Inner.
+  bool isEnum = false;
+  int line, endLine; // The header line through the last block's closing brace.
+  std::vector<Block> blocks;
+};
+// Finds one file's container and enum declarations where collectContainerNames
+// does, so it also works on a file that does not parse.
+std::vector<Fragment> collectFragments(const std::vector<Token> &tokens);
 // Resolves #define, #if, and #else over one file's tokens, before any names
 // are collected, so an inactive branch publishes nothing. A define is visible
 // from its line to the end of its file and to nothing but #if and #define.

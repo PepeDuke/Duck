@@ -1,8 +1,13 @@
-"""duckq: every query shape against the QueryFixture project."""
+"""duckq: every query shape against the QueryFixture project, without an index,
+with one, and through a server; and what keeps the index and server up to date."""
 import argparse
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 # Tests/json.py would shadow the standard json module.
@@ -14,13 +19,56 @@ parser.add_argument("--query", required=True)
 options, rest = parser.parse_known_args()
 options.query = str(Path(options.query).resolve())
 
-FIXTURE = Path(__file__).resolve().parent / "QueryFixture"
+# Copied, so that indexes and edits stay out of the repository.
+SOURCE = Path(__file__).resolve().parent / "QueryFixture"
+TEMP = tempfile.TemporaryDirectory(prefix="duckq-test-")
+
+
+def copy_fixture(name):
+    folder = Path(TEMP.name).resolve() / name
+    shutil.copytree(SOURCE, folder, ignore=shutil.ignore_patterns(".duck"))
+    return folder
+
+
+FIXTURE = copy_fixture("shapes")
+MODE = []  # Options every query of a test class gets.
 ITEM, PLAYER, MORE = "Core/Item.dk", "Game/Player.dk", "Game/PlayerMore.dk"
 
 
-def duckq(*args):
-    return subprocess.run([options.query, *args], cwd=FIXTURE, capture_output=True, text=True,
-                          encoding="utf-8", timeout=60)
+def duckq(*args, folder=None, timings=False):
+    env = {**os.environ, "DUCKQ_TIMINGS": "1"} if timings else os.environ
+    return subprocess.run([options.query, *MODE, *args], cwd=folder or FIXTURE, capture_output=True, text=True,
+                          encoding="utf-8", timeout=60, env=env)
+
+
+def index_files(folder):
+    return list((folder / ".duck" / "index").glob("*.dkqi"))
+
+
+class Server:
+    """A duckq serve for a folder, stopped at the end of a with block."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def __enter__(self):
+        self.process = subprocess.Popen([options.query, "serve"], cwd=self.folder, stdout=subprocess.PIPE, text=True)
+        assert "serving" in self.process.stdout.readline()
+        return self
+
+    def stop(self):
+        return subprocess.run([options.query, "serve", "--stop"], cwd=self.folder, capture_output=True, timeout=60).returncode
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.stop()
+        try:
+            self.process.wait(20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            raise
+        finally:
+            self.process.stdout.close()
 
 
 def found(*args):
@@ -32,6 +80,8 @@ def found(*args):
 
 
 class Shapes(unittest.TestCase):
+    """Runs with an index, which the first query writes."""
+
     def check(self, query, *expected):
         args = query if isinstance(query, list) else [query]
         self.assertEqual(found(*args), list(expected), query)
@@ -114,6 +164,173 @@ class Shapes(unittest.TestCase):
         self.assertIn("Main()", duckq("list", "functions").stdout)
         self.assertEqual(duckq("Nothing.Like.This()").returncode, 1)
         self.assertEqual(duckq("_ :: (").returncode, 2)
+
+    def test_wildcards_in_code(self):
+        spawns = [("Core/Item.dk", 27), (MORE, 5), (MORE, 24)]
+        self.check("Sp*(...)", *spawns)
+        self.check("*awn(...)", *spawns)
+        self.check("S*wn(...)", *spawns)
+        self.check("World.Sp*(...)", *spawns[1:])
+        self.check("Wor*.Spawn(...)", *spawns[1:])
+        self.check("_.Room* += _", (PLAYER, 12), (MORE, 6))
+        self.check("_.*ooms += _", (PLAYER, 12), (MORE, 6))
+        self.check("_ Pi*(...)", (MORE, 3))
+        self.check("Play*(...)", (PLAYER, 29), (MORE, 23))  # Constructors, which the parser tells from calls.
+        # Still a pointer, and still a multiplication.
+        self.check("Item* _ :: null", (PLAYER, 5))
+        self.assertIn("binary '*'", duckq("--explain", "Speed * _").stdout)
+        self.assertIn("binary '*'", duckq("--explain", "_ = Speed*2").stdout)
+        self.assertIn("parameters: Item* int", duckq("--explain", "_ _(Item*, int)").stdout)
+
+    def test_any_receiver(self):
+        self.check("_.Rooms", (PLAYER, 7), (PLAYER, 12), (PLAYER, 19), (PLAYER, 30), (MORE, 6))
+        self.check("_.Update()", (PLAYER, 15))
+        self.check("_ _.Update(float)", (PLAYER, 15))
+        self.check("_ T{", (PLAYER, 26))
+
+    def test_note_on_calls_without_a_receiver(self):
+        result = duckq("_.Spawn(...)")
+        self.assertEqual(len(result.stdout.splitlines()), 2)
+        self.assertIn("note: 1 more place matches without a receiver", result.stderr)
+        alone = duckq("_.Spawn(1)")  # Only `::Spawn(1)` has that argument.
+        self.assertEqual((alone.returncode, alone.stdout), (1, ""))
+        self.assertIn("note: 1 place matches without a receiver", alone.stderr)
+        self.assertNotIn("note:", duckq("_.Spawn(1)", "in", "Player").stderr)
+        self.assertNotIn("note:", duckq("Spawn(...)").stderr)
+        self.assertNotIn("note:", duckq("_.Get(...)").stderr)
+
+    def test_filters_hide_nothing(self):
+        """Looking into every file finds what looking into those that could match does."""
+        for query in ("Spawn", "Sp*", "*un*", "Player", "Player.", "Player.Update()", "Get()", "Item* _", "Item* _ :: null",
+                      "int _(Item&, ...)", "_ Update(float)", "Spawn(...)", "_.Get()", "?_.Get()", "_..Update(_)", "_ :: _",
+                      "_ :: World.Spawn(_)", "_ :: World.Sp*(...)", "return ::_", "_.Rooms += _", "_ += _", "for _ : _", "_.Len",
+                      "P{ ... }", "(long)1", "float _ = 2.0", "Player _", "Item _", "_ * _", "_.G*(...)", "Sp*(...)", "*awn(...)", "Play*(...)", "_.Rooms", "_.Update()", "_.*ooms += _",
+                      "Core.Missing(...)"):
+            for extra in ([], ["-i"]):
+                self.assertEqual(found(*extra, query), found(*extra, "--every-file", query), (extra, query))
+
+
+class ShapesUncached(Shapes):
+    def setUp(self):
+        MODE[:] = ["--no-cache"]
+        self.addCleanup(MODE.clear)
+
+
+class ShapesServed(Shapes):
+    @classmethod
+    def setUpClass(cls):
+        server = Server(FIXTURE)
+        server.__enter__()
+        cls.addClassCleanup(server.__exit__)
+
+
+class Upkeep(unittest.TestCase):
+    """The index and the server after the project changes."""
+
+    def setUp(self):
+        self.folder = copy_fixture(self.id().rsplit(".", 1)[-1])
+
+    def ask(self, *args):
+        """The results, and how many files were lexed and parsed for them."""
+        result = duckq("--json", *args, folder=self.folder, timings=True)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        counts = re.findall(r"\((\d+) files lexed, (\d+) parsed\)", result.stderr)[-1]
+        return [(hit["file"], hit["line"]) for hit in json.loads(result.stdout)], tuple(map(int, counts))
+
+    def edit(self, name, old, new):
+        path = self.folder / name
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_second_query_reads_nothing(self):
+        first, _ = self.ask("Update()")
+        self.assertEqual(len(index_files(self.folder)), 1)
+        self.assertEqual(self.ask("Update()"), (first, (0, 0)))
+
+    def test_no_cache_leaves_nothing(self):
+        duckq("--no-cache", "Player", folder=self.folder)
+        self.assertFalse((self.folder / ".duck").exists())
+
+    def changes(self):
+        """Each kind of change shows in the next query."""
+        self.ask("list", "functions")
+        self.assertEqual(self.ask("Renamed()")[0], [])
+
+        self.edit(PLAYER, "Update(float deltaTime)", "Renamed(float deltaTime)")
+        self.assertEqual(self.ask("Renamed()"), ([(PLAYER, 15)], (1, 1)))
+
+        (self.folder / "Game/New.dk").write_text("Fresh\n{\n    Renamed()\n    {\n    }\n}\n", encoding="utf-8")
+        self.assertEqual(self.ask("Renamed()")[0], [("Game/New.dk", 3), (PLAYER, 15)])
+
+        (self.folder / "Game/New.dk").unlink()
+        self.assertEqual(self.ask("Renamed()")[0], [(PLAYER, 15)])
+
+        # A new folder is found by a ** pattern that was searched before.
+        (self.folder / "Core/Deep/Er").mkdir(parents=True)
+        (self.folder / "Core/Deep/Er/More.dk").write_text("Below\n{\n    int X\n}\n", encoding="utf-8")
+        self.assertEqual(self.ask("Below")[0], [("Core/Deep/Er/More.dk", 1)])
+
+        self.edit("Query.dkp", 'sources = ["Core/**/*.dk"]', 'sources = ["Core/*.dk"]')
+        self.assertEqual(self.ask("Below")[0], [])
+
+    def test_changes_with_index(self):
+        self.changes()
+
+    def test_changes_with_server(self):
+        with Server(self.folder):
+            self.changes()
+
+    def test_container_elsewhere_changes_a_parse(self):
+        """Facts of an unchanged file are dropped when a name it uses gets a new meaning."""
+        (self.folder / "Game/Use.dk").write_text("Use()\n{\n    Gadget thing(1)\n}\n", encoding="utf-8")
+        self.ask("list", "functions")
+        (self.folder / "Core/Gadget.dk").write_text("Gadget\n{\n    Gadget(int x)\n    {\n    }\n}\n", encoding="utf-8")
+        self.assertEqual(self.ask("Gadget _")[0], [("Game/Use.dk", 3)])
+        uncached = duckq("--no-cache", "--json", "Gadget _", folder=self.folder).stdout
+        self.assertEqual(duckq("--json", "Gadget _", folder=self.folder).stdout, uncached)
+
+    def test_damaged_index(self):
+        expected, _ = self.ask("Update()")
+        path = index_files(self.folder)[0]
+        whole = path.read_bytes()
+        middle = len(whole) // 2
+        for damaged in (b"", whole[:20], whole[:middle], whole[:-9], bytes(8) + whole[8:],
+                        whole[:middle] + bytes(b ^ 255 for b in whole[middle:middle + 64]) + whole[middle + 64:],
+                        whole[:32] + b"\xff" * 8 + whole[40:]):
+            path.write_bytes(damaged)
+            self.assertEqual(self.ask("Update()")[0], expected, len(damaged))
+        self.assertEqual(self.ask("Update()"), (expected, (0, 0)))
+
+    def test_queries_at_once(self):
+        expected = duckq("--no-cache", "--json", "Spawn", folder=self.folder).stdout
+        running = [subprocess.Popen([options.query, "--json", "Spawn"], cwd=self.folder, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                   for _ in range(8)]
+        for process in running:
+            self.assertEqual(process.communicate(timeout=60)[0], expected)
+        self.assertEqual(self.ask("Spawn")[1][1], 0)
+        self.assertEqual([p.name for p in (self.folder / ".duck/index").glob("*.tmp")], [])
+
+    def test_reader_that_leaves(self):
+        """As in `duckq ... | head`: the index is still written whole."""
+        process = subprocess.Popen([options.query, "list", "functions"], cwd=self.folder, stdout=subprocess.PIPE)
+        process.stdout.close()
+        process.wait(60)
+        self.assertEqual(self.ask("list", "functions")[1], (0, 0))
+
+    def test_server_lifetime(self):
+        self.assertEqual(Server(self.folder).stop(), 1)  # None runs yet.
+        with Server(self.folder) as server:
+            again = duckq("serve", folder=self.folder)
+            self.assertEqual(again.returncode, 2)
+            self.assertIn("runs already", again.stderr)
+            self.assertEqual(self.ask("Update()", "in", "Player")[0], [(PLAYER, 15)])
+            # Another folder of the same project, and paths printed from there.
+            inner = duckq("Update()", folder=self.folder / "Game")
+            self.assertTrue(inner.stdout.startswith("Player.dk:15"), inner.stdout)
+            self.assertEqual(server.stop(), 0)
+            self.assertEqual(server.process.wait(20), 0)
+        self.assertEqual(self.ask("Update()")[0], [(PLAYER, 15)])  # Runs by itself again.
 
 
 if __name__ == "__main__":

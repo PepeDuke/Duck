@@ -233,6 +233,10 @@ instead of the module's sources, which skips lexing them and parsing most of
 them; the build prints how many interfaces were up to date. A stale or missing
 interface is never waited for: the dependent reads the sources, and the
 module's own compile publishes a fresh interface for the next build.
+
+Every module also gets a `<module>.dkqi`, which only [duckq](../Tools/Query/README.md)
+reads: what it keeps about each source file, so a query after a build need not
+parse them (`duckc --query-facts`).
 Distributing libraries without sources is future work.
 
 Builds are incremental. Each compiled module also publishes `<module>.stamp`,

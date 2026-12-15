@@ -1152,6 +1152,7 @@ static void compileModules(const Project& project, const Plan& sources, const st
                     const auto dki = directory / (id + ".dki");
                     command.insert(command.end() - 2, {"--interface", dki.u8string(), "--interface-key", interfaces.keys.at(id)});
                 }
+                command.insert(command.end() - 2, {"--query-facts", (directory / (id + ".dkqi")).u8string()});
                 if (!target.duckcTarget().empty()) command.insert(command.begin() + 1, {"--target", target.duckcTarget()});
                 // A release program leaves static memory to the system at exit.
                 if (optimize != "-O0") command.insert(command.begin() + 1, "--release");
@@ -1321,6 +1322,8 @@ static void build(const Options& options, const fs::path& bin) {
         objects.push_back(object.u8string());
         artifacts.insert(artifacts.end(), {ir, object});
         if (id != project.entry) artifacts.push_back(work.path / (id + ".dki"));
+        // Only duckq reads it, so a build does not depend on it.
+        if (const auto facts = work.path / (id + ".dkqi"); fs::is_regular_file(facts)) artifacts.push_back(facts);
         // Published last, so a stamp never describes outputs it did not replace.
         writeStamp(stamp, objectKeys[id]);
         artifacts.push_back(stamp);

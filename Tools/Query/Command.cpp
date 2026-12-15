@@ -1,0 +1,255 @@
+#include "Command.h"
+#include "Output.h"
+#include <algorithm>
+#include <cstdlib>
+#include <ostream>
+
+namespace duckq {
+namespace {
+const char *const Usage = R"(duckq: search Duck code by writing the code you are looking for
+
+usage: duckq [options] <query> [in <scope>]
+       duckq [options] list containers|functions|enums|statics|tests|modules|files
+       duckq serve [-p <path>] [--stop]
+
+A query is Duck with holes: _ is any one name, type or expression, ... is any
+number of arguments, parameters or statements, and * inside a name is a
+wildcard. Its shape says what it finds:
+
+  Player                 all code of container Player, from every file
+  Player #{   Player T{  only its static (or @{ ={ { T{) blocks
+  Tier #@                enum Tier
+  Player.                outline: fields, methods, statics, tests
+  Spawn()                declarations of Spawn, every overload, with code
+  Player.Update()        one method
+  int _(Item&, ...)      functions with that signature (_ Name(...) for any result)
+  Item* _                fields, statics and locals of that type
+  Item* _ :: null        only owning ones
+  Spawn(...)             calls of Spawn (arguments make it a use)
+  _.Spawn(...)           method calls      _..Tick(...)   duck calls
+  ?_.Tick(...)           guarded calls     _ :: Item()    owning allocations
+  _ :: _                 ownership moves   return ::_     handed-off ownership
+  _.Rooms += _           appends to Rooms  for _ : _.Rooms   loops over Rooms
+  P{ ... }               task starts       ${ ... }       ordered blocks
+  "hello"                string literals containing hello
+  // TODO                comments containing TODO
+  Spawn                  (no container named Spawn) its declarations and every use
+
+Add `in <scope>` to search only inside a module, a container, a function
+written with (), or a folder or file: duckq _ :: _ in Player.Update()
+
+options:
+  -p <path>     a .dkp project, a folder or a .dk file (default: every .dkp
+                in the nearest folder that has one, else every .dk here)
+  --refs        also search referenced library projects
+  --json        print results as JSON
+  -c, --count   print only the number of results
+  -C <n>        show n lines of context around each line result
+  -i            ignore case in names, text and comments
+  --explain     show how the query was read, without searching
+  --every-file  parse files that cannot match too; only useful to check duckq
+  --no-cache    neither read nor write the index in .duck/index
+
+`duckq serve` keeps the project in memory and answers every other duckq about
+it, until --stop or half an hour without a query.
+
+Exit status: 0 when something was found, 1 when nothing was, 2 on an error.
+)";
+
+struct Options {
+    LoadOptions load;
+    OutputOptions output;
+    SearchOptions search;
+    bool explain = false, help = false;
+    std::vector<std::string> words;
+};
+// Throws std::runtime_error for an option without its value.
+Options readOptions(const std::vector<std::string> &arguments) {
+    Options options;
+    for (size_t i = 1; i < arguments.size(); ++i) {
+        const auto &a = arguments[i];
+        auto value = [&]() -> const std::string & {
+            if (++i >= arguments.size()) throw std::runtime_error(a + " needs a value");
+            return arguments[i];
+        };
+        if (a == "-h" || a == "--help" || a == "help") options.help = true;
+        else if (a == "-p" || a == "--project") options.load.project = fs::u8path(value());
+        else if (a == "--refs") options.load.references = true;
+        else if (a == "--no-cache") options.load.cache = false;
+        else if (a == "--json") options.output.json = true;
+        else if (a == "-c" || a == "--count") options.output.count = true;
+        else if (a == "-C") {
+            const auto &lines = value();
+            try {
+                options.output.context = std::max(0, std::stoi(lines));
+            } catch (const std::exception &) {
+                throw std::runtime_error("-C needs a number of lines, not " + lines);
+            }
+        } else if (a == "-i") options.search.ignoreCase = true;
+        else if (a == "--explain") options.explain = true;
+        else if (a == "--every-file") options.search.everyFile = true;
+        else if (a == "--") {
+            options.words.insert(options.words.end(), arguments.begin() + long(i) + 1, arguments.end());
+            break;
+        } else options.words.push_back(a);
+    }
+    return options;
+}
+
+// "game/Player.dk:4:1: does not parse, ...": the error reads "path:line:column:
+// error: message"; keep the position and the message, with the path as duckq
+// prints it.
+void warn(std::ostream &error, const SourceFile &file) {
+    std::string reason(file.facts.error());
+    reason = reason.substr(0, reason.find('\n'));
+    auto where = file.display;
+    if (const auto at = reason.find(": error: "); at != std::string::npos) {
+        const auto position = reason.substr(0, at);
+        const auto column = position.rfind(':');
+        const auto line = column == std::string::npos || column == 0 ? std::string::npos : position.rfind(':', column - 1);
+        if (line != std::string::npos) where += position.substr(line);
+        reason = reason.substr(at + 9);
+    }
+    error << "duckq: warning: " << where << ": does not parse, so only names, text and comments are searched in this file: "
+          << reason << '\n';
+}
+
+int listFiles(Index &index, std::ostream &out) {
+    std::vector<size_t> files;
+    for (size_t i = 0; i < index.files.size(); ++i)
+        if (index.files[i].searched) files.push_back(i);
+    index.need(files, Index::Level::Declarations);
+    for (const auto i : files) {
+        const auto &file = index.files[i];
+        out << file.display;
+        if (!file.module.empty()) out << "  (" << file.module << ")";
+        if (file.facts.flags() & (LexFailed | ParseFailed)) out << "  [does not parse]";
+        out << '\n';
+    }
+    return files.empty() ? 1 : 0;
+}
+
+int answer(Options &options, Index &index, std::ostream &out, std::ostream &error) {
+    auto &words = options.words;
+    // `list <kind>`, unless `list` is a name being searched for.
+    static const std::pair<const char *, ListKind> kinds[] = {{"containers", ListKind::Containers}, {"functions", ListKind::Functions},
+                                                              {"enums", ListKind::Enums}, {"statics", ListKind::Statics},
+                                                              {"tests", ListKind::Tests}};
+    if (words.size() == 2 && words[0] == "list") {
+        if (words[1] == "modules") {
+            for (const auto &module : index.modules) out << module << '\n';
+            return index.modules.empty() ? 1 : 0;
+        }
+        if (words[1] == "files") return listFiles(index, out);
+        for (const auto &[name, kind] : kinds)
+            if (words[1] == name) {
+                const auto hits = list(kind, index);
+                print(out, hits, index, options.output);
+                return hits.empty() ? 1 : 0;
+            }
+    }
+
+    // The shell splits an unquoted query into words; joining them with spaces
+    // gives the query back, so `duckq _ :: Item() in Player` needs no quotes.
+    std::string scope;
+    if (words.size() >= 3 && words[words.size() - 2] == "in") {
+        scope = words.back();
+        words.resize(words.size() - 2);
+    }
+    std::string written;
+    for (const auto &w : words) written += (written.empty() ? "" : " ") + w;
+
+    const auto query = Query::parse(written, index);
+    if (options.explain) {
+        out << explain(query);
+        return 0;
+    }
+    std::vector<Range> ranges;
+    if (!scope.empty()) {
+        ranges = scopeRanges(scope, index);
+        options.search.scope = &ranges;
+    }
+    const auto found = search(query, index, options.search);
+    index.phase(("search " + std::to_string(found.candidates) + " files that could match").c_str());
+    for (const auto i : found.unparsed) warn(error, index.files[i]);
+    print(out, found.hits, index, options.output);
+    if (found.hits.empty() && !options.output.json && !options.output.count) error << "duckq: nothing matches " << written << '\n';
+    // Without this an empty answer reads as "nobody calls it".
+    if (found.withoutReceiver)
+        error << "duckq: note: " << found.withoutReceiver << (found.hits.empty() ? "" : " more")
+              << (found.withoutReceiver == 1 ? " place matches" : " places match")
+              << " without a receiver (a method called inside its own container, or a free function); leave out `_.` to see "
+              << (found.withoutReceiver == 1 ? "it" : "them") << " too\n";
+    return found.hits.empty() ? 1 : 0;
+}
+} // namespace
+
+bool timingsWanted() {
+#ifdef _MSC_VER
+    char *setting = nullptr;
+    size_t size = 0;
+    _dupenv_s(&setting, &size, "DUCKQ_TIMINGS");
+    const bool wanted = setting != nullptr;
+    std::free(setting);
+    return wanted;
+#else
+    return std::getenv("DUCKQ_TIMINGS") != nullptr;
+#endif
+}
+
+bool servable(const std::vector<std::string> &arguments, LoadOptions &load) {
+    try {
+        const auto options = readOptions(arguments);
+        load = options.load;
+        return !options.help && !options.words.empty() && options.load.cache;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &workingFolder, std::ostream &out,
+                   std::ostream &error, bool timings, Resident *resident) {
+    Outcome outcome;
+    Resident own;
+    if (!resident) resident = &own;
+    try {
+        auto options = readOptions(arguments);
+        if (options.help) {
+            out << Usage;
+            return outcome;
+        }
+        if (options.words.empty()) {
+            error << Usage;
+            outcome.status = 2;
+            return outcome;
+        }
+        const auto selection = Selection::find(options.load, workingFolder);
+        if (const auto identity = selection.identity(); !resident->index || resident->identity != identity) {
+            resident->index = std::make_unique<Index>(selection, options.load.cache);
+            resident->identity = identity;
+        }
+        auto &index = *resident->index;
+        index.timings = timings ? &error : nullptr;
+        index.refresh();
+        index.view(options.load.references, workingFolder);
+        try {
+            outcome.status = answer(options, index, out, error);
+            index.phase("answer");
+        } catch (const std::exception &e) {
+            error << "duckq: " << e.what() << '\n';
+            outcome.status = 2;
+        }
+        // What was read for this query is kept for the next one, written
+        // while the answer is on its way out.
+        if (auto store = index.unsaved())
+            outcome.writer = std::thread([store = std::move(store), path = index.indexFile()] { writeStore(path, *store); });
+    } catch (const std::exception &e) {
+        error << "duckq: " << e.what() << '\n';
+        outcome.status = 2;
+    }
+    // The process is about to end: the system takes the memory back faster
+    // than freeing every tree would.
+    if (resident == &own) own.index.release();
+    return outcome;
+}
+} // namespace duckq

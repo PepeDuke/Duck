@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(Duck VERSION 0.1.0 LANGUAGES C CXX)
 
 set(DUCK_COMPILER_SOURCES
-  Lexer.cpp Preprocessor.cpp Parser.cpp Symbols.cpp
+  Lexer.cpp Preprocessor.cpp Parser.cpp Frontend.cpp Symbols.cpp
   Semantics.cpp Codegen.cpp Pipeline.cpp TextRuntime.cpp HeapRuntime.cpp
   CalendarRuntime.cpp WideRuntime.cpp BigRuntime.cpp
   DecimalRuntime.cpp CollectionRuntime.cpp
@@ -41,16 +41,45 @@ else()
   endif()
 endif()
 
-# duckq searches a project's code by shape: it parses every source with the
-# compiler front end and reads projects as the build tool does.
-add_executable(duckq Tools/Query/main.cpp Tools/Query/Index.cpp Tools/Query/Query.cpp
-  Tools/Query/Search.cpp Tools/Query/Output.cpp)
-target_link_libraries(duckq PRIVATE duck_compiler)
+# What duckq keeps about a source file, and the index files it goes into. duckc
+# writes them too, so a build leaves them ready. They only fit the front end
+# that made them, which FrontendId.h names: a hash of these sources.
+set(duck_facts_sources Tools/Query/Facts.cpp Tools/Query/Facts.h Tools/Query/Store.cpp Tools/Query/Store.h)
+set(duck_frontend_sources ${duck_facts_sources} Compiler/Public/Syntax.h Compiler/Public/Pipeline.h Compiler/Public/Frontend.h
+  Compiler/Private/Lexer.cpp Compiler/Private/Preprocessor.cpp Compiler/Private/Parser.cpp Compiler/Private/Frontend.cpp
+  Compiler/Private/Literals.h Compiler/Private/Unicode.h Standard/DB/Sql.cpp)
+list(TRANSFORM duck_frontend_sources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
+set(duck_frontend_id ${CMAKE_CURRENT_BINARY_DIR}/query/FrontendId.h)
+string(JOIN "|" duck_frontend_list ${duck_frontend_sources})
+add_custom_command(OUTPUT ${duck_frontend_id}
+  COMMAND ${CMAKE_COMMAND} "-DSOURCES=${duck_frontend_list}" -DOUTPUT=${duck_frontend_id}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/Tools/Query/FrontendId.cmake
+  DEPENDS ${duck_frontend_sources} Tools/Query/FrontendId.cmake VERBATIM)
+add_library(duck_facts STATIC ${duck_facts_sources} ${duck_frontend_id})
+target_link_libraries(duck_facts PUBLIC duck_compiler)
+target_link_libraries(duckc PRIVATE duck_facts)
+target_include_directories(duck_facts PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/query)
+
+# duckq searches a project's code by shape: it parses the sources that could
+# match with the compiler front end and reads projects as the build tool does.
+add_executable(duckq Tools/Query/main.cpp Tools/Query/Command.cpp Tools/Query/Server.cpp Tools/Query/Plan.cpp Tools/Query/Index.cpp
+  Tools/Query/Query.cpp Tools/Query/Search.cpp Tools/Query/Output.cpp)
+target_link_libraries(duckq PRIVATE duck_facts)
 # The standard library's sources, read for its container names.
 target_compile_definitions(duckq PRIVATE DUCK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+# A folder on PATH to keep a copy of duckq in, so it runs from anywhere. Adding
+# the build folder to PATH instead would also change which duckc `duck` finds.
+set(DUCKQ_INSTALL_DIR "" CACHE PATH "Folder on PATH that each Release build copies duckq into")
+if(DUCKQ_INSTALL_DIR)
+  add_custom_command(TARGET duckq POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Release>,copy_if_different,true> $<TARGET_FILE:duckq> ${DUCKQ_INSTALL_DIR}/$<TARGET_FILE_NAME:duckq>
+    VERBATIM)
+endif()
 if(MSVC)
+  target_compile_options(duck_facts PRIVATE /W4 /permissive- /utf-8)
   target_compile_options(duckq PRIVATE /W4 /permissive- /utf-8)
 else()
+  target_compile_options(duck_facts PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(duckq PRIVATE -Wall -Wextra -Wpedantic)
   if(MINGW)
     target_link_options(duckq PRIVATE -municode)

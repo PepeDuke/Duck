@@ -52,9 +52,10 @@ inline Strings strings(const toml::node* node, const std::string& location, bool
     return result;
 }
 inline std::string name(const std::string& value, const std::string& location) {
-    if (!std::regex_match(value, std::regex("[A-Za-z][A-Za-z0-9_-]*")))
+    static const std::regex valid("[A-Za-z][A-Za-z0-9_-]*"), reserved("con|prn|aux|nul|com[1-9]|lpt[1-9]");
+    if (!std::regex_match(value, valid))
         fail(location + " must start with a letter and contain only letters, digits, _ or -");
-    if (std::regex_match(lower(value), std::regex("con|prn|aux|nul|com[1-9]|lpt[1-9]")))
+    if (std::regex_match(lower(value), reserved))
         fail(location + " is a reserved filename");
     return value;
 }
@@ -125,49 +126,71 @@ inline bool match(const std::string& pattern, const std::string& filename) {
     return p == pattern.size();
 }
 
-// When set, glob remembers what each pattern matched and walks the folders
-// only the first time. duckq sets it: it reads several variants of one
-// project, which list the same sources. The build tool reads once, uncached.
-inline bool cacheGlobs = false;
+// What reading projects touched, for a caller that reads several variants of
+// one project or wants to know later whether reading again would differ.
+// duckq sets one; the build tool reads once and needs none.
+struct ReadLog {
+    std::map<fs::path, Paths> globs; // What each pattern matched, so its folders are walked once.
+    // Called before a project file, a searched folder or a fixed part of a
+    // pattern is looked at, which may be missing.
+    std::function<void(const fs::path&)> touched;
+};
+inline ReadLog* readLog = nullptr;
 
-inline Paths walkGlob(const fs::path& full);
-inline Paths glob(const fs::path& root, const std::string& pattern) {
-    auto full = fs::absolute(root / fs::u8path(pattern));
-    if (!cacheGlobs) return walkGlob(full);
-    static std::map<fs::path, Paths> cache;
-    auto found = cache.find(full);
-    if (found == cache.end()) found = cache.emplace(full, walkGlob(full)).first;
-    return found->second;
-}
+// The files a full pattern matches, as canonical paths. Asking the system for
+// a canonical path is slow, so it happens once for the folder where the search
+// starts; below it, a name read from a folder is already exact.
 inline Paths walkGlob(const fs::path& full) {
     Paths components;
     for (const auto& component : full.relative_path()) components.push_back(component);
     Paths result;
     std::set<fs::path> active;
-    std::function<void(const fs::path&, size_t)> walk = [&](const fs::path& current, size_t index) {
+    // `real` is the canonical path of an existing folder, or empty when current
+    // has not been looked at yet.
+    std::function<void(const fs::path&, fs::path, size_t)> walk = [&](const fs::path& current, fs::path real, size_t index) {
         if (index == components.size()) {
+            if (readLog && readLog->touched) readLog->touched(current);
             if (fs::is_regular_file(current)) result.push_back(fs::canonical(current));
             return;
         }
         auto part = components[index].u8string();
         if (part.find_first_of("*?[") == std::string::npos) {
-            walk(current / components[index], index + 1);
+            walk(current / components[index], {}, index + 1);
             return;
         }
-        if (part == "**") walk(current, index + 1);
-        if (!fs::is_directory(current)) return;
-        auto real = fs::canonical(current);
+        if (readLog && readLog->touched) readLog->touched(current);
+        if (part == "**") walk(current, real, index + 1);
+        if (real.empty()) {
+            if (!fs::is_directory(current)) return;
+            real = fs::canonical(current);
+        }
         if (!active.insert(real).second) return; // Stop recursive symlink loops.
         for (const auto& item : fs::directory_iterator(current)) {
             auto filename = item.path().filename().u8string();
+            size_t next = index;
             if (part == "**") {
-                if (!filename.empty() && filename[0] != '.') walk(item.path(), index);
-            } else if (match(part, filename)) walk(item.path(), index + 1);
+                if (filename.empty() || filename[0] == '.') continue;
+            } else if (match(part, filename)) next = index + 1;
+            else continue;
+            // The folder listing already tells what an item is, unless it is a link.
+            const auto type = item.symlink_status().type();
+            if (type == fs::file_type::regular) {
+                if (next == components.size() || (part == "**" && index + 1 == components.size())) result.push_back(real / item.path().filename());
+            } else if (type == fs::file_type::directory) {
+                if (next < components.size()) walk(item.path(), real / item.path().filename(), next);
+            } else walk(item.path(), {}, next);
         }
         active.erase(real);
     };
-    walk(full.root_path(), 0);
+    walk(full.root_path(), {}, 0);
     return result;
+}
+inline Paths glob(const fs::path& root, const std::string& pattern) {
+    auto full = fs::absolute(root / fs::u8path(pattern));
+    if (!readLog) return walkGlob(full);
+    auto found = readLog->globs.find(full);
+    if (found == readLog->globs.end()) found = readLog->globs.emplace(full, walkGlob(full)).first;
+    return found->second;
 }
 
 // What reading a project depends on: the file, the target (which picks what
@@ -215,6 +238,7 @@ public:
         if (lower(path.extension().u8string()) != ".dkp") fail("project file must have the .dkp extension");
         if (!activeProjects.insert(path).second) fail("project reference cycle: " + path.u8string());
         root = path.parent_path();
+        if (readLog && readLog->touched) readLog->touched(path);
 #ifdef _WIN32
         const std::string host = "Windows";
 #else

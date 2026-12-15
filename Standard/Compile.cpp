@@ -1,9 +1,8 @@
-#include "Pipeline.h"
+#include "Frontend.h"
 #include <fstream>
-#include <sstream>
 #include <iostream>
 
-// Build the standard module with the same parser, interface writer and code
+// Build the standard module with the same front end, interface writer and code
 // generator as application modules, before linking the user-facing compiler.
 // Usage: duck_std_compiler SOURCE.dk OUTPUT.ll OUTPUT.dki [wasm64|windows|linux]
 int main(int argc, char **argv) {
@@ -17,16 +16,13 @@ int main(int argc, char **argv) {
         else return 1;
     }
     try {
-        std::ifstream input(argv[1], std::ios::binary);
-        if (!input) return 1;
-        std::ostringstream source;
-        source << input.rdbuf();
-        auto tokens = duck::preprocess(duck::lex(source.str(), duck::registerSource(argv[1])));
-        std::set<std::string> names;
-        duck::collectContainerNames(tokens, names);
-        auto unit = duck::parseKeeping(tokens, names, {});
-        auto ir = duck::compileModule(unit, {}, false, true, false, target);
-        auto interface = duck::writeInterface("", {duck::interfaceTokens(std::move(tokens), unit)});
+        duck::Frontend loader({{argv[1]}}, argv[2]);
+        duck::SourceTexts texts;
+        loader.lexAll(texts);
+        auto parsed = std::move(loader.parseAll(true).front());
+        if (parsed.failure) std::rethrow_exception(parsed.failure);
+        auto ir = duck::compileModule(parsed.unit, {}, false, true, false, target);
+        auto interface = duck::writeInterface("", {std::move(parsed.interface)});
         std::ofstream module(argv[2], std::ios::binary), header(argv[3], std::ios::binary);
         return !(module << ir).flush() || !(header << interface).flush();
     } catch (const std::exception &e) {

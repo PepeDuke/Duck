@@ -3660,7 +3660,11 @@ size_t collectMacro(const std::vector<Token> &tokens, size_t i, const std::strin
 // qualified by prefix. Static bodies are scanned with the container's name
 // appended to the prefix, so `Name #{ Space { } }` registers Name.Space.
 void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
-                  const std::string &prefix, std::set<std::string> &names, MacroTable *macros = nullptr) {
+                  const std::string &prefix, std::set<std::string> &names, MacroTable *macros = nullptr,
+                  std::vector<Fragment> *fragments = nullptr) {
+  // The line of token k, or of the last token when a block is never closed.
+  auto lineOf = [&](size_t k) { return tokens[std::min(k, tokens.size() - 1)].line; };
+
   for (size_t i = begin; i < end; ++i) {
     const auto &t = tokens[i];
 
@@ -3720,6 +3724,13 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
       if (!parents) {
         names.insert(prefix + t.text);
         names.insert("#@" + prefix + t.text);
+
+        if (fragments && punctuation(tokens, stop, Tok::Hash) && punctuation(tokens, stop + 1, Tok::At) &&
+            punctuation(tokens, stop + 2, Tok::LeftBrace)) {
+          const int closeLine = lineOf(closingBrace(tokens, stop + 2));
+          fragments->push_back({prefix + t.text, true, t.line, closeLine, {{BlockKind::Enum, tokens[stop].line, closeLine}}});
+        }
+
         i = stop - 1;
         continue;
       }
@@ -3730,6 +3741,7 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
     // A chain of `{...}` and `#{...}` bodies; any instance body names a type.
     bool instance = false;
     size_t last = std::string::npos;
+    std::vector<Block> blocks;
 
     for (size_t k = chain;;) {
       size_t open;
@@ -3741,6 +3753,20 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
 
         if (macros) collectScope(tokens, k + 2, close, prefix + t.text + ".", names, macros);
 
+        blocks.push_back({BlockKind::Test, tokens[k].line, lineOf(close)});
+        last = close;
+        k = close + 1;
+
+        if (punctuation(tokens, k, Tok::Newline)) ++k;
+
+        continue;
+      }
+
+      // Getter and setter blocks declare no types, but the chain goes on after them.
+      if (last != std::string::npos && punctuation(tokens, k + 1, Tok::LeftBrace) &&
+          (punctuation(tokens, k, Tok::At) || punctuation(tokens, k, Tok::Assign))) {
+        const size_t close = closingBrace(tokens, k + 1);
+        blocks.push_back({punctuation(tokens, k, Tok::At) ? BlockKind::Getter : BlockKind::Setter, tokens[k].line, lineOf(close)});
         last = close;
         k = close + 1;
 
@@ -3762,8 +3788,10 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
         if (macros) collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros);
       } else {
         names.insert("#{" + prefix + t.text);
-        collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros);
+        collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros, fragments);
       }
+
+      blocks.push_back({open == k ? BlockKind::Instance : BlockKind::Static, tokens[k].line, lineOf(close)});
 
       last = close;
       k = close + 1;
@@ -3775,6 +3803,7 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
     // A parent list also names a type, so the parser can report a chain
     // that lacks the instance body the list requires.
     if (instance || chain != next) names.insert(prefix + t.text);
+    if (fragments) fragments->push_back({prefix + t.text, false, t.line, lineOf(last), std::move(blocks)});
 
     i = last;
   }
@@ -3782,6 +3811,14 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
 } // namespace
 void collectContainerNames(const std::vector<Token> &tokens, std::set<std::string> &names) {
   collectScope(tokens, 0, tokens.size(), "", names);
+}
+std::vector<Fragment> collectFragments(const std::vector<Token> &tokens) {
+  std::set<std::string> names;
+  std::vector<Fragment> fragments;
+
+  if (!tokens.empty()) collectScope(tokens, 0, tokens.size(), "", names, nullptr, &fragments);
+
+  return fragments;
 }
 void collectMacros(const std::vector<Token> &tokens, MacroTable &macros) {
   std::set<std::string> names;

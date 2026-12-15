@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace duck {
@@ -52,12 +53,27 @@ namespace {
 constexpr std::uint32_t LiteralBlockBits = 12, LiteralBlockSize = 1u << LiteralBlockBits, LiteralBlocks = 1u << 14;
 std::unique_ptr<std::string[]> literalBlocks[LiteralBlocks];
 
-// What only interning touches, under its lock.
+// What only interning touches. The index of each text is in the shard its hash
+// picks, so threads lexing different files seldom want the same lock. A new
+// text also takes the lock for the next index, always after its shard's.
 struct LiteralTable {
-  std::mutex lock;
-  std::unordered_map<std::string, std::uint32_t> ids;
+  static constexpr size_t Shards = 64;
+
+  struct Shard {
+    std::mutex lock;
+    std::unordered_map<std::string_view, std::uint32_t> ids; // Views into literalBlocks.
+  };
+
+  Shard shards[Shards];
+  std::mutex countLock;
   std::uint32_t count = 0;
 };
+
+// The literals this thread met last, by a hash of their text: one more than
+// each index, or 0. Most names repeat, and one found here needs no lock, which
+// is what lets files be lexed at the same time.
+constexpr size_t RecentLiterals = 1u << 13;
+thread_local std::uint32_t recentLiterals[RecentLiterals];
 
 LiteralTable &literalTable() {
   static LiteralTable table;
@@ -95,21 +111,39 @@ const std::string &TokenText::spelling(Tok kind) { return spellings()[static_cas
 TokenText TokenText::intern(const std::string &text) {
   if (const auto found = spellingKinds().find(text); found != spellingKinds().end()) return TokenText(found->second);
 
+  const auto hash = std::hash<std::string>()(text);
+  auto &recent = recentLiterals[hash % RecentLiterals];
+
+  if (recent && literalText(recent - 1) == text) return TokenText(Tok::Literal, recent - 1);
+
   auto &table = literalTable();
-  std::lock_guard<std::mutex> guard(table.lock);
+  auto &shard = table.shards[(hash / RecentLiterals) % LiteralTable::Shards];
+  std::lock_guard<std::mutex> guard(shard.lock);
 
-  if (const auto found = table.ids.find(text); found != table.ids.end()) return TokenText(Tok::Literal, found->second);
+  if (const auto found = shard.ids.find(text); found != shard.ids.end()) {
+    recent = found->second + 1;
+    return TokenText(Tok::Literal, found->second);
+  }
 
-  const auto id = table.count;
-  const auto block = id >> LiteralBlockBits;
+  std::uint32_t id;
+  std::string *stored;
 
-  if (block >= LiteralBlocks) throw std::logic_error("too many distinct token texts");
+  {
+    std::lock_guard<std::mutex> counting(table.countLock);
+    id = table.count;
+    const auto block = id >> LiteralBlockBits;
 
-  if (!literalBlocks[block]) literalBlocks[block].reset(new std::string[LiteralBlockSize]);
+    if (block >= LiteralBlocks) throw std::logic_error("too many distinct token texts");
 
-  literalBlocks[block][id & (LiteralBlockSize - 1)] = text;
-  table.ids.emplace(text, id);
-  ++table.count;
+    if (!literalBlocks[block]) literalBlocks[block].reset(new std::string[LiteralBlockSize]);
+
+    stored = &literalBlocks[block][id & (LiteralBlockSize - 1)];
+    ++table.count;
+  }
+
+  *stored = text;
+  shard.ids.emplace(*stored, id);
+  recent = id + 1;
   return TokenText(Tok::Literal, id);
 }
 
@@ -160,6 +194,7 @@ class Lexer {
   std::vector<Token> out;
   std::string text; // A text literal's decoded bytes, or a word's or number's to intern.
   TokenTextCache cache;
+  std::vector<Comment> *const comments; // Null when nobody asked for them.
 
   Token tokenAt(const char *at, TokenText kind = Tok::Empty) const {
     return Token{kind, line, static_cast<int>(at - lineStart) + 1, false, sourceName};
@@ -193,14 +228,24 @@ class Lexer {
     fail(t, message);
   }
 
+  void keepComment(const Token &at, const char *from, const char *to) {
+    if (!comments) return;
+    if (to > from && to[-1] == '\r') --to;
+
+    comments->push_back({at.line, at.column, std::string(from, to)});
+  }
+
   void lineComment() {
+    const char *const start = p;
     const auto *found = static_cast<const char *>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
     p = found ? found : end;
+    keepComment(tokenAt(start), start + 2, p);
   }
 
   void blockComment() {
     const Token start = tokenAt(p);
     p += 2;
+    const char *const body = p;
 
     for (;;) {
       const char c = *p;
@@ -215,6 +260,7 @@ class Lexer {
         ++p;
     }
 
+    keepComment(start, body, p);
     p += 2;
   }
 
@@ -453,8 +499,8 @@ public:
   // allocation, without a large block for a small one.
   static constexpr size_t BytesPerToken = 4, SpareTokens = 16;
 
-  Lexer(const std::string &source, SourceId sourceName)
-      : sourceName(sourceName), p(source.data()), end(source.data() + source.size()), lineStart(p) {
+  Lexer(const std::string &source, SourceId sourceName, std::vector<Comment> *comments)
+      : sourceName(sourceName), p(source.data()), end(source.data() + source.size()), lineStart(p), comments(comments) {
     out.reserve(source.size() / BytesPerToken + SpareTokens);
   }
 
@@ -534,8 +580,8 @@ public:
 
 } // namespace
 
-std::vector<Token> lex(const std::string &source, SourceId sourceName) {
-  return Lexer(source, sourceName).run();
+std::vector<Token> lex(const std::string &source, SourceId sourceName, std::vector<Comment> *comments) {
+  return Lexer(source, sourceName, comments).run();
 }
 
 } // namespace duck

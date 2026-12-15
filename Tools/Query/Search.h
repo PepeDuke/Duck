@@ -3,10 +3,6 @@
 #include "Query.h"
 
 namespace duckq {
-enum class HitKind : std::uint8_t {
-    Container, Enum, Block, Function, Method, Constructor, Destructor, Property, Indexer, Markup, Test,
-    Field, Static, Code, Text, Comment, Use,
-};
 const char *kindWord(HitKind kind);
 
 struct Hit {
@@ -19,14 +15,25 @@ struct Hit {
 };
 struct SearchOptions {
     bool ignoreCase = false;
+    bool everyFile = false; // Look into files that cannot match too, to check the filters.
     const std::vector<Range> *scope = nullptr; // Only hits inside these lines, when set.
 };
-// The hits of a query, in file and line order, without duplicates.
-std::vector<Hit> search(const Query &query, const Index &index, const SearchOptions &options);
+struct Found {
+    std::vector<Hit> hits; // In file and line order, without duplicates.
+    // Files that could have held a match but do not parse, so only their
+    // names, text and comments were searched.
+    std::vector<size_t> unparsed;
+    size_t candidates = 0; // Files looked into.
+    // Calls left out only because they have no receiver and the query asks for
+    // one with `_.`: they may call a method of their own container, or a free function.
+    size_t withoutReceiver = 0;
+};
+// Loads what the query needs of the files that could match, and searches them.
+Found search(const Query &query, Index &index, const SearchOptions &options);
 // The lines `in <scope>` names: a module, a container, or a function written with ().
 // Throws std::runtime_error when nothing has that name.
-std::vector<Range> scopeRanges(const std::string &scope, const Index &index);
+std::vector<Range> scopeRanges(const std::string &scope, Index &index);
 
 enum class ListKind : std::uint8_t { Containers, Functions, Enums, Statics, Tests };
-std::vector<Hit> list(ListKind kind, const Index &index);
+std::vector<Hit> list(ListKind kind, Index &index);
 } // namespace duckq

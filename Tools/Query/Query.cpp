@@ -1,6 +1,6 @@
 #include "Query.h"
 #include <algorithm>
-#include <regex>
+#include <cctype>
 #include <sstream>
 #include <stdexcept>
 
@@ -36,6 +36,76 @@ std::string replaceRestHoles(const std::string &text) {
         out += text[i++];
     }
     return out;
+}
+
+// Marks each `*` that is a wildcard inside a name, as in `On*(...)` and
+// `_.*Count = _`, so it is not read as a multiplication or a pointer. It must
+// touch the name: `a * b` multiplies, and `Item* x` and `Item*)` are types.
+std::string markWildcards(const std::string &text) {
+    auto letter = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; };
+    auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '*'; };
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '"' || text[i] == '\'') { // Literals stay as they are.
+            const size_t start = i;
+            for (++i; i < text.size() && text[i] != text[start]; ++i)
+                if (text[i] == '\\') ++i;
+            i = std::min(i + 1, text.size());
+            out.append(text, start, i - start);
+            continue;
+        }
+        if (!part(text[i])) {
+            out += text[i++];
+            continue;
+        }
+        const size_t start = i;
+        while (i < text.size() && part(text[i])) ++i;
+        const auto run = text.substr(start, i - start);
+        const size_t next = text.find_first_not_of(" \t", i);
+        const char after = next == std::string::npos ? '\n' : text[next];
+        const bool touching = next == i, member = start && text[start - 1] == '.';
+        // `_.Room*` has no container whose type it could be.
+        const bool anyReceiver = start >= 2 && text.compare(start - 2, 2, "_.") == 0 && (start == 2 || !part(text[start - 3]));
+
+        const auto first = run.find_first_not_of('*'), last = run.find_last_not_of('*');
+        bool name = first != std::string::npos && run.find('*') != std::string::npos && letter(run[first]);
+        bool onlyHoles = true; // `_*_` multiplies.
+        for (size_t k = 0; k < run.size() && name; ++k) {
+            onlyHoles = onlyHoles && (run[k] == '*' || run[k] == '_');
+            if (run[k] == '*' && k + 1 < run.size() && std::isdigit(static_cast<unsigned char>(run[k + 1]))) name = false; // x*2
+        }
+        name = name && !onlyHoles;
+        // A star before the name is a wildcard where a name starts or after a dot.
+        if (name && first > 0 && !member && !(touching && after == '(')) name = false;
+        // One after it must be followed by what cannot follow a type or a factor.
+        if (name && last + 1 < run.size()) {
+            const bool assigns = next != std::string::npos && next + 1 < text.size() && text[next + 1] == '=' &&
+                                 std::string("+-*/%&|^!<>").find(after) != std::string::npos;
+            name = (touching && (after == '(' || (after == '.' && text.compare(next, 3, "...") != 0))) || after == '\n' ||
+                   after == '=' || after == ':' || assigns ||
+                   (anyReceiver && !letter(after) && after != '[' && !(touching && after == '&'));
+        }
+        for (const char c : run) {
+            if (c == '*' && name) out += WildcardMark;
+            else out += c;
+        }
+    }
+    return out;
+}
+// The name with its wildcards as the user wrote them.
+std::string unmarked(std::string name) {
+    for (size_t at; (at = name.find(WildcardMark)) != std::string::npos;) name.replace(at, std::char_traits<char>::length(WildcardMark), "*");
+    return name;
+}
+
+// A segment that is a hole is any name: `_.Update` is every container's Update.
+std::string openSegments(std::string name) {
+    for (size_t start = 0; start < name.size();) {
+        const auto end = std::min(name.find('.', start), name.size());
+        if (end - start == 1 && name[start] == '_') name[start] = '*';
+        start = end + 1;
+    }
+    return name;
 }
 
 bool punct(const Token &t, Tok kind) { return !t.string && t.text == kind; }
@@ -98,6 +168,12 @@ duck::Program parseText(const std::string &text, const Index &index) {
     names.insert(AnyType);
     names.insert(PatternRecord);
     auto tokens = duck::preprocess(duck::lex(text, 0));
+    for (auto &t : tokens)
+        if (!t.string && t.text.str().find(WildcardMark) != std::string::npos) {
+            auto name = unmarked(t.text.str());
+            if (name[0] == '*') name.insert(0, "_*");
+            t.text = duck::TokenText::intern(name);
+        }
     return duck::parse(std::move(tokens), names, index.macros);
 }
 
@@ -133,7 +209,8 @@ std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &token
         if (!typeToken(tokens[k])) return std::nullopt;
 
     SignaturePattern pattern;
-    pattern.name = source.slice(tokens[nameStart], tokens[open - 1]);
+    pattern.name = unmarked(source.slice(tokens[nameStart], tokens[open - 1]));
+    if (pattern.name != "_") pattern.name = openSegments(pattern.name);
     const bool anyResult = nameStart == 1 && hole(tokens[0]);
     pattern.anyResult = anyResult;
     std::string text = anyResult ? std::string("int") : source.slice(tokens[0], tokens[nameStart - 1]);
@@ -217,7 +294,7 @@ std::optional<FieldPattern> fieldPattern(const std::vector<Token> &tokens, const
     if (split + 1 == tokens.size()) return std::nullopt; // `int x =` with nothing after.
 
     FieldPattern pattern;
-    pattern.name = tokens[split - 1].text.str();
+    pattern.name = unmarked(tokens[split - 1].text.str());
     std::vector<Edit> edits{{source.offset(tokens[split - 1]), tokens[split - 1].text.size(), AnyName}};
     const auto body = applyEdits(source.text, edits);
     duck::Program program;
@@ -237,6 +314,89 @@ std::optional<FieldPattern> fieldPattern(const std::vector<Token> &tokens, const
         }
     }
     return std::nullopt;
+}
+
+// ---- What a file must contain to match a pattern ----
+// Each of these adds only what the matcher in Search.cpp insists on.
+void typeWords(const duck::Type &type, Filter &filter) {
+    if ((type.base == duck::Type::Record || type.base == duck::Type::Enum) && type.record != AnyType) filter.name(type.record);
+    if (type.element) typeWords(*type.element, filter);
+    if (type.key) typeWords(*type.key, filter);
+}
+bool holeName(const std::string &name) { return name == "_" || name == RestHole || name == AnyName; }
+void exprWords(const duck::Expr &e, Filter &filter) {
+    using duck::ExprKind;
+    switch (e.kind) {
+    case ExprKind::Name: case ExprKind::Member: case ExprKind::DuckCall: case ExprKind::DuckCheck:
+    case ExprKind::DuckExists: case ExprKind::TypeMember: case ExprKind::ScopeActive: case ExprKind::Call:
+        if (!holeName(e.token.text.str())) filter.name(e.token.text.str());
+        break;
+    default:
+        break;
+    }
+    if (e.castType != duck::Type::Void) typeWords(e.castType, filter);
+    if (e.receiver) exprWords(*e.receiver, filter);
+    for (const auto &arg : e.args) exprWords(*arg, filter);
+}
+void stmtWords(const duck::Stmt &s, Filter &filter) {
+    if (!s.name.empty() && !holeName(s.name)) filter.name(s.name);
+    if (!s.key.empty() && !holeName(s.key)) filter.name(s.key);
+    if (s.type != duck::Type::Void) typeWords(s.type, filter);
+    if (s.expr) exprWords(*s.expr, filter);
+    if (s.target) exprWords(*s.target, filter);
+    if (s.initializer) stmtWords(*s.initializer, filter);
+    if (s.step) stmtWords(*s.step, filter);
+    for (const auto &label : s.labels) exprWords(*label, filter);
+    for (const auto &child : s.body) stmtWords(*child, filter);
+    for (const auto &child : s.alternate) stmtWords(*child, filter);
+}
+std::uint64_t bit(duck::StmtKind kind) { return std::uint64_t(1) << unsigned(kind); }
+std::uint64_t bit(duck::ExprKind kind) { return std::uint64_t(1) << unsigned(kind); }
+void exprKinds(const duck::Expr &e, Filter &filter) {
+    if (holeName(e.token.text.str()) && e.kind == duck::ExprKind::Name) return;
+    Filter::Kinds kinds;
+    kinds.expressions = bit(e.kind);
+    if (e.kind == duck::ExprKind::Member) kinds.expressions |= bit(duck::ExprKind::Name); // `_.Rooms` finds a bare Rooms.
+    if (e.kind == duck::ExprKind::Call && e.token.text.str().find('*') != std::string::npos)
+        kinds.expressions |= bit(duck::ExprKind::Construct); // `Bo*(...)` finds Bolt(3).
+    filter.kinds.push_back(kinds);
+}
+void stmtKinds(const duck::Stmt &s, Filter &filter) {
+    using duck::StmtKind;
+    if (s.kind == StmtKind::Expr) {
+        if (s.expr) exprKinds(*s.expr, filter);
+        return;
+    }
+    Filter::Kinds kinds;
+    kinds.statements = bit(s.kind);
+    if (s.kind == StmtKind::Own) kinds.statements |= bit(StmtKind::MoveInto);
+    if (s.kind == StmtKind::Let) kinds.statements |= bit(StmtKind::Own);
+    filter.kinds.push_back(kinds);
+}
+void addFilters(Query &query) {
+    if (query.signature) {
+        Filter filter;
+        if (query.signature->name != "_") filter.name(query.signature->name);
+        if (!query.signature->anyResult) typeWords(query.signature->result, filter);
+        for (const auto &p : query.signature->parameters)
+            if (!p.rest && !p.any) typeWords(p.type, filter);
+        query.filters.push_back(std::move(filter));
+    }
+    if (query.field) {
+        Filter filter;
+        if (query.field->name != "_") filter.name(query.field->name);
+        typeWords(query.field->type, filter);
+        if (query.field->initializer) exprWords(*query.field->initializer, filter);
+        query.filters.push_back(std::move(filter));
+    }
+    if (query.statements) {
+        Filter filter;
+        for (const auto &s : *query.statements) {
+            stmtWords(*s, filter);
+            stmtKinds(*s, filter);
+        }
+        query.filters.push_back(std::move(filter));
+    }
 }
 
 void dump(std::ostream &out, const duck::Expr &e, int depth);
@@ -267,6 +427,29 @@ void dump(std::ostream &out, const duck::Expr &e, int depth) {
     if (e.receiver) out << pad << " receiver:\n", dump(out, *e.receiver, depth + 1);
     for (const auto &arg : e.args) dump(out, *arg, depth + 1);
 }
+// Whether a query is a dotted name, maybe with wildcards, and nothing after it
+// but `.`, `()`, `#@` or a block opener such as `#{`; the suffix loses its spaces.
+bool namedQuery(const std::string &written, std::string &name, std::string &suffix) {
+    auto start = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '*' || c == '~'; };
+    auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '*'; };
+    size_t k = 0;
+    for (;;) {
+        if (k >= written.size() || !start(written[k])) return false;
+        while (++k < written.size() && part(written[k])) {
+        }
+        if (k + 1 >= written.size() || written[k] != '.' || !start(written[k + 1])) break;
+        ++k;
+    }
+    // `Player T{`: the T is the block's, not a second name.
+    std::string rest;
+    for (size_t i = k; i < written.size(); ++i)
+        if (!std::isspace(static_cast<unsigned char>(written[i]))) rest += written[i];
+    static const char *const suffixes[] = {"", ".", "()", "#@", "#@{", "#@{}", "{", "{}", "#{", "#{}", "@{", "@{}", "={", "={}", "T{", "T{}"};
+    if (std::find(std::begin(suffixes), std::end(suffixes), rest) == std::end(suffixes)) return false;
+    name = written.substr(0, k);
+    suffix = rest;
+    return true;
+}
 } // namespace
 
 Query Query::parse(const std::string &typed, const Index &index) {
@@ -288,12 +471,10 @@ Query Query::parse(const std::string &typed, const Index &index) {
     }
 
     // A bare name, with an optional suffix: `.`, `()`, `#@`, or a block opener.
-    static const std::regex named(R"(^([A-Za-z_*~][\w*]*(?:\.[A-Za-z_*~][\w*]*)*)\s*(\.|\(\s*\)|#@\s*(?:\{\s*\}?)?|(?:#|@|=|T)?\{\s*\}?)?$)");
-    std::smatch m;
-    if (std::regex_match(written, m, named)) {
-        query.name = m[1].str();
-        const auto suffix = m[2].str();
-        if (query.name == "_") throw std::runtime_error("`_` alone matches everything; give a name or a shape");
+    if (std::string suffix; namedQuery(written, query.name, suffix)) {
+        const bool block = !suffix.empty() && suffix != "." && suffix[0] != '('; // `_ T{` is every test block.
+        if (query.name == "_" && !block) throw std::runtime_error("`_` alone matches everything; give a name or a shape");
+        query.name = openSegments(query.name);
         if (suffix.empty()) query.kind = QueryKind::Container;
         else if (suffix == ".") query.kind = QueryKind::Outline;
         else if (suffix[0] == '(') query.kind = QueryKind::Function;
@@ -311,7 +492,7 @@ Query Query::parse(const std::string &typed, const Index &index) {
         return query;
     }
 
-    const Source source(replaceRestHoles(written));
+    const Source source(replaceRestHoles(markWildcards(written)));
     std::vector<Token> tokens;
     try {
         for (auto &t : duck::lex(source.text, 0))
@@ -353,6 +534,7 @@ Query Query::parse(const std::string &typed, const Index &index) {
     }
     if (query.signature || query.field) {
         query.kind = QueryKind::Declaration;
+        addFilters(query);
         return query;
     }
     if (!query.statements) {
@@ -362,6 +544,7 @@ Query Query::parse(const std::string &typed, const Index &index) {
         throw std::runtime_error("cannot read the query as Duck code: " + (message.empty() ? std::string("no statement") : message));
     }
     query.kind = QueryKind::Code;
+    addFilters(query);
     return query;
 }
 
@@ -384,6 +567,19 @@ std::string explain(const Query &query) {
         out << "field: name=" << query.field->name << " type=" << duck::typeName(query.field->type)
             << (query.field->owning ? " owning" : "") << '\n';
         if (query.field->initializer) dump(out, *query.field->initializer, 1);
+    }
+    for (const auto &filter : query.filters) {
+        out << "only files with:";
+        for (const auto &word : filter.words) out << ' ' << (word.whole ? "" : "*") << word.text << (word.whole ? "" : "*");
+        for (const auto &needed : filter.kinds) {
+            const char *separator = " (";
+            for (unsigned k = 0; k < 64; ++k) {
+                if (needed.statements >> k & 1) out << separator << "statement " << duck::kindName(duck::StmtKind(k)), separator = " or ";
+                if (needed.expressions >> k & 1) out << separator << "expression " << duck::kindName(duck::ExprKind(k)), separator = " or ";
+            }
+            out << ')';
+        }
+        out << '\n';
     }
     if (query.statements) {
         out << (query.expression ? "expression pattern:\n" : "statement pattern:\n");

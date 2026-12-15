@@ -1,0 +1,57 @@
+#pragma once
+// Which files a query covers: the project files found from the working folder,
+// and every source their modules list.
+#include "Facts.h"
+#include <filesystem>
+
+namespace duckq {
+namespace fs = std::filesystem;
+
+// What to load, from -p and --refs.
+struct LoadOptions {
+    fs::path project; // A .dkp, a folder or a .dk file; empty to look from the working folder.
+    bool references = false;
+    bool cache = true; // Read and write .duck/index; off with --no-cache.
+};
+// The project files, or the folder or file, a query is about. Finding it
+// takes a few folder listings, so it is done for every query.
+struct Selection {
+    std::vector<fs::path> projects; // Every .dkp searched together; empty without one.
+    fs::path origin;                // The folder (or single .dk file) searched otherwise.
+    fs::path folder;                // Where .duck/index belongs; empty for a single file, which has none.
+
+    // Throws std::runtime_error when options.project does not exist.
+    static Selection find(const LoadOptions &options, const fs::path &workingFolder);
+    std::string identity() const;   // The same for every query about the same thing.
+    fs::path indexFile() const;     // .duck/index/<hash>.dkqi
+};
+
+enum class FileRole : std::uint8_t {
+    Source,
+    Standard, // The standard library, read only for its container names.
+};
+struct PlannedFile {
+    std::string path; // Canonical, UTF-8.
+    FileRole role = FileRole::Source;
+    std::string module;    // The first module listing it.
+    std::string ownModule; // The first one of the project itself, not of a referenced one; may be empty.
+};
+struct Plan {
+    std::vector<PlannedFile> files;
+    std::vector<std::string> modules, ownModules;
+    std::vector<std::string> buildFolders; // Where duckc may have left facts.
+    // Everything the plan was read from: project files, the folders searched
+    // for sources, and places looked at where nothing was. The plan holds
+    // while none of them changes; adding or removing a file changes its folder.
+    struct Watch { std::string path; FileKey key; };
+    std::vector<Watch> watches;
+
+    // Throws std::runtime_error when no project can be read.
+    static Plan read(const Selection &selection);
+    bool current() const;
+
+    std::string save(const std::string &identity) const;
+    // False when the bytes are not a plan of this selection.
+    static bool load(const std::string &bytes, const std::string &identity, Plan &plan);
+};
+} // namespace duckq

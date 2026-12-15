@@ -24,6 +24,7 @@ enum class QueryKind : std::uint8_t {
 inline const char *const AnyType = "DuckQueryAny";
 inline const char *const AnyName = "DuckQueryName";
 inline const char *const RestHole = "DuckQueryRest";
+inline const char *const WildcardMark = "DuckQueryStar"; // A `*` inside a name, until the query is lexed.
 inline const char *const PatternFunction = "DuckQueryPattern";
 inline const char *const PatternRecord = "DuckQueryRecord";
 
@@ -60,6 +61,9 @@ struct Query {
     duck::Program program;
     const duck::Stmts *statements = nullptr;
     const duck::Expr *expression = nullptr;
+    // What a file needs for the query to match in it: it must pass one of
+    // these. Empty for queries answered without looking into code.
+    std::vector<Filter> filters;
     std::string parseError; // Why the code pattern did not parse, if it did not.
 
     // Throws std::runtime_error for a query that cannot be understood.

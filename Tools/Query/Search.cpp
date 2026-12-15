@@ -1,4 +1,5 @@
 #include "Search.h"
+#include "Workers.h"
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -52,102 +53,64 @@ bool isHole(const std::string &name) { return name == "_"; }
 bool nameFits(const std::string &pattern, const std::string &candidate) {
     return isHole(pattern) || wildcard(pattern, plain(candidate));
 }
-std::string lower(std::string s) {
+std::string lower(std::string_view text) {
+    std::string s(text);
     for (auto &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
-bool contains(const std::string &text, const std::string &part, bool ignoreCase) {
-    return ignoreCase ? lower(text).find(lower(part)) != std::string::npos : text.find(part) != std::string::npos;
-}
-
-// What a parsed function is, from its key: Player.$Update is a method,
-// Player.$$new$int a constructor, World.Spawn a static function.
-struct FunctionInfo {
-    HitKind kind = HitKind::Function;
-    std::string container, member;
-    std::string display() const { return container.empty() ? member : container + "." + member; }
-};
-FunctionInfo describe(const duck::Function &f) {
-    FunctionInfo info;
-    if (!f.testName.empty()) {
-        info.kind = HitKind::Test;
-        const auto dot = f.testName.rfind('.');
-        info.container = dot == std::string::npos ? std::string() : f.testName.substr(0, dot);
-        info.member = lastSegment(f.testName);
-        return info;
-    }
-    const std::string key = f.name.text.str();
-    const auto method = key.find(".$");
-    if (method == std::string::npos) {
-        const auto dot = key.rfind('.');
-        info.container = dot == std::string::npos ? std::string() : key.substr(0, dot);
-        info.member = lastSegment(key);
-        return info;
-    }
-    info.container = key.substr(0, method);
-    const auto member = key.substr(method + 2);
-    const auto own = lastSegment(info.container);
-    if (member.rfind("$new", 0) == 0) info.kind = HitKind::Constructor, info.member = own;
-    else if (member.rfind("$part", 0) == 0) info.kind = HitKind::Constructor, info.member = "-" + own;
-    else if (member.rfind("$destroy", 0) == 0) info.kind = HitKind::Destructor, info.member = "~" + own;
-    else if (member.rfind("$markup", 0) == 0) info.kind = HitKind::Markup, info.member = "this";
-    else if (member.rfind("get-", 0) == 0 || member.rfind("set-", 0) == 0)
-        info.kind = HitKind::Property, info.member = member.substr(4);
-    else if (member.rfind("index-", 0) == 0) info.kind = HitKind::Indexer, info.member = "[" + member.substr(6) + "]";
-    else info.kind = HitKind::Method, info.member = member;
-    return info;
-}
-bool userFunction(const duck::Function &f) {
-    return !f.generated && !f.script && f.name.text.str().find("$lambda") == std::string::npos;
+bool contains(std::string_view text, const std::string &part, bool ignoreCase) {
+    return ignoreCase ? lower(text).find(lower(part)) != std::string::npos : text.find(part) != std::string_view::npos;
 }
 
 struct Searcher {
-    const Index &index;
+    Index &index;
     const SearchOptions &options;
     std::unordered_map<duck::SourceId, size_t> fileOf;
     std::vector<Hit> hits;
+    std::vector<char> looked; // By file: the query looked into it.
+    bool bareCalls = false;   // `_.Foo(...)` also fits a call without a receiver.
 
-    Searcher(const Index &index, const SearchOptions &options) : index(index), options(options) {
+    Searcher(Index &index, const SearchOptions &options) : index(index), options(options), looked(index.files.size()) {}
+
+    // The searched files, inside the scope when there is one, that pass any of the filters.
+    std::vector<size_t> candidates(const std::vector<Filter> &filters, bool ignoreCase = false) {
+        std::vector<char> inside(index.files.size(), !options.scope);
+        if (options.scope)
+            for (const auto &range : *options.scope) inside[range.file] = 1;
+        std::vector<size_t> files;
+        for (size_t i = 0; i < index.files.size(); ++i) {
+            if (!index.files[i].searched || !inside[i]) continue;
+            if (!options.everyFile && !std::any_of(filters.begin(), filters.end(), [&](const Filter &f) { return index.mayMatch(i, f, ignoreCase); })) continue;
+            files.push_back(i);
+            looked[i] = 1;
+        }
+        return files;
+    }
+    std::vector<size_t> candidates(const std::string &name, bool ignoreCase = false) {
+        Filter filter;
+        filter.name(name);
+        return candidates({filter}, ignoreCase);
+    }
+    // Every searched file, for what facts answer without looking into code.
+    template <class Visit> void eachFile(Visit visit) const {
         for (size_t i = 0; i < index.files.size(); ++i)
-            fileOf[duck::findSource(index.files[i].path.u8string())] = i;
+            if (index.files[i].searched) visit(i, index.files[i].facts);
+    }
+    void trees(const std::vector<size_t> &files) {
+        index.need(files, Index::Level::Tree);
+        for (const auto i : files) fileOf[duck::registerSource(index.files[i].path)] = i;
     }
 
-    // Where a token was written: a token copied from a macro body is reported
-    // at the outermost call, since that is the code the user wrote there.
-    const Token &written(const Token &t) const {
-        const Token *at = &t;
-        for (auto e = t.origin.get(); e; e = e->call.origin.get()) at = &e->call;
-        return *at;
-    }
-    void lineHit(HitKind kind, const Token &token, std::string name = {}) {
-        const auto &t = written(token);
-        const auto file = fileOf.find(t.source);
-        if (file == fileOf.end()) return;
-        hits.push_back({kind, file->second, t.line, t.column, t.line, t.line, false, std::move(name)});
-    }
     void codeHit(HitKind kind, size_t file, int line, int firstLine, int endLine, std::string name) {
         hits.push_back({kind, file, line, 1, firstLine, std::max(endLine, line), true, std::move(name)});
     }
-    void functionHit(const duck::Function &f, size_t file, bool code) {
-        const auto info = describe(f);
-        const int line = f.name.line;
-        if (!code) {
-            hits.push_back({info.kind, file, line, f.name.column, line, line, false, info.display()});
-            return;
-        }
-        const int end = f.bodyClose.text.empty() ? line : f.bodyClose.line;
-        codeHit(info.kind, file, line, leadingComments(index.files[file], line), end, info.display());
+    void declarationHit(const DeclarationFact &d, size_t file, bool code) {
+        const auto kind = HitKind(d.kind);
+        std::string name(index.files[file].facts.text(d.name));
+        if (code) codeHit(kind, file, d.line, d.firstLine, d.endLine, std::move(name));
+        else hits.push_back({kind, file, d.line, d.column, d.line, d.line, false, std::move(name)});
     }
-
-    template <class Visit> void eachFunction(Visit visit) const {
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched || !file.parsed) continue;
-            for (const auto &f : file.unit)
-                if (userFunction(f)) visit(f, i);
-            for (const auto &f : file.unit.tests) visit(f, i);
-        }
-    }
+    static bool isField(const DeclarationFact &d) { return HitKind(d.kind) == HitKind::Field || HitKind(d.kind) == HitKind::Static; }
 
     // ---- Types and signatures ----
     static bool typeFits(const Type &p, const Type &c) {
@@ -195,6 +158,9 @@ struct Searcher {
         // receiver is the implicit `this`.
         if (p->kind == ExprKind::Member && c->kind == ExprKind::Name && !p->args.empty() && holeExpr(*p->args[0]))
             return nameFits(p->token.text.str(), c->token.text.str());
+        // The parser knows a container's constructor by its name, which a wildcard hides.
+        if (p->kind == ExprKind::Call && c->kind == ExprKind::Construct && !p->receiver && p->token.text.str().find('*') != std::string::npos)
+            return nameMatches(p->token.text.str(), c->castType.record) && exprsFit(p->args, c->args);
         if (p->kind != c->kind) return false;
         const auto &pt = p->token.text, &ct = c->token.text;
         switch (p->kind) {
@@ -225,7 +191,9 @@ struct Searcher {
             break;
         }
         if (p->castType != Type::Void && !typeFits(p->castType, c->castType)) return false;
-        if (p->receiver && !exprFits(p->receiver.get(), c->receiver.get())) return false;
+        if (p->receiver && !exprFits(p->receiver.get(), c->receiver.get()) &&
+            !(bareCalls && p->kind == ExprKind::Call && !c->receiver && holeExpr(*p->receiver)))
+            return false;
         if (!exprsFit(p->args, c->args)) return false;
         if (p->lambda && c->lambda && !stmtsFit(p->lambda->body, c->lambda->body, false)) return false;
         return true;
@@ -296,178 +264,138 @@ struct Searcher {
         return true;
     }
 
-    // ---- Walking every statement and expression ----
-    struct Walk {
-        std::function<void(const Stmts &)> onList;
-        std::function<void(const Stmt &)> onStmt;
-        std::function<void(const Expr &)> onExpr;
-        void list(const Stmts &statements) {
-            if (onList) onList(statements);
-            for (const auto &s : statements) stmt(*s);
-        }
-        void stmt(const Stmt &s) {
-            if (onStmt) onStmt(s);
-            if (s.expr) expr(*s.expr);
-            if (s.target) expr(*s.target);
-            if (s.initializer) stmt(*s.initializer);
-            if (s.step) stmt(*s.step);
-            for (const auto &label : s.labels) expr(*label);
-            list(s.body);
-            list(s.alternate);
-        }
-        void expr(const Expr &e) {
-            if (onExpr) onExpr(e);
-            if (e.receiver) expr(*e.receiver);
-            for (const auto &arg : e.args) expr(*arg);
-            for (const auto &binding : e.bindings) stmt(*binding);
-            if (e.lambda) list(e.lambda->body);
-        }
-    };
-    void walkAll(Walk &walk) const {
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched || !file.parsed) continue;
-            for (const auto &f : file.unit) walk.list(f.body);
-            for (const auto &f : file.unit.tests) walk.list(f.body);
-            for (const auto &record : file.unit.records)
-                for (const auto &field : record.fields)
-                    if (field.initializer) walk.expr(*field.initializer);
-            for (const auto &field : file.unit.statics)
-                if (field.initializer) walk.expr(*field.initializer);
-        }
+    // Files are matched at the same time: the patterns and trees are only read,
+    // and each file collects its own hits.
+    void code(const Query &query, const std::vector<size_t> &files) {
+        std::vector<std::vector<Hit>> found(files.size());
+        duck::parallelFor(files.size(), [&](size_t k) {
+            const auto *unit = index.files[files[k]].unit.get();
+            if (!unit) return;
+            auto hit = [&](const Token &token) {
+                const auto &t = written(token);
+                const auto file = fileOf.find(t.source);
+                if (file != fileOf.end()) found[k].push_back({HitKind::Code, file->second, t.line, t.column, t.line, t.line, false, {}});
+            };
+            Walk walk;
+            if (query.expression) {
+                walk.onExpr = [&](const Expr &e) {
+                    if (exprFits(query.expression, &e)) hit(e.token);
+                };
+            } else if (query.statements->size() == 1) {
+                walk.onStmt = [&, pattern = query.statements->front().get()](const Stmt &s) {
+                    if (stmtFits(pattern, &s)) hit(s.token);
+                };
+            } else {
+                walk.onList = [&](const Stmts &list) {
+                    for (size_t start = 0; start < list.size(); ++start)
+                        if (stmtsFit(*query.statements, list, true, start)) hit(list[start]->token);
+                };
+            }
+            walk.unit(*unit);
+        });
+        for (auto &own : found) hits.insert(hits.end(), std::make_move_iterator(own.begin()), std::make_move_iterator(own.end()));
     }
 
-    void code(const Query &query) {
-        Walk walk;
-        if (query.expression) {
-            walk.onExpr = [&](const Expr &e) {
-                if (exprFits(query.expression, &e)) lineHit(HitKind::Code, e.token);
-            };
-        } else if (query.statements->size() == 1) {
-            const auto *pattern = query.statements->front().get();
-            walk.onStmt = [&](const Stmt &s) {
-                if (stmtFits(pattern, &s)) lineHit(HitKind::Code, s.token);
-            };
-        } else {
-            walk.onList = [&](const Stmts &list) {
-                for (size_t start = 0; start < list.size(); ++start)
-                    if (stmtsFit(*query.statements, list, true, start)) lineHit(HitKind::Code, list[start]->token);
-            };
-        }
-        walkAll(walk);
-    }
-
-    void declarations(const Query &query) {
-        if (query.signature)
-            eachFunction([&](const duck::Function &f, size_t file) {
-                if (signatureFits(*query.signature, f)) functionHit(f, file, false);
-            });
-        if (query.field) {
-            const auto &p = *query.field;
-            auto fits = [&](const std::string &name, const Type &type, const Expr *initializer) {
-                if (!nameFits(p.name, lastSegment(name)) || !typeFits(p.type, type)) return false;
-                if (p.owning && type.role != Type::Owner) return false;
-                return !p.initializer || exprFits(p.initializer.get(), initializer);
-            };
-            for (size_t i = 0; i < index.files.size(); ++i) {
-                const auto &file = index.files[i];
-                if (!file.searched || !file.parsed) continue;
-                for (const auto &record : file.unit.records)
+    void declarations(const Query &query, const std::vector<size_t> &files) {
+        for (const auto i : files) {
+            const auto *unit = index.files[i].unit.get();
+            if (!unit) continue;
+            if (query.signature) {
+                auto add = [&](const duck::Function &f) {
+                    if (signatureFits(*query.signature, f))
+                        hits.push_back({describe(f).kind, i, f.name.line, f.name.column, f.name.line, f.name.line, false, describe(f).display()});
+                };
+                for (const auto &f : *unit)
+                    if (userFunction(f)) add(f);
+                for (const auto &f : unit->tests) add(f);
+            }
+            if (query.field) {
+                const auto &p = *query.field;
+                auto add = [&](HitKind kind, const Token &token, const Type &type, const Expr *initializer, std::string display) {
+                    if (!nameFits(p.name, lastSegment(token.text.str())) || !typeFits(p.type, type)) return;
+                    if (p.owning && type.role != Type::Owner) return;
+                    if (p.initializer && !exprFits(p.initializer.get(), initializer)) return;
+                    const auto &t = written(token);
+                    hits.push_back({kind, i, t.line, t.column, t.line, t.line, false, std::move(display)});
+                };
+                for (const auto &record : unit->records)
                     for (const auto &field : record.fields)
-                        if (!field.parentView && fits(field.name.text.str(), field.type, field.initializer.get()))
-                            lineHit(HitKind::Field, field.name, record.name.text.str() + "." + field.name.text.str());
-                for (const auto &field : file.unit.statics)
-                    if (fits(field.name.text.str(), field.type, field.initializer.get()))
-                        lineHit(HitKind::Static, field.name, field.name.text.str());
+                        if (!field.parentView)
+                            add(HitKind::Field, field.name, field.type, field.initializer.get(),
+                                record.name.text.str() + "." + field.name.text.str());
+                for (const auto &field : unit->statics)
+                    add(HitKind::Static, field.name, field.type, field.initializer.get(), field.name.text.str());
             }
         }
-        if (query.statements) code(query);
+        if (query.statements) code(query, files);
     }
 
     void functions(const std::string &name) {
-        eachFunction([&](const duck::Function &f, size_t file) {
-            const auto info = describe(f);
-            if (nameMatches(name, info.display())) functionHit(f, file, true);
-        });
+        const auto files = candidates(name);
+        index.need(files, Index::Level::Declarations);
+        for (const auto i : files) {
+            const auto &facts = index.files[i].facts;
+            for (const auto &d : facts.declarations)
+                if (!isField(d) && nameMatches(name, std::string(facts.text(d.name)))) declarationHit(d, i, true);
+        }
     }
 
     bool containers(const Query &query) {
         bool found = false;
-        for (const auto &fragment : index.fragments) {
-            if (!nameMatches(query.name, fragment.name)) continue;
-            if (query.enumOnly && fragment.kind != FragmentKind::Enum) continue;
-            const auto kind = fragment.kind == FragmentKind::Enum ? HitKind::Enum : HitKind::Container;
-            if (!query.block) {
-                codeHit(kind, fragment.file, fragment.line, fragment.firstLine, fragment.endLine, fragment.name);
-                found = true;
-                continue;
-            }
-            for (const auto &block : fragment.blocks)
-                if (block.kind == *query.block) {
-                    codeHit(HitKind::Block, fragment.file, block.line, block.line, block.endLine,
-                            fragment.name + " " + blockOpener(block.kind));
+        eachFile([&](size_t i, const Facts &facts) {
+            for (const auto &fragment : facts.fragments) {
+                std::string name(facts.text(fragment.name));
+                if (!nameMatches(query.name, name)) continue;
+                if (query.enumOnly && !fragment.isEnum) continue;
+                if (!query.block) {
+                    codeHit(fragment.isEnum ? HitKind::Enum : HitKind::Container, i, fragment.line, fragment.firstLine, fragment.endLine, name);
+                    found = true;
+                    continue;
+                }
+                for (std::uint32_t b = 0; b < fragment.blockCount; ++b) {
+                    const auto &block = facts.blocks[fragment.firstBlock + b];
+                    if (BlockKind(block.kind) != *query.block) continue;
+                    codeHit(HitKind::Block, i, block.line, block.line, block.endLine, name + " " + blockOpener(*query.block));
                     found = true;
                 }
-        }
+            }
+        });
         return found;
     }
 
     // Members of a container: fields, functions, statics, nested declarations, tests.
     void outline(const std::string &name) {
-        std::set<std::string> names;
-        for (const auto &fragment : index.fragments)
-            if (nameMatches(name, fragment.name)) names.insert(fragment.name);
-        if (names.empty()) throw std::runtime_error("no container named " + name);
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched || !file.parsed) continue;
-            for (const auto &record : file.unit.records)
-                if (names.count(record.name.text.str()))
-                    for (const auto &field : record.fields)
-                        if (!field.parentView)
-                            lineHit(HitKind::Field, field.name, record.name.text.str() + "." + field.name.text.str());
-            for (const auto &field : file.unit.statics) {
-                const auto qualified = field.name.text.str();
-                const auto dot = qualified.rfind('.');
-                if (dot != std::string::npos && names.count(qualified.substr(0, dot)))
-                    lineHit(HitKind::Static, field.name, qualified);
-            }
-        }
-        eachFunction([&](const duck::Function &f, size_t file) {
-            if (names.count(describe(f).container)) functionHit(f, file, false);
+        std::set<std::string, std::less<>> names;
+        eachFile([&](size_t, const Facts &facts) {
+            for (const auto &fragment : facts.fragments)
+                if (std::string own(facts.text(fragment.name)); nameMatches(name, own)) names.insert(std::move(own));
         });
-        for (const auto &fragment : index.fragments) {
-            const auto dot = fragment.name.rfind('.');
-            if (dot != std::string::npos && names.count(fragment.name.substr(0, dot)))
-                hits.push_back({fragment.kind == FragmentKind::Enum ? HitKind::Enum : HitKind::Container, fragment.file,
-                                fragment.line, 1, fragment.line, fragment.line, false, fragment.name});
+        if (names.empty()) throw std::runtime_error("no container named " + name);
+        const auto files = candidates(name);
+        index.need(files, Index::Level::Declarations);
+        for (const auto i : files) {
+            const auto &facts = index.files[i].facts;
+            for (const auto &d : facts.declarations)
+                if (d.container && names.count(facts.text(d.name).substr(0, d.container))) declarationHit(d, i, false);
         }
+        eachFile([&](size_t i, const Facts &facts) {
+            for (const auto &fragment : facts.fragments) {
+                const auto own = facts.text(fragment.name);
+                const auto dot = own.rfind('.');
+                if (dot != std::string_view::npos && names.count(own.substr(0, dot)))
+                    hits.push_back({fragment.isEnum ? HitKind::Enum : HitKind::Container, i, fragment.line, 1, fragment.line,
+                                    fragment.line, false, std::string(own)});
+            }
+        });
     }
 
     // Every place a name is written: its declarations and its uses.
-    void identifier(const std::string &name) {
-        std::set<std::pair<size_t, int>> declared;
-        eachFunction([&](const duck::Function &f, size_t file) {
-            if (nameMatches(name, describe(f).display())) {
-                functionHit(f, file, false);
-                declared.insert({file, f.name.line});
-            }
-        });
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched || !file.parsed) continue;
-            for (const auto &record : file.unit.records)
-                for (const auto &field : record.fields)
-                    if (!field.parentView && nameMatches(name, record.name.text.str() + "." + field.name.text.str())) {
-                        lineHit(HitKind::Field, field.name, record.name.text.str() + "." + field.name.text.str());
-                        declared.insert({i, field.name.line});
-                    }
-            for (const auto &field : file.unit.statics)
-                if (nameMatches(name, field.name.text.str())) {
-                    lineHit(HitKind::Static, field.name, field.name.text.str());
-                    declared.insert({i, field.name.line});
-                }
-        }
+    void identifier(std::string name) {
+        // `_.Playing` (by now `*.Playing`): whatever comes before the dot, even
+        // `rooms[0]` or an implicit `this`, so only the name is looked for.
+        while (name.compare(0, 2, "*.") == 0) name.erase(0, 2);
+        const auto files = candidates(name, options.ignoreCase);
+        index.need(files, Index::Level::Tokens);
         // Uses: the dotted name as consecutive tokens, as in World . Spawn.
         std::vector<std::string> parts;
         for (size_t start = 0;;) {
@@ -476,10 +404,15 @@ struct Searcher {
             if (dot == std::string::npos) break;
             start = dot + 1;
         }
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched) continue;
-            const auto &tokens = file.tokens;
+        for (const auto i : files) {
+            const auto &facts = index.files[i].facts;
+            std::set<int> declared;
+            for (const auto &d : facts.declarations)
+                if (nameMatches(name, std::string(facts.text(d.name)))) {
+                    declarationHit(d, i, false);
+                    declared.insert(d.line);
+                }
+            const auto &tokens = index.files[i].tokens;
             for (size_t k = 0; k < tokens.size(); ++k) {
                 bool fits = true;
                 for (size_t part = 0; part < parts.size() && fits; ++part) {
@@ -489,29 +422,36 @@ struct Searcher {
                                                : wildcard(parts[part], tokens[at].text.str())) &&
                            (part == 0 || (!tokens[at - 1].string && tokens[at - 1].text == duck::Tok::Dot));
                 }
-                if (fits && !declared.count({i, tokens[k].line}) && !tokens[k].origin) lineHit(HitKind::Use, tokens[k]);
+                const auto &t = tokens[k];
+                if (fits && !declared.count(t.line) && !t.origin)
+                    hits.push_back({HitKind::Use, i, t.line, t.column, t.line, t.line, false, {}});
             }
         }
     }
 
-    void text(const std::string &part) {
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched) continue;
-            for (const auto &t : file.tokens)
-                if (t.string && !t.character && !t.origin && contains(t.text.str(), part, options.ignoreCase))
-                    lineHit(HitKind::Text, t);
-        }
+    void texts(HitKind kind, const std::string &part) {
+        eachFile([&](size_t i, const Facts &facts) {
+            for (const auto &t : kind == HitKind::Text ? facts.literals : facts.comments)
+                if (contains(facts.text(t.text), part, options.ignoreCase))
+                    hits.push_back({kind, i, t.line, t.column, t.line, t.line, false, {}});
+        });
     }
 
-    void comments(const std::string &part) {
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.searched) continue;
-            for (const auto &comment : file.comments)
-                if (contains(comment.text, part, options.ignoreCase))
-                    hits.push_back({HitKind::Comment, i, comment.line, comment.column, comment.line, comment.line, false, {}});
-        }
+    // After finish(): how many more places fit when a call may lack the
+    // receiver that the query writes as `_.`.
+    size_t withoutReceiver(const Query &query, const std::vector<size_t> &files) {
+        if (!query.statements) return 0;
+        bool asks = false;
+        Walk walk;
+        walk.onExpr = [&](const Expr &e) { asks = asks || (e.kind == ExprKind::Call && e.receiver && holeExpr(*e.receiver)); };
+        walk.list(*query.statements);
+        if (!asks) return 0;
+        Searcher wider(index, options);
+        wider.fileOf = fileOf;
+        wider.bareCalls = true;
+        wider.code(query, files);
+        wider.finish();
+        return wider.hits.size() - hits.size();
     }
 
     void finish() {
@@ -538,31 +478,47 @@ struct Searcher {
 };
 } // namespace
 
-std::vector<Hit> search(const Query &query, const Index &index, const SearchOptions &options) {
+Found search(const Query &query, Index &index, const SearchOptions &options) {
     Searcher searcher(index, options);
+    std::vector<size_t> codeFiles;
     switch (query.kind) {
     case QueryKind::Container:
         if (!searcher.containers(query)) {
-            if (query.block || query.enumOnly) throw std::runtime_error("no container named " + query.name);
+            if (query.enumOnly) throw std::runtime_error("no enum named " + query.name);
+            if (query.block) throw std::runtime_error("no container named " + query.name + " has a " + blockOpener(*query.block) + " block");
             searcher.identifier(query.name);
         }
         break;
     case QueryKind::Outline: searcher.outline(query.name); break;
     case QueryKind::Function: searcher.functions(query.name); break;
-    case QueryKind::Declaration: searcher.declarations(query); break;
-    case QueryKind::Code: searcher.code(query); break;
-    case QueryKind::Text: searcher.text(query.text); break;
-    case QueryKind::Comment: searcher.comments(query.text); break;
+    case QueryKind::Declaration:
+    case QueryKind::Code: {
+        const auto files = searcher.candidates(query.filters);
+        searcher.trees(files);
+        codeFiles = files;
+        if (query.kind == QueryKind::Code) searcher.code(query, files);
+        else searcher.declarations(query, files);
+        break;
+    }
+    case QueryKind::Text: searcher.texts(HitKind::Text, query.text); break;
+    case QueryKind::Comment: searcher.texts(HitKind::Comment, query.text); break;
     }
     searcher.finish();
-    return std::move(searcher.hits);
+    Found found;
+    if (query.kind == QueryKind::Code) found.withoutReceiver = searcher.withoutReceiver(query, codeFiles);
+    for (size_t i = 0; i < index.files.size(); ++i) {
+        found.candidates += size_t(searcher.looked[i]);
+        if (searcher.looked[i] && (index.files[i].facts.flags() & (LexFailed | ParseFailed))) found.unparsed.push_back(i);
+    }
+    found.hits = std::move(searcher.hits);
+    return found;
 }
 
-std::vector<Range> scopeRanges(const std::string &scope, const Index &index) {
+std::vector<Range> scopeRanges(const std::string &scope, Index &index) {
     std::vector<Range> ranges;
     if (std::find(index.modules.begin(), index.modules.end(), scope) != index.modules.end()) {
         for (size_t i = 0; i < index.files.size(); ++i)
-            if (index.files[i].module == scope) ranges.push_back({i, 1, index.files[i].lineCount()});
+            if (index.files[i].module == scope) ranges.push_back({i, 1, LastLine});
         return ranges;
     }
     // A folder or file, as duckq prints paths: `in Source/World`.
@@ -576,7 +532,7 @@ std::vector<Range> scopeRanges(const std::string &scope, const Index &index) {
         for (size_t i = 0; i < index.files.size(); ++i) {
             const auto &display = index.files[i].display;
             if (lower(display) == lower(folder) || lower(display).rfind(lower(folder) + "/", 0) == 0)
-                ranges.push_back({i, 1, index.files[i].lineCount()});
+                ranges.push_back({i, 1, LastLine});
         }
         if (ranges.empty()) throw std::runtime_error("no source files under " + scope);
         return ranges;
@@ -585,48 +541,46 @@ std::vector<Range> scopeRanges(const std::string &scope, const Index &index) {
     const bool function = name.size() > 2 && name.compare(name.size() - 2, 2, "()") == 0;
     if (function) {
         name.resize(name.size() - 2);
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &file = index.files[i];
-            if (!file.parsed) continue;
-            auto add = [&](const duck::Function &f) {
-                if (userFunction(f) && nameMatches(name, describe(f).display()))
-                    ranges.push_back({i, f.name.line, f.bodyClose.text.empty() ? f.name.line : f.bodyClose.line});
-            };
-            for (const auto &f : file.unit) add(f);
-            for (const auto &f : file.unit.tests) add(f);
+        SearchOptions everywhere;
+        Searcher searcher(index, everywhere);
+        const auto files = searcher.candidates(name);
+        index.need(files, Index::Level::Declarations);
+        for (const auto i : files) {
+            const auto &facts = index.files[i].facts;
+            for (const auto &d : facts.declarations)
+                if (!Searcher::isField(d) && nameMatches(name, std::string(facts.text(d.name)))) ranges.push_back({i, d.line, d.endLine});
         }
     } else
-        for (const auto &fragment : index.fragments)
-            if (nameMatches(name, fragment.name)) ranges.push_back({fragment.file, fragment.line, fragment.endLine});
+        for (size_t i = 0; i < index.files.size(); ++i) {
+            if (!index.files[i].searched) continue;
+            const auto &facts = index.files[i].facts;
+            for (const auto &fragment : facts.fragments)
+                if (nameMatches(name, std::string(facts.text(fragment.name)))) ranges.push_back({i, fragment.line, fragment.endLine});
+        }
     if (ranges.empty()) throw std::runtime_error("nothing named " + scope + " to search in");
     return ranges;
 }
 
-std::vector<Hit> list(ListKind kind, const Index &index) {
+std::vector<Hit> list(ListKind kind, Index &index) {
     SearchOptions options;
     Searcher searcher(index, options);
-    switch (kind) {
-    case ListKind::Containers:
-    case ListKind::Enums:
-        for (const auto &fragment : index.fragments) {
-            const bool isEnum = fragment.kind == FragmentKind::Enum;
-            if (isEnum != (kind == ListKind::Enums)) continue;
-            searcher.hits.push_back({isEnum ? HitKind::Enum : HitKind::Container, fragment.file, fragment.line, 1,
-                                     fragment.line, fragment.line, false, fragment.name});
-        }
-        break;
-    case ListKind::Functions:
-    case ListKind::Tests:
-        searcher.eachFunction([&](const duck::Function &f, size_t file) {
-            if ((describe(f).kind == HitKind::Test) == (kind == ListKind::Tests)) searcher.functionHit(f, file, false);
-        });
-        break;
-    case ListKind::Statics:
-        for (size_t i = 0; i < index.files.size(); ++i)
-            if (index.files[i].searched && index.files[i].parsed)
-                for (const auto &field : index.files[i].unit.statics)
-                    searcher.lineHit(HitKind::Static, field.name, field.name.text.str());
-        break;
+    const auto files = searcher.candidates({Filter()});
+    if (kind == ListKind::Containers || kind == ListKind::Enums) {
+        for (const auto i : files)
+            for (const auto &fragment : index.files[i].facts.fragments)
+                if ((fragment.isEnum != 0) == (kind == ListKind::Enums))
+                    searcher.hits.push_back({fragment.isEnum ? HitKind::Enum : HitKind::Container, i, fragment.line, 1, fragment.line,
+                                             fragment.line, false, std::string(index.files[i].facts.text(fragment.name))});
+    } else {
+        index.need(files, Index::Level::Declarations);
+        for (const auto i : files)
+            for (const auto &d : index.files[i].facts.declarations) {
+                const auto own = HitKind(d.kind);
+                const bool listed = kind == ListKind::Statics ? own == HitKind::Static
+                                  : kind == ListKind::Tests   ? own == HitKind::Test
+                                                              : own != HitKind::Test && !Searcher::isField(d);
+                if (listed) searcher.declarationHit(d, i, false);
+            }
     }
     searcher.finish();
     return std::move(searcher.hits);
