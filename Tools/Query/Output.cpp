@@ -1,6 +1,8 @@
 #include "Output.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <sstream>
 
 namespace duckq {
 namespace {
@@ -17,6 +19,48 @@ bool declaration(HitKind kind) {
 std::string number(int value, int width) {
     auto text = std::to_string(value);
     return std::string(size_t(std::max(0, width - int(text.size()))), ' ') + text;
+}
+
+constexpr size_t LongLine = 240;
+
+// At most LongLine bytes of a line around a column, with … where some are missing.
+std::string cut(const std::string &text, int column) {
+    if (text.size() <= LongLine) return text;
+    const size_t at = std::min(size_t(std::max(1, column)) - 1, text.size());
+    size_t from = at > LongLine * 2 / 3 ? at - LongLine / 3 : 0;
+    size_t to = std::min(text.size(), from + LongLine);
+    auto inside = [&](size_t i) { return i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80; }; // Of one UTF-8 character.
+    while (from && inside(from)) --from;
+    while (inside(to)) --to;
+    return (from ? "…" : "") + text.substr(from, to - from) + (to < text.size() ? "…" : "");
+}
+// "Game/Player.dk:15: method Player.Update (12-40)" and its lines. Stops early
+// once it has written `enough` characters.
+void printCode(std::ostream &out, const Hit &h, Index &index, const OutputOptions &options, size_t enough = SIZE_MAX) {
+    out << index.files[h.file].display << ':' << h.line << ": " << kindWord(h.kind);
+    if (!h.name.empty()) out << ' ' << h.name;
+    if (!h.note.empty()) out << ' ' << h.note;
+    // All of its lines, so that `in -` covers them too. It comes last.
+    if (h.partial) out << " (" << h.firstLine << '-' << h.endLine << ')';
+    out << '\n';
+    if (h.partial && h.parts.empty()) return; // Only the heading.
+    const int width = int(std::to_string(h.endLine).size());
+    const std::vector<Hit::Part> all{{h.firstLine, h.endLine}};
+    const auto &parts = h.partial ? h.parts : all;
+    size_t written = 0;
+    auto mark = h.marked.begin();
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k && !h.outline) out << "  " << std::string(size_t(width), ' ') << " ...\n";
+        for (int line = parts[k].line; line <= parts[k].endLine; ++line) {
+            while (mark != h.marked.end() && mark->line < line) ++mark;
+            const bool marked = mark != h.marked.end() && mark->line == line;
+            auto text = index.lineText(h.file, line);
+            if (options.cutCode) text = cut(text, marked ? mark->column : 1);
+            out << (marked ? "> " : "  ") << number(line, width) << " | " << text << '\n';
+            if ((written += text.size() + size_t(width) + 6) > enough) return;
+        }
+    }
+    out << '\n';
 }
 
 void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
@@ -36,7 +80,7 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
             out << ", \"firstLine\": " << h.firstLine << ", \"code\": " << jsonString(code);
             if (!h.marked.empty()) {
                 out << ", \"marked\": [";
-                for (size_t k = 0; k < h.marked.size(); ++k) out << (k ? ", " : "") << h.marked[k];
+                for (size_t k = 0; k < h.marked.size(); ++k) out << (k ? ", " : "") << h.marked[k].line;
                 out << "]";
             }
         }
@@ -45,6 +89,13 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
     out << (hits.empty() ? "]\n" : "\n]\n");
 }
 } // namespace
+
+size_t printedSize(const Hit &hit, Index &index, const OutputOptions &options, size_t enough) {
+    std::ostringstream out;
+    if (hit.code) printCode(out, hit, index, options, enough);
+    else print(out, {hit}, index, options);
+    return out.str().size();
+}
 
 std::string jsonString(const std::string &text) {
     std::string out = "\"";
@@ -79,28 +130,15 @@ void print(std::ostream &out, const std::vector<Hit> &hits, Index &index, const 
         const auto &file = index.files[h.file];
         std::string text = file.display + ':' + std::to_string(h.line) + ':' + std::to_string(h.column) + ": ";
         if (declaration(h.kind)) text += std::string(kindWord(h.kind)) + "  ";
-        return text + trimmed(index.lineText(h.file, h.line));
+        const auto whole = index.lineText(h.file, h.line);
+        const auto code = trimmed(whole);
+        return text + (options.cutLines ? cut(code, h.column - int(whole.size() - code.size())) : code);
     };
     for (size_t i = 0; i < hits.size();) {
         const auto &h = hits[i];
         const auto &file = index.files[h.file];
         if (h.code) {
-            out << file.display << ':' << h.line << ": " << kindWord(h.kind);
-            if (!h.name.empty()) out << ' ' << h.name;
-            if (!h.note.empty()) out << ' ' << h.note;
-            // All of its lines, so that `in -` covers them too. It comes last.
-            if (!h.parts.empty()) out << " (" << h.firstLine << '-' << h.endLine << ')';
-            out << '\n';
-            const int width = int(std::to_string(h.endLine).size());
-            auto parts = h.parts;
-            if (parts.empty()) parts.push_back({h.firstLine, h.endLine});
-            for (size_t k = 0; k < parts.size(); ++k) {
-                if (k) out << "  " << std::string(size_t(width), ' ') << " ...\n";
-                for (int line = parts[k].line; line <= parts[k].endLine; ++line)
-                    out << (std::binary_search(h.marked.begin(), h.marked.end(), line) ? "> " : "  ") << number(line, width) << " | "
-                        << index.lineText(h.file, line) << '\n';
-            }
-            out << '\n';
+            printCode(out, h, index, options);
             ++i;
             continue;
         }
@@ -126,7 +164,7 @@ void print(std::ostream &out, const std::vector<Hit> &hits, Index &index, const 
                 printed = true;
                 ++next;
             }
-            if (!printed) out << file.display << '-' << line << "-  " << index.lineText(h.file, line) << '\n';
+            if (!printed) out << file.display << '-' << line << "-  " << (options.cutLines ? cut(index.lineText(h.file, line), 1) : index.lineText(h.file, line)) << '\n';
         }
         i = end;
     }

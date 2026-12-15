@@ -33,11 +33,12 @@ size_t fileOf(const Place &place, const Index &index);
 std::vector<Hit> show(const Place &place, size_t file, Index &index, int context);
 // The lines a place covers, for `in`: of a Line, the function around it.
 Range rangeOf(const Place &place, size_t file, Index &index);
-// For reading results instead of listing them: replaces each one-line hit
-// inside a function by that function, once, with the hit lines marked. A short
-// function shows whole, a long one its head and `context` lines around each
-// mark (0 for the default). All together stay within a screenful an agent can
-// take in: what no longer fits shows only its first marks. A hit outside every
-// function stays as it is. Returns how many functions were cut that short.
-size_t read(std::vector<Hit> &hits, Index &index, int context);
+// The innermost function, method, property or test that holds a line, its
+// leading comments included; null when none does. Needs the file's declarations.
+const DeclarationFact *functionAt(const Facts &facts, int line);
+// What is between the functions around a line that is in none: members, or the
+// declarations of a file. Functions and stretches together make up a file.
+Hit stretch(int line, size_t file, Index &index);
+// A function as a hit that shows its code.
+Hit whole(const DeclarationFact &d, size_t file, const Facts &facts);
 } // namespace duckq

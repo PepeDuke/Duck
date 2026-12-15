@@ -61,17 +61,64 @@ name with `()` is a function and a name without is a container.
 
 Several statements, one per line, find that run of statements anywhere in a body.
 
+### Several at once
+
+`or` joins queries of any shape. A place that several find shows once, and a line on
+standard error says how many each found, so a name that found nothing stands out:
+
+```powershell
+duckq "*Desync*" or "*Mirror*" or "Spawn(...)" in Net
+# duckq: found *Desync* 13, *Mirror* 9, Spawn(...) 0
+```
+
+`or`, `in` and `not in` are words of their own, outside the quotes of a query.
+
 ### Scope
 
 `in <scope>` at the end searches only inside a module, a container (wildcards
-allowed), a function written with `()`, or a folder or file:
+allowed), a function written with `()`, a folder, a file or lines of one. Several
+scopes may follow, and `not in` leaves some out. Paths may be full, or start from
+the working folder:
 
 ```powershell
 duckq "_ :: _" in Player.Update()
 duckq "Spawn(...)" in game
 duckq Spit in "*Landmark*"
-duckq Spit in Source/World
+duckq Spit in Source/World Net/Client
+duckq "_.Row(...)" in Source not in Source/UI Tests
+duckq "Spawn(...)" in Game/Player.dk:100-240
 ```
+
+### Reading what was found
+
+`-r` shows the code around every result, so that searching and reading take one step:
+
+```powershell
+duckq -r "*Desync*" or "*Mirror*" or "*Hold*" in Net/Client/HellfeatherNetClient.dk
+```
+
+Results are gathered by function, with `>` before the lines that match. Results
+outside functions show the stretch of members or declarations they are in. An answer
+has at most about 24,000 characters, which all results share. Each starts as a
+heading, then gets its first matches, 12 lines above and 20 below each match, 20 above
+and 40 below, and last its whole function, one step at a time for all of them while
+there is room. So a few results show whole functions and hundreds shrink evenly, and
+standard error says what is missing:
+
+    duckq: 39 matches in 9 functions and 1 other place; 4 shown in part
+
+`-C <n>` sets the lines around each match instead, and `--full` removes the limit.
+
+Code can also be read by its place:
+
+| | |
+|---|---|
+| `duckq Game/Player.dk:316` | the whole function around line 316 |
+| `duckq Game/Player.dk:660-1110` | those lines; `660,1110` and `660-` work too. Says which functions they cut through |
+| `duckq Game/Player.dk` | an outline of the file |
+
+Several places may follow each other. This also works for files of other projects, and
+for those of none.
 
 ### Pipes
 
@@ -86,7 +133,8 @@ rg -l -g "*.dk" "boss" . | duckq "Spawn(...)" in -
 ```
 
 - A declaration shown with its code (`Update()`, `Player`) covers all of that code. Any
-  other result covers only its own line.
+  other result covers only its own line. After `-r`, the functions shown are searched
+  whole, also the lines left out.
 - Other programs' lines must start with `path.dk` (the whole file) or `path.dk:line`.
   Paths are read from the working folder, so run both commands in the same one.
 - An empty pipe gives no results, never the whole project. `--json` can't be piped back in.
@@ -115,6 +163,8 @@ and `?` in a Unix shell, and quotes.
 | `--json` | results as JSON: `kind`, `name`, `module`, `file`, `line`, `column`, `endLine`, `text`, plus `firstLine` and `code` for results that show code |
 | `-c`, `--count` | only the number of results |
 | `-C <n>` | n lines of context around each one-line result, as `grep -C` does |
+| `-r`, `--read` | the code around each result, as much as fits in one answer |
+| `--full` | leave nothing out of `-r`, and don't cut lines over 240 characters around the match |
 | `-i` | ignore case in names, strings and comments |
 | `--explain` | print how the query was read, without searching: the syntax tree it matches, and what a file must contain to be looked into |
 | `--no-cache` | neither read nor write the index, and don't ask a server |
@@ -124,6 +174,9 @@ project has.
 
 The exit status is 0 when something was found, 1 when nothing was, and 2 on an
 error, as with grep.
+
+When a query finds nothing, notes on standard error say what comes close: names that
+contain it, the same text in strings and comments, or places outside the scope.
 
 ## Speed: the index and the server
 
@@ -204,6 +257,11 @@ code shapes, signatures and outlines can't see inside it.
   expression. Node kinds and operator tokens must be equal, names may hold
   wildcards, and holes match anything. A part the pattern leaves out matches
   anything too.
+- `Request.cpp` splits the words of a command into queries, scopes and places, and
+  `Places.cpp` finds the code at a place. `Hints.cpp` says what comes close to a query
+  that found nothing.
+- `Read.cpp` gathers results by function for `-r` and shares out the room. A file is
+  made of functions and the stretches between them, so every line belongs to one.
 - `Output.cpp` prints `file:line:column: source line` results, code blocks, or JSON.
 - `Command.cpp` runs one command; `Server.cpp` runs them for other processes, over a
   named pipe on Windows and a Unix socket elsewhere.

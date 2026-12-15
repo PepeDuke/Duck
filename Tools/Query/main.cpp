@@ -33,7 +33,7 @@ int run(const std::vector<std::string> &arguments) {
     if (arguments.size() > 1 && arguments[1] == "serve") return duckq::serve(arguments);
     const auto folder = std::filesystem::current_path();
     std::string input;
-    if (duckq::readsInput(arguments) && !readInput(input)) {
+    if (duckq::readsInput(arguments, folder) && !readInput(input)) {
         std::cerr << "duckq: `-` reads what another command pipes in, as in: duckq \"Update()\" | duckq \"Spawn(...)\" in -\n";
         return 2;
     }

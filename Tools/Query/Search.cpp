@@ -472,31 +472,8 @@ struct Searcher {
         return wider.hits.size() - hits.size();
     }
 
-    // Drops the hits outside the scope, when there is one.
-    void keepScope() {
-        if (options.scope) {
-            // Sorted and joined where they overlap: a piped scope can be as long as the hits.
-            auto ranges = *options.scope;
-            std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return std::tie(a.file, a.line) < std::tie(b.file, b.line); });
-            size_t kept = 0;
-            for (const auto &r : ranges) {
-                if (kept && ranges[kept - 1].file == r.file && r.line <= ranges[kept - 1].endLine)
-                    ranges[kept - 1].endLine = std::max(ranges[kept - 1].endLine, r.endLine);
-                else ranges[kept++] = r;
-            }
-            ranges.resize(kept);
-            hits.erase(std::remove_if(hits.begin(), hits.end(),
-                                      [&](const Hit &h) {
-                                          const auto after = std::upper_bound(ranges.begin(), ranges.end(), h, [](const Hit &hit, const Range &r) {
-                                              return std::tie(hit.file, hit.line) < std::tie(r.file, r.line);
-                                          });
-                                          return after == ranges.begin() || std::prev(after)->file != h.file || std::prev(after)->endLine < h.line;
-                                      }),
-                       hits.end());
-        }
-    }
     void finish() {
-        keepScope();
+        keepScope(hits, options);
         // File and line order, so results read like the source.
         std::stable_sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
             return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column);
@@ -510,6 +487,54 @@ struct Searcher {
 };
 } // namespace
 
+namespace {
+// Sorted, and joined where they overlap: a piped scope can be as long as the hits.
+std::vector<Range> joined(std::vector<Range> ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return std::tie(a.file, a.line) < std::tie(b.file, b.line); });
+    size_t kept = 0;
+    for (const auto &r : ranges) {
+        if (kept && ranges[kept - 1].file == r.file && r.line <= ranges[kept - 1].endLine)
+            ranges[kept - 1].endLine = std::max(ranges[kept - 1].endLine, r.endLine);
+        else ranges[kept++] = r;
+    }
+    ranges.resize(kept);
+    return ranges;
+}
+bool covers(const std::vector<Range> &ranges, const Hit &h) {
+    const auto after = std::upper_bound(ranges.begin(), ranges.end(), h, [](const Hit &hit, const Range &r) {
+        return std::tie(hit.file, hit.line) < std::tie(r.file, r.line);
+    });
+    return after != ranges.begin() && std::prev(after)->file == h.file && std::prev(after)->endLine >= h.line;
+}
+} // namespace
+
+void keepScope(std::vector<Hit> &hits, const SearchOptions &options) {
+    auto drop = [&](const std::vector<Range> *scope, bool inside) {
+        if (!scope) return;
+        const auto ranges = joined(*scope);
+        hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const Hit &h) { return covers(ranges, h) == inside; }), hits.end());
+    };
+    drop(options.scope, false);
+    drop(options.excluded, true);
+}
+
+void merge(Found &into, Found more) {
+    into.hits.insert(into.hits.end(), std::make_move_iterator(more.hits.begin()), std::make_move_iterator(more.hits.end()));
+    // A declaration's kind says more than that its name is used there, and comes first.
+    auto place = [](const Hit &h) { return std::make_tuple(h.file, h.line, h.column, !h.code); };
+    std::stable_sort(into.hits.begin(), into.hits.end(), [&](const Hit &a, const Hit &b) {
+        return std::make_tuple(place(a), a.kind) < std::make_tuple(place(b), b.kind);
+    });
+    into.hits.erase(std::unique(into.hits.begin(), into.hits.end(), [&](const Hit &a, const Hit &b) {
+        return place(a) == place(b) && (!a.code || a.endLine == b.endLine);
+    }), into.hits.end());
+    into.unparsed.insert(into.unparsed.end(), more.unparsed.begin(), more.unparsed.end());
+    std::sort(into.unparsed.begin(), into.unparsed.end());
+    into.unparsed.erase(std::unique(into.unparsed.begin(), into.unparsed.end()), into.unparsed.end());
+    into.candidates += more.candidates;
+    into.withoutReceiver += more.withoutReceiver;
+}
+
 Found search(const Query &query, Index &index, const SearchOptions &options) {
     Searcher searcher(index, options);
     std::vector<size_t> codeFiles;
@@ -521,8 +546,8 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
         if (const bool byName = !query.block && !query.enumOnly; byName && query.name.find('*') != std::string::npos) {
             searcher.identifier(query.name);
             break;
-        } else if (byName && options.scope && searcher.containers(query)) {
-            searcher.keepScope();
+        } else if (byName && (options.scope || options.excluded) && searcher.containers(query)) {
+            keepScope(searcher.hits, options);
             if (searcher.hits.empty()) searcher.identifier(query.name);
             break;
         }
@@ -557,26 +582,53 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
     return found;
 }
 
-std::vector<Range> scopeRanges(const std::string &scope, Index &index) {
+fs::path writtenPath(const std::string &written, const fs::path &workingFolder) {
+    auto name = written;
+#ifdef _WIN32
+    // Git Bash leaves /c/Epic/A.dk:5 as it is, though it turns /c/Epic/A.dk into C:/Epic/A.dk.
+    if (name.size() > 3 && name[0] == '/' && name[2] == '/' && std::isalpha(static_cast<unsigned char>(name[1])))
+        name = std::string(1, name[1]) + ":" + name.substr(2);
+#endif
+    return (workingFolder / fs::u8path(name)).lexically_normal();
+}
+namespace {
+// Paths compare by this, not by how they are printed: that depends on the working folder.
+std::string pathKey(const fs::path &path) {
+    auto name = path.lexically_normal().generic_u8string();
+    while (name.size() > 1 && name.back() == '/') name.pop_back();
+#ifdef _WIN32
+    name = lower(name);
+#endif
+    return name;
+}
+} // namespace
+
+std::vector<Range> scopeRanges(const std::string &scope, const fs::path &workingFolder, Index &index) {
     std::vector<Range> ranges;
     if (std::find(index.modules.begin(), index.modules.end(), scope) != index.modules.end()) {
         for (size_t i = 0; i < index.files.size(); ++i)
             if (index.files[i].module == scope) ranges.push_back({i, 1, LastLine});
         return ranges;
     }
-    // A folder or file, as duckq prints paths: `in Source/World`.
-    auto folder = scope;
-    std::replace(folder.begin(), folder.end(), '\\', '/');
-    while (!folder.empty() && folder.back() == '/') folder.pop_back();
-    // A slash anywhere, even a trailing one as in `Game/`, or a .dk name makes it a path.
-    const bool path = scope.find_first_of("/\\") != std::string::npos ||
-                      (folder.size() > 3 && folder.compare(folder.size() - 3, 3, ".dk") == 0);
+    // A slash anywhere, even a trailing one as in `Game/`, a .dk name, or only
+    // dots make it a path to a folder or file: `in Source/World`, `in ..`.
+    const bool path = scope.find_first_of("/\\") != std::string::npos || scope.find_first_not_of('.') == std::string::npos ||
+                      (scope.size() > 3 && scope.compare(scope.size() - 3, 3, ".dk") == 0);
+    auto under = [&] {
+        const auto written = writtenPath(scope, workingFolder);
+        auto add = [&](const std::string &folder) {
+            for (size_t i = 0; i < index.files.size(); ++i) {
+                const auto file = pathKey(fs::u8path(index.files[i].path));
+                if (file == folder || file.rfind(folder + "/", 0) == 0) ranges.push_back({i, 1, LastLine});
+            }
+        };
+        add(pathKey(written));
+        std::error_code error;
+        if (ranges.empty()) // Through a link, perhaps.
+            if (const auto real = fs::weakly_canonical(written, error); !error) add(pathKey(real));
+    };
     if (path) {
-        for (size_t i = 0; i < index.files.size(); ++i) {
-            const auto &display = index.files[i].display;
-            if (lower(display) == lower(folder) || lower(display).rfind(lower(folder) + "/", 0) == 0)
-                ranges.push_back({i, 1, LastLine});
-        }
+        under();
         if (ranges.empty()) throw std::runtime_error("no source files under " + scope);
         return ranges;
     }
@@ -600,21 +652,15 @@ std::vector<Range> scopeRanges(const std::string &scope, Index &index) {
             for (const auto &fragment : facts.fragments)
                 if (nameMatches(name, std::string(facts.text(fragment.name)))) ranges.push_back({i, fragment.line, fragment.endLine});
         }
+    if (ranges.empty() && !function) under(); // `in Tests`, when nothing else is called that.
     if (ranges.empty()) throw std::runtime_error("nothing named " + scope + " to search in");
     return ranges;
 }
 
 std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingFolder, const Index &index, size_t &unknown) {
-    const auto key = [](const fs::path &path) {
-        auto name = path.lexically_normal().generic_u8string();
-#ifdef _WIN32
-        name = lower(name);
-#endif
-        return name;
-    };
     std::unordered_map<std::string, size_t> files;
     for (size_t i = 0; i < index.files.size(); ++i)
-        if (index.files[i].searched) files.emplace(key(fs::u8path(index.files[i].path)), i);
+        if (index.files[i].searched) files.emplace(pathKey(fs::u8path(index.files[i].path)), i);
     std::unordered_map<std::string, size_t> known; // By path as written; index.files.size() for one not searched.
     auto lineNumber = [](const std::string &s, size_t &at) {
         int value = 0;
@@ -657,7 +703,7 @@ std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingF
         const auto written = line.substr(start, end - start);
         auto found = known.find(written);
         if (found == known.end()) {
-            const auto file = files.find(key(workingFolder / fs::u8path(written)));
+            const auto file = files.find(pathKey(writtenPath(written, workingFolder)));
             found = known.emplace(written, file == files.end() ? index.files.size() : file->second).first;
             unknown += file == files.end();
         }

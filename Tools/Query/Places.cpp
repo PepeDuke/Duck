@@ -5,18 +5,6 @@
 #include <tuple>
 
 namespace duckq {
-namespace {
-constexpr int Around = 10; // Lines shown on each side of a line outside every function.
-// For read(). Of Hellfeather's functions nine in ten have up to 34 lines.
-constexpr int ShortFunction = 60;
-constexpr int AroundMark = 8;
-constexpr int ReadLimit = 400; // Lines in all.
-constexpr size_t BriefMarks = 3;
-
-bool digit(char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }
-
-// The innermost function, method, property or test that holds a line, its
-// leading comments included; null when none does.
 const DeclarationFact *functionAt(const Facts &facts, int line) {
     const DeclarationFact *best = nullptr;
     for (const auto &d : facts.declarations) {
@@ -26,6 +14,16 @@ const DeclarationFact *functionAt(const Facts &facts, int line) {
     }
     return best;
 }
+Hit whole(const DeclarationFact &d, size_t file, const Facts &facts) {
+    Hit hit{HitKind(d.kind), file, d.line, 1, d.firstLine, std::max(d.endLine, d.line), true, std::string(facts.text(d.name))};
+    return hit;
+}
+
+namespace {
+constexpr int Around = 10; // Lines shown on each side of a line outside every function.
+
+bool digit(char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }
+
 const FragmentFact *fragmentAt(const Facts &facts, int line, bool enumOnly) {
     const FragmentFact *best = nullptr;
     for (const auto &f : facts.fragments) {
@@ -36,10 +34,6 @@ const FragmentFact *fragmentAt(const Facts &facts, int line, bool enumOnly) {
 }
 std::string named(const DeclarationFact &d, const Facts &facts) {
     return std::string(kindWord(HitKind(d.kind))) + " " + std::string(facts.text(d.name));
-}
-Hit whole(const DeclarationFact &d, size_t file, const Facts &facts) {
-    Hit hit{HitKind(d.kind), file, d.line, 1, d.firstLine, std::max(d.endLine, d.line), true, std::string(facts.text(d.name))};
-    return hit;
 }
 // Lines of a file, saying which functions they cut through.
 Hit lines(size_t file, int from, int to, int count, const Facts &facts) {
@@ -67,6 +61,24 @@ void check(const Place &place, int count) {
 }
 } // namespace
 
+Hit stretch(int line, size_t file, Index &index) {
+    const auto &facts = index.files[file].facts;
+    const auto *f = fragmentAt(facts, line, false);
+    int from = f ? f->firstLine : 1, to = f ? f->endLine : index.lineCount(file);
+    auto keepOut = [&](int first, int last) {
+        if (last < line) from = std::max(from, last + 1);
+        if (first > line) to = std::min(to, first - 1);
+    };
+    for (const auto &d : facts.declarations)
+        if (const auto kind = HitKind(d.kind); kind != HitKind::Field && kind != HitKind::Static) keepOut(d.firstLine, d.endLine);
+    // Containers inside this one, or beside it, have their own.
+    for (const auto &other : facts.fragments) keepOut(other.firstLine, other.endLine);
+    auto blank = [&](int at) { return index.lineText(file, at).find_first_not_of(" \t\r") == std::string::npos; };
+    while (from < line && blank(from)) ++from;
+    while (to > line && blank(to)) --to;
+    return {HitKind::Lines, file, from, 1, from, to, true, f ? std::string(f->isEnum ? "in enum " : "in container ") + std::string(facts.text(f->name)) : "outside every container"};
+}
+
 std::optional<Place> Place::parse(const std::string &word, const fs::path &workingFolder) {
     if (word.find_first_of("*?\"<>|(){}\n") != std::string::npos) return std::nullopt;
     // The last ".dk" that ends the word or comes before a colon.
@@ -77,13 +89,8 @@ std::optional<Place> Place::parse(const std::string &word, const fs::path &worki
 
     Place place;
     place.written = word;
-    auto name = word.substr(0, end);
-#ifdef _WIN32
-    // Git Bash leaves /c/Epic/A.dk:5 as it is, though it turns /c/Epic/A.dk into C:/Epic/A.dk.
-    if (name.size() > 3 && name[0] == '/' && name[2] == '/' && std::isalpha(static_cast<unsigned char>(name[1])))
-        name = std::string(1, name[1]) + ":" + name.substr(2);
-#endif
-    place.path = (workingFolder / fs::u8path(name)).lexically_normal();
+    const auto name = word.substr(0, end);
+    place.path = writtenPath(name, workingFolder);
     size_t at = end;
     auto number = [&](int &value) {
         const size_t start = at;
@@ -168,7 +175,7 @@ std::vector<Hit> show(const Place &place, size_t file, Index &index, int context
         const int around = context ? context : Around;
         hits.push_back(lines(file, std::max(1, place.line - around), std::min(count, place.line + around), count, facts));
     }
-    hits.back().marked.push_back(place.line);
+    hits.back().marked.push_back({place.line, 1});
     return hits;
 }
 Range rangeOf(const Place &place, size_t file, Index &index) {
@@ -180,55 +187,4 @@ Range rangeOf(const Place &place, size_t file, Index &index) {
     return {file, place.line, place.line};
 }
 
-size_t read(std::vector<Hit> &hits, Index &index, int context) {
-    std::vector<size_t> files;
-    for (const auto &h : hits)
-        if (!h.code && (files.empty() || files.back() != h.file)) files.push_back(h.file);
-    index.need(files, Index::Level::Declarations);
-    std::vector<Hit> wide;
-    for (auto &h : hits) {
-        const auto &facts = index.files[h.file].facts;
-        const auto *d = h.code ? nullptr : functionAt(facts, h.line);
-        if (!d) {
-            wide.push_back(std::move(h));
-            continue;
-        }
-        // Hits come in line order, so the same function is among the last
-        // ones; a nested one may lie between.
-        auto same = std::find_if(wide.rbegin(), wide.rend(), [&](const Hit &w) { return w.file != h.file || (w.code && w.line == d->line && w.endLine == d->endLine); });
-        if (same == wide.rend() || same->file != h.file) wide.push_back(whole(*d, h.file, facts)), same = wide.rbegin();
-        if (same->marked.empty() || same->marked.back() != h.line) same->marked.push_back(h.line);
-    }
-    hits = std::move(wide);
-
-    const int around = context ? context : AroundMark;
-    int left = ReadLimit;
-    size_t brief = 0;
-    for (auto &h : hits) {
-        if (h.marked.empty()) continue;
-        const int size = h.endLine - h.firstLine + 1;
-        int cost = size;
-        if (size > ShortFunction) {
-            auto add = [&](int from, int to) {
-                from = std::max(from, h.firstLine), to = std::min(to, h.endLine);
-                // A gap of a line or two takes no less room than the lines.
-                if (!h.parts.empty() && from <= h.parts.back().endLine + 3) h.parts.back().endLine = std::max(h.parts.back().endLine, to);
-                else h.parts.push_back({from, to});
-            };
-            add(h.line, h.line);
-            for (const int line : h.marked) add(line - around, line + around);
-            cost = 0;
-            for (const auto &part : h.parts) cost += part.endLine - part.line + 1;
-        }
-        if (cost <= left) {
-            left -= cost;
-            continue;
-        }
-        ++brief;
-        h.parts.clear();
-        for (size_t k = 0; k < std::min(h.marked.size(), BriefMarks); ++k) h.parts.push_back({h.marked[k], h.marked[k]});
-        if (h.marked.size() > BriefMarks) h.note = std::to_string(h.marked.size()) + " matching lines, " + std::to_string(BriefMarks) + " shown";
-    }
-    return brief;
-}
 } // namespace duckq

@@ -12,16 +12,20 @@ struct Hit {
     int firstLine, endLine; // The code to show, for a hit that shows code; firstLine == endLine == line otherwise.
     bool code = false;      // Show firstLine..endLine instead of the one line.
     std::string name;       // The qualified name of a declaration, or empty.
-    std::string note;       // More for its heading, or empty.
-    std::vector<int> marked; // Lines of its code to point at, in order.
-    // The parts of its code to print, in order, when not all of it.
+    std::string note{};       // More for its heading, or empty.
+    struct Mark { int line, column; };
+    std::vector<Mark> marked{}; // Places in its code to point at, one per line, in order.
+    // When only some of its code is to be printed: these parts, in order,
+    // perhaps none. An outline's parts are members, with no mark for the gaps.
+    bool partial = false, outline = false;
     struct Part { int line, endLine; };
-    std::vector<Part> parts;
+    std::vector<Part> parts{};
 };
 struct SearchOptions {
     bool ignoreCase = false;
     bool everyFile = false; // Look into files that cannot match too, to check the filters.
     const std::vector<Range> *scope = nullptr; // Only hits inside these lines, when set.
+    const std::vector<Range> *excluded = nullptr; // No hits inside these, when set.
 };
 struct Found {
     std::vector<Hit> hits; // In file and line order, without duplicates.
@@ -35,9 +39,15 @@ struct Found {
 };
 // Loads what the query needs of the files that could match, and searches them.
 Found search(const Query &query, Index &index, const SearchOptions &options);
+// A path as someone wrote it, from a folder. Takes /c/Epic as Git Bash writes it.
+fs::path writtenPath(const std::string &written, const fs::path &workingFolder);
+// Adds what another query found, each place once, in file and line order.
+void merge(Found &into, Found more);
+// Drops hits that the options' scopes leave out.
+void keepScope(std::vector<Hit> &hits, const SearchOptions &options);
 // The lines `in <scope>` names: a module, a container, or a function written with ().
 // Throws std::runtime_error when nothing has that name.
-std::vector<Range> scopeRanges(const std::string &scope, Index &index);
+std::vector<Range> scopeRanges(const std::string &scope, const fs::path &workingFolder, Index &index);
 // The lines `in -` names, from text another program wrote: duckq's own results,
 // or lines that start with path.dk or path.dk:line, as rg, git and compilers
 // write. A declaration printed with its code covers all of that code, another

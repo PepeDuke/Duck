@@ -212,9 +212,9 @@ class Shapes(unittest.TestCase):
         alone = duckq("_.Spawn(1)")  # Only `::Spawn(1)` has that argument.
         self.assertEqual((alone.returncode, alone.stdout), (1, ""))
         self.assertIn("note: 1 place matches without a receiver", alone.stderr)
-        self.assertNotIn("note:", duckq("_.Spawn(1)", "in", "Player").stderr)
-        self.assertNotIn("note:", duckq("Spawn(...)").stderr)
-        self.assertNotIn("note:", duckq("_.Get(...)").stderr)
+        self.assertNotIn("without a receiver", duckq("_.Spawn(1)", "in", "Player").stderr)
+        self.assertNotIn("without a receiver", duckq("Spawn(...)").stderr)
+        self.assertNotIn("without a receiver", duckq("_.Get(...)").stderr)
 
     def lines(self, piped, *args):
         result = duckq("--json", *args, piped=piped)
@@ -281,6 +281,96 @@ class Shapes(unittest.TestCase):
             for extra in ([], ["-i"]):
                 self.assertEqual(found(*extra, query), found(*extra, "--every-file", query), (extra, query))
 
+    def test_or(self):
+        self.check(["Spawn(...)", "or", "Update()"], (ITEM, 27), (PLAYER, 15), (MORE, 5), (MORE, 24))
+        # Unquoted, the shell gives the words of a query one by one.
+        self.check(["_", "::", "Item()", "or", "Update()"], (ITEM, 19), (PLAYER, 15), (MORE, 28))
+        # A place that two queries find shows once, and scopes hold for both.
+        self.check(["Spawn(...)", "or", "_.Spawn(...)"], (ITEM, 27), (MORE, 5), (MORE, 24))
+        self.check(["Spawn(...)", "or", "Update()", "in", PLAYER], (PLAYER, 15))
+        result = duckq("-c", "Spawn(...)", "or", "Zebra", "or", "Update()")
+        self.assertEqual(result.stdout, "4\n")
+        self.assertIn("found Spawn(...) 3, Zebra 0, Update() 1", result.stderr)
+        self.assertEqual(duckq("--explain", "Spawn()", "or", "Player").stdout.count("\n"),
+                         (duckq("--explain", "Spawn()").stdout + duckq("--explain", "Player").stdout).count("\n"))
+
+    def test_several_scopes(self):
+        calls = [(ITEM, 27), (MORE, 5), (MORE, 24)]
+        self.check(["Spawn(...)", "in", "Core", MORE], *calls)
+        self.check(["Spawn(...)", "in", "Core", "in", MORE], *calls)
+        self.check(["Spawn(...)", "not", "in", "Core"], *calls[1:])
+        self.check(["Spawn(...)", "not", "in", "Core", "Pick()"], calls[2])
+        self.check(["Spawn(...)", "in", "Game", "not", "in", "Pick()"], calls[2])
+        self.check(["Spawn(...)", "in", MORE + ":1-10"], calls[1])
+        self.assertEqual(self.lines(duckq("Pick()").stdout, "Spawn(...)", "not", "in", "-"), [calls[0], calls[2]])
+        files = duckq("list", "files", "not", "in", "Core").stdout
+        self.assertIn(PLAYER, files)
+        self.assertNotIn(ITEM, files)
+        self.assertEqual({h["file"] for h in json.loads(duckq("--json", "list", "functions", "in", "Core").stdout)}, {ITEM})
+
+    def test_paths_to_search_in(self):
+        """However a file or folder is written, and from wherever."""
+        game = FIXTURE / "Game"
+        ways = ["PlayerMore.dk", "./PlayerMore.dk", "../Game/PlayerMore.dk", ".", "./", "../Game", str(game), game.as_posix() + "/",
+                str(game / "PlayerMore.dk")]
+        if os.name == "nt":
+            ways += [game.as_posix().lower(), "/" + game.as_posix()[0].lower() + game.as_posix()[2:]]
+        for way in ways:
+            self.assertEqual(duckq("-c", "Spawn(...)", "in", way, folder=game).stdout, "2\n", way)
+        self.assertEqual(duckq("-c", "Spawn(...)", "in", "..", folder=game).stdout, "3\n")
+        outside = duckq("-c", "Spawn(...)", "in", str(game), folder=TEMP.name)
+        self.assertEqual(outside.stdout, "2\n", outside.stderr)
+
+    def test_words_that_join_queries(self):
+        for args, problem in ((["or", "Spawn"], "`or` needs a query before it"), (["Spawn", "or"], "`or` needs a query after it"),
+                              (["Spawn", "or", "or", "Item"], "`or` needs a query before it"), (["in", "Core"], "`in` needs a query before it"),
+                              (["Spawn", "in"], "`in` needs a module"), (["Spawn", "not", "in"], "`not in` needs a module"),
+                              (["Spawn", "in", "Core", "or", "Item"], "`or` joins queries"), (["Spawn", "in", "Nowhere"], "nothing named Nowhere"),
+                              (["-", "in", "-"], "only one")):
+            result = duckq(*args, piped="")
+            self.assertEqual((result.returncode, result.stdout), (2, ""), args)
+            self.assertIn(problem, result.stderr)
+
+    def test_hints(self):
+        def note(*args):
+            result = duckq(*args)
+            self.assertIn(result.returncode, (1, 2), args)
+            return result.stderr
+        self.assertIn("`*Spaw*` finds", note("Spaw"))
+        self.assertIn('`-i "*SPAWN*"` finds', note("SPAWN"))
+        self.assertIn("outside the scope", note("Update()", "in", "Core"))
+        self.assertIn('"Spawn" or "Update"', note("Spawn\\|Update"))
+        self.assertIn('"Spawn" or "Update"', note("Spawn|Update"))
+        self.assertIn("goes outside the quotes", note("Spawn in Core"))
+        self.assertIn("lines of a file are written", note(PLAYER + ":abc"))
+        self.assertIn("not a regular expression", note("Spa.*wn"))
+        self.assertEqual(note("Zebra"), "duckq: nothing matches Zebra\n")
+        self.assertNotIn("note:", duckq("Spawn(...)").stderr)
+
+    def test_places(self):
+        lines = (FIXTURE / PLAYER).read_text(encoding="utf-8").splitlines()
+
+        def printed(*args, folder=None):
+            result = duckq(*args, folder=folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [(int(m[1]), m[2]) for m in re.finditer(r"^[> ] +(\d+) \| (.*)$", result.stdout, re.M)]
+        numbered = list(enumerate(lines, 1))
+        for written, first, last in (("3-9", 3, 9), ("3,9", 3, 9), ("20-", 20, len(lines)), ("20,$", 20, len(lines)), ("5-5", 5, 5), ("30-9999", 30, len(lines))):
+            self.assertEqual(printed(f"{PLAYER}:{written}"), numbered[first - 1:last], written)
+        # One line: the function around it, whichever of its lines it is.
+        self.assertEqual(printed(f"{PLAYER}:16"), printed("Update()"))
+        self.assertIn("> 16 |", duckq(f"{PLAYER}:16").stdout)
+        self.assertEqual(printed(f"{PLAYER}:16:4"), printed(f"{PLAYER}:16"))
+        self.assertEqual(printed("-C", "2", f"{PLAYER}:16"), numbered[13:18])
+        self.assertEqual(printed("Player.dk:3-9", folder=FIXTURE / "Game"), numbered[2:9])
+        self.assertEqual(printed(str(FIXTURE / PLAYER) + ":3-9", folder=TEMP.name), numbered[2:9])
+        self.assertEqual(len(printed(f"{PLAYER}:3-9", f"{MORE}:1-4")), 11)
+        self.assertIn("Update", duckq(PLAYER).stdout)  # A file alone: its outline.
+        for wrong, problem in ((f"{PLAYER}:999", "has only"), (f"{PLAYER}:9-3", "last line comes before"), ("Game/No.dk:3-4", "no file")):
+            result = duckq(wrong)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(problem, result.stderr)
+
 
 class ShapesUncached(Shapes):
     def setUp(self):
@@ -293,6 +383,107 @@ class ShapesServed(Shapes):
     def setUpClass(cls):
         server = Server(FIXTURE)
         server.__enter__()
+        cls.addClassCleanup(server.__exit__)
+
+
+BIG = copy_fixture("big")
+# One function of 400 lines, one of 40, thirty of 100, and a very long line.
+LONG = ["// What it is for.", "Huge()", "{"] + ["    Mark(0)" if n in (50, 300) else f"    Step({n})" for n in range(396)] + ["}"]
+(BIG / "Game/Huge.dk").write_text("\n".join(
+    ["Limits", "#{", "    #int Lives = 3", "    #int Rooms = 9", "}", "", "Mark(int n)", "{", "}", "", "Step(int n)", "{", "}", ""] + LONG +
+    ["", "Small()", "{"] + [f"    Step({n})" for n in range(18)] + ["    Mark(1)"] + [f"    Step({n})" for n in range(18)] + ["}", "",
+     "Wide()", "{", "    Mark(" + " + ".join(["1"] * 200) + " + Limits.Rooms + " + " + ".join(["2"] * 200) + ")", "}", ""]), encoding="utf-8")
+(BIG / "Game/Many.dk").write_text("\n".join(
+    line for k in range(30) for line in [f"Many{k}()", "{"] + ["    Often(1)" if n == 60 else f"    Step({n})" for n in range(97)] + ["}", ""]) +
+    "\nOften(int n)\n{\n}\n", encoding="utf-8")
+
+
+class Reading(unittest.TestCase):
+    """-r, in a project whose functions do not all fit in one answer."""
+
+    def read(self, *args):
+        """Line numbers shown, line numbers marked, the text, and what is said about it."""
+        result = duckq("-r", *args, folder=BIG)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shown = [(m[1] == ">", int(m[2])) for m in re.finditer(r"^([> ]) +(\d+) \| ", result.stdout, re.M)]
+        return [n for _, n in shown], [n for marked, n in shown if marked], result.stdout, result.stderr
+
+    def test_whole_functions(self):
+        shown, marked, text, said = self.read("Mark(1)")
+        self.assertEqual(len(shown), 40)
+        self.assertEqual(len(marked), 1)
+        self.assertNotIn("...", text)
+        self.assertIn("1 match in 1 function\n", said)
+
+    def test_shared_room(self):
+        # One of 400 lines fits by itself.
+        shown, marked, text, said = self.read("Mark(0)")
+        self.assertEqual((len(shown), len(marked)), (400, 2))
+        # Thirty of 100 lines do not: each gives up some, and none is left out.
+        shown, marked, text, said = self.read("Often(...)")
+        self.assertEqual(len(marked), 30)
+        self.assertEqual(len(re.findall(r"^Game/Many.dk:\d+: function Many\d+", text, re.M)), 30)
+        self.assertLess(len(text), 25000)
+        self.assertIn("30 matches in 30 functions; 3", said)
+        self.assertIn("shown in part", said)
+        # Everything, when asked.
+        shown, marked, text, said = self.read("--full", "Often(...)")
+        self.assertEqual((len(shown), len(marked)), (3000, 30))
+        self.assertNotIn("in part", said)
+
+    def test_context(self):
+        shown, marked, text, _ = self.read("-C", "2", "Mark(0)")
+        self.assertEqual(len(shown), 2 + 5 + 5)  # What it is for and its first line, and both matches.
+        self.assertEqual(text.count("..."), 2)
+        self.assertRegex(text, r"function Huge \(\d+-\d+\)\n")
+
+    def test_every_match_is_accounted_for(self):
+        for query in (["_(...)"], ["Step(...)"], ["*a*"], ["Mark(...)", "or", "Often(...)"], ["// What"], ["Limits"]):
+            total = len(json.loads(duckq("--json", *query, folder=BIG).stdout))
+            _, _, text, said = self.read(*query)
+            self.assertIn(f"{total} match", said, query)
+            self.assertLess(len(text), 25000, query)
+            places = sum(map(int, re.findall(r"(\d+) (?:functions?|other places?)", said)))
+            left = sum(map(int, re.findall(r"(\d+) left out", said)))
+            self.assertEqual(len(re.findall(r"^\S+\.dk:\d+: ", text, re.M)) + left, places, query)
+
+    def test_between_functions(self):
+        """A match outside every function shows what is around it, once."""
+        shown, marked, text, said = self.read("Lives", "or", "Rooms", "in", "Limits")
+        self.assertEqual((shown, marked), ([1, 2, 3, 4, 5], [3, 4]))
+        self.assertIn("lines in container Limits", text)
+        self.assertIn("1 other place", said)
+
+    def test_piped_on(self):
+        """What is read is searched whole, also the lines that are not shown."""
+        _, _, text, _ = self.read("-C", "1", "Mark(0)")
+        self.assertEqual(duckq("-c", "Step(...)", "in", "-", folder=BIG, piped=text).stdout, "394\n")
+
+    def test_long_lines(self):
+        for args in (["Limits.Rooms"], ["-r", "Limits.Rooms"], ["-C", "1", "Limits.Rooms"]):
+            line = next(l for l in duckq(*args, folder=BIG).stdout.splitlines() if "Limits.Rooms" in l)
+            self.assertLess(len(line), 320, args)
+            self.assertEqual(line.count("…"), 2, args)
+            self.assertIn("Limits.Rooms", line)
+        for args in (["--full", "Limits.Rooms"], ["Game/Huge.dk:1-"], ["--json", "Limits.Rooms"]):
+            result = duckq(*args, folder=BIG).stdout
+            self.assertIn(" + ".join(["1"] * 200) + " + Limits.Rooms + 2", result, args)
+
+    def test_json(self):
+        hits = json.loads(duckq("--json", "-r", "Mark(0)", folder=BIG).stdout)
+        self.assertEqual([(h["name"], len(h["marked"]), h["code"].count("\n")) for h in hits], [("Huge", 2, 400)])
+
+
+class ReadingUncached(Reading):
+    def setUp(self):
+        MODE[:] = ["--no-cache"]
+        self.addCleanup(MODE.clear)
+
+
+class ReadingServed(Reading):
+    @classmethod
+    def setUpClass(cls):
+        server = Server(BIG).__enter__()
         cls.addClassCleanup(server.__exit__)
 
 

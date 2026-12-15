@@ -27,6 +27,6 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
 bool servable(const std::vector<std::string> &arguments, const fs::path &workingFolder, Selection &selection);
 // Whether the command takes its query (`-`) or its scope (`in -`) from standard
 // input. Only then is it read: a script may leave it open without writing.
-bool readsInput(const std::vector<std::string> &arguments);
+bool readsInput(const std::vector<std::string> &arguments, const fs::path &workingFolder);
 bool timingsWanted(); // DUCKQ_TIMINGS is set.
 } // namespace duckq

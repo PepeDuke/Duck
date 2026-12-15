@@ -1,6 +1,8 @@
 #include "Command.h"
 #include "Output.h"
-#include "Places.h"
+#include "Hints.h"
+#include "Read.h"
+#include "Request.h"
 #include <algorithm>
 #include <cstdlib>
 #include <ostream>
@@ -9,7 +11,8 @@ namespace duckq {
 namespace {
 const char *const Usage = R"HELP(duckq: search Duck code by writing the code you are looking for
 
-usage: duckq [options] <query> [in <scope>]
+usage: duckq [options] <query> [or <query>]... [in <scope>...] [not in <scope>...]
+       duckq [options] <file>.dk[:<line>[-<line>]]...
        duckq [options] list containers|functions|enums|statics|tests|modules|files
        duckq serve [-p <path>] [--stop]
 
@@ -37,8 +40,11 @@ wildcard. Its shape says what it finds:
   Spawn                  (no container named Spawn) its declarations and every use
   *Desync*               every place a name like that is written
 
-Add `in <scope>` to search only inside a module, a container, a function
-written with (), a folder, a file or lines of one: duckq _ :: _ in Player.Update()
+Join queries with `or` to look for several things at once. Add `in` to search
+only inside modules, containers, functions written with (), folders, files or
+lines of one, and `not in` to leave some out. These are words of their own,
+outside the quotes. With -r one search also shows the code it found:
+  duckq -r "*Boss*" or "Spawn(...)" in Game not in Game/Tests
 
 Code can also be read by line, knowing where functions start and end:
 
@@ -59,8 +65,9 @@ options:
   --json        print results as JSON
   -c, --count   print only the number of results
   -C <n>        show n lines of context around each line result
-  -r, --read    show the code around each result: its whole function when
-                short, the parts around the matches when long
+  -r, --read    show the code around each result, as much as fits in one
+                answer: whole functions, or the parts around the matches
+  --full        leave nothing out of -r, and don't cut long lines
   -i            ignore case in names, text and comments
   --explain     show how the query was read, without searching
   --every-file  parse files that cannot match too; only useful to check duckq
@@ -78,6 +85,7 @@ struct Options {
     SearchOptions search;
     bool explain = false, help = false;
     bool read = false; // Show the code around each result.
+    bool full = false; // Leave nothing out to keep it short.
     std::vector<std::string> words;
 };
 // Throws std::runtime_error for an option without its value.
@@ -103,6 +111,7 @@ Options readOptions(const std::vector<std::string> &arguments) {
                 throw std::runtime_error("-C needs a number of lines, not " + lines);
             }
         } else if (a == "-r" || a == "--read") options.read = true;
+        else if (a == "--full") options.full = true, options.output.cutLines = false;
         else if (a == "-i") options.search.ignoreCase = true;
         else if (a == "--explain") options.explain = true;
         else if (a == "--every-file") options.search.everyFile = true;
@@ -132,10 +141,15 @@ void warn(std::ostream &error, const SourceFile &file) {
           << reason << '\n';
 }
 
-int listFiles(Index &index, std::ostream &out) {
+int listFiles(Index &index, const SearchOptions &options, std::ostream &out) {
+    // A file is listed when the scopes have any line of it, and don't leave out all.
+    auto names = [](const std::vector<Range> &ranges, size_t file, bool whole) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const Range &r) { return r.file == file && (!whole || (r.line <= 1 && r.endLine == LastLine)); });
+    };
     std::vector<size_t> files;
     for (size_t i = 0; i < index.files.size(); ++i)
-        if (index.files[i].searched) files.push_back(i);
+        if (index.files[i].searched && (!options.scope || names(*options.scope, i, false)) && (!options.excluded || !names(*options.excluded, i, true)))
+            files.push_back(i);
     index.need(files, Index::Level::Declarations);
     for (const auto i : files) {
         const auto &file = index.files[i];
@@ -147,19 +161,12 @@ int listFiles(Index &index, std::ostream &out) {
     return files.empty() ? 1 : 0;
 }
 
-bool queryFromInput(const std::vector<std::string> &words) {
-    return !words.empty() && words[0] == "-" && (words.size() == 1 || (words.size() == 3 && words[1] == "in"));
-}
-bool scopeFromInput(const std::vector<std::string> &words) {
-    return words.size() >= 3 && words[words.size() - 2] == "in" && words.back() == "-";
-}
-
-// The project a command is about: the one given with -p, or that of the first
-// file it names by place, or that of the working folder.
-Selection selectionOf(const Options &options, const fs::path &workingFolder) {
-    if (options.load.project.empty())
-        if (const auto places = Place::parseAll(options.words, workingFolder); !places.empty()) return selectionFor(places.front());
-    return Selection::find(options.load, workingFolder);
+std::string pipedQuery(std::string text) {
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    const auto last = text.find_last_not_of(" \t\n");
+    text.resize(last == std::string::npos ? 0 : last + 1);
+    if (text.empty()) throw std::runtime_error("`-` reads the query from standard input, but nothing was piped in");
+    return text;
 }
 
 // path.dk:660-1110 and the like: code by where it is.
@@ -189,87 +196,112 @@ int showPlaces(const std::vector<Place> &places, const Options &options, const f
     return 0;
 }
 
-int answer(Options &options, const std::string &input, const fs::path &workingFolder, Index &index, std::ostream &out, std::ostream &error) {
-    auto &words = options.words;
-    if (const auto places = Place::parseAll(words, workingFolder); !places.empty()) {
-        auto shown = options;
+// "9 functions and 3 other lines, 35 matches; 2 shown in part", so that a
+// reader knows what is missing.
+void describe(std::ostream &error, const ReadSummary &summary) {
+    auto count = [](size_t n, const char *what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); };
+    error << "duckq: " << count(summary.matches, summary.matches == 1 ? "match" : "matche") << " in ";
+    if (summary.functions) error << count(summary.functions, "function");
+    if (summary.others) error << (summary.functions ? " and " : "") << count(summary.others, "other place");
+    if (summary.partly) error << "; " << summary.partly << " shown in part";
+    if (summary.named) error << "; " << summary.named << " by name only";
+    if (summary.dropped) error << "; " << summary.dropped << " left out";
+    if (summary.named || summary.dropped) error << ". Narrow the search with `in`, or use --full";
+    error << '\n';
+}
+
+int answer(Options &options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index,
+           std::ostream &out, std::ostream &error) {
+    if (!request.places.empty()) {
         // One JSON list needs one index, so several places go one at a time.
-        if (shown.output.json && places.size() > 1) throw std::runtime_error("--json shows one place at a time");
-        return showPlaces(places, shown, workingFolder, index, out);
+        if (options.output.json && request.places.size() > 1) throw std::runtime_error("--json shows one place at a time");
+        return showPlaces(request.places, options, workingFolder, index, out);
     }
-    // `list <kind>`, unless `list` is a name being searched for.
-    static const std::pair<const char *, ListKind> kinds[] = {{"containers", ListKind::Containers}, {"functions", ListKind::Functions},
-                                                              {"enums", ListKind::Enums}, {"statics", ListKind::Statics},
-                                                              {"tests", ListKind::Tests}};
-    if (words.size() == 2 && words[0] == "list") {
-        if (words[1] == "modules") {
-            for (const auto &module : index.modules) out << module << '\n';
-            return index.modules.empty() ? 1 : 0;
+
+    size_t unknown = 0;
+    const auto inside = resolveScopes(request.scopes, input, workingFolder, index, unknown);
+    const auto outside = resolveScopes(request.excluded, input, workingFolder, index, unknown);
+    if (!request.scopes.empty()) options.search.scope = &inside;
+    if (!request.excluded.empty()) options.search.excluded = &outside;
+    if (unknown)
+        error << "duckq: note: " << unknown << " of the piped .dk files " << (unknown == 1 ? "is" : "are") << " not in this project, so not searched\n";
+
+    if (request.list == "modules") {
+        for (const auto &module : index.modules) out << module << '\n';
+        return index.modules.empty() ? 1 : 0;
+    }
+    if (request.list == "files") return listFiles(index, options.search, out);
+    if (!request.list.empty()) {
+        static const std::pair<const char *, ListKind> kinds[] = {{"containers", ListKind::Containers}, {"functions", ListKind::Functions},
+                                                                  {"enums", ListKind::Enums}, {"statics", ListKind::Statics},
+                                                                  {"tests", ListKind::Tests}};
+        for (const auto &[name, kind] : kinds) {
+            if (request.list != name) continue;
+            auto hits = list(kind, index);
+            keepScope(hits, options.search);
+            print(out, hits, index, options.output);
+            return hits.empty() ? 1 : 0;
         }
-        if (words[1] == "files") return listFiles(index, out);
-        for (const auto &[name, kind] : kinds)
-            if (words[1] == name) {
-                const auto hits = list(kind, index);
-                print(out, hits, index, options.output);
-                return hits.empty() ? 1 : 0;
-            }
     }
 
-    // The shell splits an unquoted query into words; joining them with spaces
-    // gives the query back, so `duckq _ :: Item() in Player` needs no quotes.
-    std::string scope;
-    const bool pipedQuery = queryFromInput(words), pipedScope = scopeFromInput(words);
-    if (pipedQuery && pipedScope) throw std::runtime_error("only one of the query and the scope can be piped in");
-    if (words.size() >= 3 && words[words.size() - 2] == "in") {
-        scope = words.back();
-        words.resize(words.size() - 2);
+    std::vector<Query> queries;
+    for (const auto &asked : request.queries) {
+        const auto written = asked == "-" ? pipedQuery(input) : asked;
+        try {
+            queries.push_back(Query::parse(written, index));
+        } catch (const std::exception &problem) {
+            const auto hint = writtenLikeGrep(written);
+            if (hint.empty()) throw;
+            throw std::runtime_error(std::string(problem.what()) + "\nduckq: note: " + hint);
+        }
     }
-    std::string written;
-    for (const auto &w : words) written += (written.empty() ? "" : " ") + w;
-    if (pipedQuery) {
-        written = input;
-        written.erase(std::remove(written.begin(), written.end(), '\r'), written.end());
-        const auto last = written.find_last_not_of(" \t\n");
-        written.resize(last == std::string::npos ? 0 : last + 1);
-        if (written.empty()) throw std::runtime_error("`-` reads the query from standard input, but nothing was piped in");
-    }
-
-    const auto query = Query::parse(written, index);
     if (options.explain) {
-        out << explain(query);
+        for (const auto &query : queries) out << explain(query);
         return 0;
     }
-    std::vector<Range> ranges;
-    if (pipedScope) {
-        size_t unknown = 0;
-        ranges = pipedRanges(input, workingFolder, index, unknown);
-        options.search.scope = &ranges;
-        if (unknown)
-            error << "duckq: note: " << unknown << " of the piped .dk files " << (unknown == 1 ? "is" : "are") << " not in this project, so not searched\n";
-    } else if (const auto place = Place::parse(scope, workingFolder); place && place->kind != Place::Kind::File) {
-        const auto file = fileOf(*place, index);
-        if (file == index.files.size()) throw std::runtime_error(scope + " is not in this project");
-        ranges.push_back(rangeOf(*place, file, index));
-        options.search.scope = &ranges;
-    } else if (!scope.empty()) {
-        ranges = scopeRanges(scope, index);
-        options.search.scope = &ranges;
+    Found found;
+    std::string counts;
+    std::vector<char> empty; // By query: it found nothing.
+    for (const auto &query : queries) {
+        auto own = search(query, index, options.search);
+        // Without this an empty answer reads as "nobody calls it".
+        if (own.withoutReceiver)
+            error << "duckq: note: " << own.withoutReceiver << (own.hits.empty() ? "" : " more")
+                  << (own.withoutReceiver == 1 ? " place matches" : " places match")
+                  << " without a receiver (a method called inside its own container, or a free function); leave out `_.` to see "
+                  << (own.withoutReceiver == 1 ? "it" : "them") << " too\n";
+        empty.push_back(own.hits.empty() && !own.withoutReceiver); // That has a note already.
+        counts += (counts.empty() ? "" : ", ") + query.written + " " + std::to_string(own.hits.size());
+        if (queries.size() == 1) found = std::move(own);
+        else merge(found, std::move(own));
     }
-    auto found = search(query, index, options.search);
     index.phase(("search " + std::to_string(found.candidates) + " files that could match").c_str());
     for (const auto i : found.unparsed) warn(error, index.files[i]);
-    if (options.read && !options.output.count)
-        if (const auto brief = read(found.hits, index, options.output.context); brief && !options.output.json)
-            error << "duckq: note: too much to show: " << brief << (brief == 1 ? " function shows" : " functions show")
-                  << " only matching lines; narrow the search with `in` to read more\n";
+    // A name that found nothing is easy to miss among the results of others.
+    if (queries.size() > 1) error << "duckq: found " << counts << '\n';
+    if (options.read && !options.output.count) {
+        const bool whole = options.output.json || options.full;
+        const auto summary = read(found.hits, index, {options.output.context, whole});
+        options.output.context = 0;
+        options.output.cutCode = !options.full;
+        if (!options.output.json && summary.matches) describe(error, summary);
+    }
     print(out, found.hits, index, options.output);
-    if (found.hits.empty() && !options.output.json && !options.output.count) error << "duckq: nothing matches " << written << (pipedScope && ranges.empty() ? ": nothing was piped in to search" : "") << '\n';
-    // Without this an empty answer reads as "nobody calls it".
-    if (found.withoutReceiver)
-        error << "duckq: note: " << found.withoutReceiver << (found.hits.empty() ? "" : " more")
-              << (found.withoutReceiver == 1 ? " place matches" : " places match")
-              << " without a receiver (a method called inside its own container, or a free function); leave out `_.` to see "
-              << (found.withoutReceiver == 1 ? "it" : "them") << " too\n";
+    if (found.hits.empty() && !options.output.json && !options.output.count) {
+        error << "duckq: nothing matches";
+        for (size_t i = 0; i < queries.size(); ++i) error << (i ? " or " : " ") << queries[i].written;
+        const bool emptyPipe = std::count(request.scopes.begin(), request.scopes.end(), "-") && inside.empty();
+        error << (emptyPipe ? ": nothing was piped in to search" : "") << '\n';
+    }
+    // For every query without a result, even with -c: a bare 0 is what misleads.
+    const bool searched = request.scopes.empty() || !inside.empty();
+    if (!options.output.json && searched)
+        for (size_t i = 0; i < queries.size(); ++i) {
+            if (!empty[i]) continue;
+            const auto about = queries.size() > 1 ? queries[i].written + ": " : std::string();
+            for (const auto &note : nearMisses(queries[i], index, options.search)) error << "duckq: note: " << about << note << '\n';
+            if (const auto hint = writtenLikeGrep(queries[i].written); !hint.empty()) error << "duckq: note: " << about << hint << '\n';
+        }
     return found.hits.empty() ? 1 : 0;
 }
 } // namespace
@@ -291,17 +323,17 @@ bool servable(const std::vector<std::string> &arguments, const fs::path &working
     try {
         const auto options = readOptions(arguments);
         if (options.help || options.words.empty() || !options.load.cache) return false;
-        selection = selectionOf(options, workingFolder);
+        selection = Request::parse(options.words, workingFolder).selection(options.load, workingFolder);
         return true;
     } catch (const std::exception &) {
         return false;
     }
 }
 
-bool readsInput(const std::vector<std::string> &arguments) {
+bool readsInput(const std::vector<std::string> &arguments, const fs::path &workingFolder) {
     try {
         const auto options = readOptions(arguments);
-        return !options.help && (queryFromInput(options.words) || scopeFromInput(options.words));
+        return !options.help && !options.words.empty() && Request::parse(options.words, workingFolder).readsInput();
     } catch (const std::exception &) {
         return false;
     }
@@ -323,7 +355,8 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
             outcome.status = 2;
             return outcome;
         }
-        const auto selection = selectionOf(options, workingFolder);
+        const auto request = Request::parse(options.words, workingFolder);
+        const auto selection = request.selection(options.load, workingFolder);
         if (const auto identity = selection.identity(); !resident->index || resident->identity != identity) {
             resident->index = std::make_unique<Index>(selection, options.load.cache);
             resident->identity = identity;
@@ -333,7 +366,7 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
         index.refresh();
         index.view(options.load.references, workingFolder);
         try {
-            outcome.status = answer(options, input, workingFolder, index, out, error);
+            outcome.status = answer(options, request, input, workingFolder, index, out, error);
             index.phase("answer");
         } catch (const std::exception &e) {
             error << "duckq: " << e.what() << '\n';
