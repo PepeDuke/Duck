@@ -55,6 +55,8 @@ name with `()` is a function and a name without is a container.
 | `"hello"` | string literals containing hello |
 | `// TODO` | comments containing TODO |
 | `Spawn`, when no container is called that | every declaration and use of the name |
+| `*Desync*` | the same for every name that fits, containers included, one line each |
+| `Player in Game/Hud.dk` | Player's code if it is there, else every use of the name there |
 | `_.Playing` | the same for a name after any receiver or none; `Cutscene.Playing` only where it is written that way |
 
 Several statements, one per line, find that run of statements anywhere in a body.

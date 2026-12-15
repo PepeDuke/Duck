@@ -22,6 +22,7 @@ std::uint64_t hashText(std::string_view text);
 enum class HitKind : std::uint8_t {
     Container, Enum, Block, Function, Method, Constructor, Destructor, Property, Indexer, Markup, Test,
     Field, Static, Code, Text, Comment, Use,
+    Lines, // A range of lines asked for by number.
 };
 
 // ---- Records. Every member is four bytes, so a block has no padding. ----

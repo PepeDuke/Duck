@@ -292,9 +292,8 @@ std::uint64_t build() {
 
 bool askServer(const std::vector<std::string> &arguments, const fs::path &workingFolder, const std::string &input, Answer &answer) {
     try {
-        LoadOptions load;
-        if (!servable(arguments, load)) return false;
-        const auto selection = Selection::find(load, workingFolder);
+        Selection selection;
+        if (!servable(arguments, workingFolder, selection)) return false;
         Connection connection;
         if (selection.folder.empty() || !connect(address(selection), connection)) return false;
         ByteWriter request;

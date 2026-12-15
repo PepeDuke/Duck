@@ -22,9 +22,9 @@ struct Resident {
 Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &workingFolder, const std::string &input, std::ostream &out,
                    std::ostream &error, bool timings, Resident *resident = nullptr);
 
-// What a command loads, so a client knows which server to ask. False for a
+// What a command is about, so a client knows which server to ask. False for a
 // command no server should run: help, serve, one with --no-cache, or a mistake.
-bool servable(const std::vector<std::string> &arguments, LoadOptions &load);
+bool servable(const std::vector<std::string> &arguments, const fs::path &workingFolder, Selection &selection);
 // Whether the command takes its query (`-`) or its scope (`in -`) from standard
 // input. Only then is it read: a script may leave it open without writing.
 bool readsInput(const std::vector<std::string> &arguments);

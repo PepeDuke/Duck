@@ -12,6 +12,11 @@ struct Hit {
     int firstLine, endLine; // The code to show, for a hit that shows code; firstLine == endLine == line otherwise.
     bool code = false;      // Show firstLine..endLine instead of the one line.
     std::string name;       // The qualified name of a declaration, or empty.
+    std::string note;       // More for its heading, or empty.
+    std::vector<int> marked; // Lines of its code to point at, in order.
+    // The parts of its code to print, in order, when not all of it.
+    struct Part { int line, endLine; };
+    std::vector<Part> parts;
 };
 struct SearchOptions {
     bool ignoreCase = false;

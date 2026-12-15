@@ -35,6 +35,7 @@ const char *kindWord(HitKind kind) {
     case HitKind::Text: return "text";
     case HitKind::Comment: return "comment";
     case HitKind::Use: return "use";
+    case HitKind::Lines: return "lines";
     }
     return "";
 }
@@ -405,27 +406,43 @@ struct Searcher {
             if (dot == std::string::npos) break;
             start = dot + 1;
         }
+        // Part by part from the end, so `*Desync*` is not every member of a
+        // container called that: there its `*` would run across the dot.
+        if (options.ignoreCase)
+            for (auto &part : parts) part = lower(part);
+        auto same = [&](const std::string &part, const std::string &text) { return wildcard(part, options.ignoreCase ? lower(text) : text); };
+        auto fits = [&](std::string_view qualified) {
+            for (size_t part = parts.size(); part-- > 0;) {
+                const auto dot = qualified.rfind('.');
+                if (!same(parts[part], std::string(dot == std::string_view::npos ? qualified : qualified.substr(dot + 1)))) return false;
+                if (dot == std::string_view::npos) return part == 0;
+                qualified = qualified.substr(0, dot);
+            }
+            return true;
+        };
         for (const auto i : files) {
             const auto &facts = index.files[i].facts;
             std::set<int> declared;
             for (const auto &d : facts.declarations)
-                if (nameMatches(name, std::string(facts.text(d.name)))) {
+                if (fits(facts.text(d.name))) {
                     declarationHit(d, i, false);
                     declared.insert(d.line);
                 }
+            std::set<int> headers; // Lines that declare a container or enum of that name.
+            for (const auto &fragment : facts.fragments)
+                if (fits(facts.text(fragment.name))) headers.insert(fragment.isEnum ? -fragment.line : fragment.line);
             const auto &tokens = index.files[i].tokens;
             for (size_t k = 0; k < tokens.size(); ++k) {
-                bool fits = true;
-                for (size_t part = 0; part < parts.size() && fits; ++part) {
+                bool here = true;
+                for (size_t part = 0; part < parts.size() && here; ++part) {
                     const size_t at = k + 2 * part;
-                    fits = at < tokens.size() && word(tokens[at]) &&
-                           (options.ignoreCase ? lower(tokens[at].text.str()) == lower(parts[part])
-                                               : wildcard(parts[part], tokens[at].text.str())) &&
+                    here = at < tokens.size() && word(tokens[at]) &&
+                           same(parts[part], tokens[at].text.str()) &&
                            (part == 0 || (!tokens[at - 1].string && tokens[at - 1].text == duck::Tok::Dot));
                 }
                 const auto &t = tokens[k];
-                if (fits && !declared.count(t.line) && !t.origin)
-                    hits.push_back({HitKind::Use, i, t.line, t.column, t.line, t.line, false, {}});
+                if (here && !declared.count(t.line) && !t.origin)
+                    hits.push_back({headers.count(t.line) ? HitKind::Container : headers.count(-t.line) ? HitKind::Enum : HitKind::Use, i, t.line, t.column, t.line, t.line, false, {}});
             }
         }
     }
@@ -455,7 +472,8 @@ struct Searcher {
         return wider.hits.size() - hits.size();
     }
 
-    void finish() {
+    // Drops the hits outside the scope, when there is one.
+    void keepScope() {
         if (options.scope) {
             // Sorted and joined where they overlap: a piped scope can be as long as the hits.
             auto ranges = *options.scope;
@@ -476,6 +494,9 @@ struct Searcher {
                                       }),
                        hits.end());
         }
+    }
+    void finish() {
+        keepScope();
         // File and line order, so results read like the source.
         std::stable_sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) {
             return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column);
@@ -494,6 +515,17 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
     std::vector<size_t> codeFiles;
     switch (query.kind) {
     case QueryKind::Container:
+        // A name with a wildcard asks where such names are written, and so does one
+        // whose container is outside the scope: the code of some container
+        // elsewhere must not hide that.
+        if (const bool byName = !query.block && !query.enumOnly; byName && query.name.find('*') != std::string::npos) {
+            searcher.identifier(query.name);
+            break;
+        } else if (byName && options.scope && searcher.containers(query)) {
+            searcher.keepScope();
+            if (searcher.hits.empty()) searcher.identifier(query.name);
+            break;
+        }
         if (!searcher.containers(query)) {
             if (query.enumOnly) throw std::runtime_error("no enum named " + query.name);
             if (query.block) throw std::runtime_error("no container named " + query.name + " has a " + blockOpener(*query.block) + " block");
@@ -603,7 +635,7 @@ std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingF
             continue;
         }
         // "   57 |     Update(...)": code of the declaration above.
-        if (size_t at = start; declared && std::isdigit(static_cast<unsigned char>(line[at]))) {
+        if (size_t at = line.compare(start, 2, "> ") == 0 ? line.find_first_not_of(' ', start + 1) : start; at != std::string::npos && declared && std::isdigit(static_cast<unsigned char>(line[at]))) {
             const int number = lineNumber(line, at);
             if (line.compare(at, 2, " |") == 0) {
                 ranges.back().line = std::min(ranges.back().line, number);
@@ -637,6 +669,13 @@ std::vector<Range> pipedRanges(const std::string &text, const fs::path &workingF
             if (number) {
                 range.line = range.endLine = number;
                 declared = line.compare(end, 2, ": ") == 0; // No column: duckq's heading above code.
+                // A heading that ends in (595-640) tells the lines when only parts of them follow.
+                if (const auto open = line.rfind(" ("); declared && open != std::string::npos && line.back() == ')' && line.compare(end, 8, ": lines ") != 0) {
+                    size_t at = open + 2;
+                    const int from = lineNumber(line, at);
+                    const int to = at < line.size() && line[at] == '-' ? lineNumber(line, ++at) : 0;
+                    if (from && to >= from && at + 1 == line.size()) range.line = from, range.endLine = to;
+                }
             }
         }
         ranges.push_back(range);

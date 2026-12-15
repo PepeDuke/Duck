@@ -1,5 +1,6 @@
 #include "Command.h"
 #include "Output.h"
+#include "Places.h"
 #include <algorithm>
 #include <cstdlib>
 #include <ostream>
@@ -34,9 +35,16 @@ wildcard. Its shape says what it finds:
   "hello"                string literals containing hello
   // TODO                comments containing TODO
   Spawn                  (no container named Spawn) its declarations and every use
+  *Desync*               every place a name like that is written
 
 Add `in <scope>` to search only inside a module, a container, a function
-written with (), or a folder or file: duckq _ :: _ in Player.Update()
+written with (), a folder, a file or lines of one: duckq _ :: _ in Player.Update()
+
+Code can also be read by line, knowing where functions start and end:
+
+  Game/Player.dk:660-1110   those lines (660,1110 and 660- work too)
+  Game/Player.dk:316        the whole function around line 316
+  Game/Player.dk            an outline of the file
 
 Results can be piped on, and `in -` searches only inside what is piped in:
 duckq results, or lines starting with path.dk or path.dk:line, as rg writes.
@@ -51,6 +59,8 @@ options:
   --json        print results as JSON
   -c, --count   print only the number of results
   -C <n>        show n lines of context around each line result
+  -r, --read    show the code around each result: its whole function when
+                short, the parts around the matches when long
   -i            ignore case in names, text and comments
   --explain     show how the query was read, without searching
   --every-file  parse files that cannot match too; only useful to check duckq
@@ -67,6 +77,7 @@ struct Options {
     OutputOptions output;
     SearchOptions search;
     bool explain = false, help = false;
+    bool read = false; // Show the code around each result.
     std::vector<std::string> words;
 };
 // Throws std::runtime_error for an option without its value.
@@ -91,7 +102,8 @@ Options readOptions(const std::vector<std::string> &arguments) {
             } catch (const std::exception &) {
                 throw std::runtime_error("-C needs a number of lines, not " + lines);
             }
-        } else if (a == "-i") options.search.ignoreCase = true;
+        } else if (a == "-r" || a == "--read") options.read = true;
+        else if (a == "-i") options.search.ignoreCase = true;
         else if (a == "--explain") options.explain = true;
         else if (a == "--every-file") options.search.everyFile = true;
         else if (a == "--") {
@@ -142,8 +154,49 @@ bool scopeFromInput(const std::vector<std::string> &words) {
     return words.size() >= 3 && words[words.size() - 2] == "in" && words.back() == "-";
 }
 
+// The project a command is about: the one given with -p, or that of the first
+// file it names by place, or that of the working folder.
+Selection selectionOf(const Options &options, const fs::path &workingFolder) {
+    if (options.load.project.empty())
+        if (const auto places = Place::parseAll(options.words, workingFolder); !places.empty()) return selectionFor(places.front());
+    return Selection::find(options.load, workingFolder);
+}
+
+// path.dk:660-1110 and the like: code by where it is.
+int showPlaces(const std::vector<Place> &places, const Options &options, const fs::path &workingFolder, Index &index, std::ostream &out) {
+    for (const auto &place : places) {
+        auto print = [&](Index &from, size_t file) { duckq::print(out, show(place, file, from, options.output.context), from, options.output); };
+        if (const auto file = fileOf(place, index); file < index.files.size()) {
+            print(index, file);
+            continue;
+        }
+        // Not a source of this project: another one's, or not listed in any.
+        for (auto selection : {selectionFor(place), Selection()}) {
+            if (selection.origin.empty()) {
+                LoadOptions alone;
+                alone.project = place.path;
+                selection = Selection::find(alone, workingFolder);
+            }
+            Index other(selection, false);
+            other.refresh();
+            other.view(false, workingFolder);
+            const auto file = fileOf(place, other);
+            if (file == other.files.size()) continue;
+            print(other, file);
+            break;
+        }
+    }
+    return 0;
+}
+
 int answer(Options &options, const std::string &input, const fs::path &workingFolder, Index &index, std::ostream &out, std::ostream &error) {
     auto &words = options.words;
+    if (const auto places = Place::parseAll(words, workingFolder); !places.empty()) {
+        auto shown = options;
+        // One JSON list needs one index, so several places go one at a time.
+        if (shown.output.json && places.size() > 1) throw std::runtime_error("--json shows one place at a time");
+        return showPlaces(places, shown, workingFolder, index, out);
+    }
     // `list <kind>`, unless `list` is a name being searched for.
     static const std::pair<const char *, ListKind> kinds[] = {{"containers", ListKind::Containers}, {"functions", ListKind::Functions},
                                                               {"enums", ListKind::Enums}, {"statics", ListKind::Statics},
@@ -193,13 +246,22 @@ int answer(Options &options, const std::string &input, const fs::path &workingFo
         options.search.scope = &ranges;
         if (unknown)
             error << "duckq: note: " << unknown << " of the piped .dk files " << (unknown == 1 ? "is" : "are") << " not in this project, so not searched\n";
+    } else if (const auto place = Place::parse(scope, workingFolder); place && place->kind != Place::Kind::File) {
+        const auto file = fileOf(*place, index);
+        if (file == index.files.size()) throw std::runtime_error(scope + " is not in this project");
+        ranges.push_back(rangeOf(*place, file, index));
+        options.search.scope = &ranges;
     } else if (!scope.empty()) {
         ranges = scopeRanges(scope, index);
         options.search.scope = &ranges;
     }
-    const auto found = search(query, index, options.search);
+    auto found = search(query, index, options.search);
     index.phase(("search " + std::to_string(found.candidates) + " files that could match").c_str());
     for (const auto i : found.unparsed) warn(error, index.files[i]);
+    if (options.read && !options.output.count)
+        if (const auto brief = read(found.hits, index, options.output.context); brief && !options.output.json)
+            error << "duckq: note: too much to show: " << brief << (brief == 1 ? " function shows" : " functions show")
+                  << " only matching lines; narrow the search with `in` to read more\n";
     print(out, found.hits, index, options.output);
     if (found.hits.empty() && !options.output.json && !options.output.count) error << "duckq: nothing matches " << written << (pipedScope && ranges.empty() ? ": nothing was piped in to search" : "") << '\n';
     // Without this an empty answer reads as "nobody calls it".
@@ -225,11 +287,12 @@ bool timingsWanted() {
 #endif
 }
 
-bool servable(const std::vector<std::string> &arguments, LoadOptions &load) {
+bool servable(const std::vector<std::string> &arguments, const fs::path &workingFolder, Selection &selection) {
     try {
         const auto options = readOptions(arguments);
-        load = options.load;
-        return !options.help && !options.words.empty() && options.load.cache;
+        if (options.help || options.words.empty() || !options.load.cache) return false;
+        selection = selectionOf(options, workingFolder);
+        return true;
     } catch (const std::exception &) {
         return false;
     }
@@ -260,7 +323,7 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
             outcome.status = 2;
             return outcome;
         }
-        const auto selection = Selection::find(options.load, workingFolder);
+        const auto selection = selectionOf(options, workingFolder);
         if (const auto identity = selection.identity(); !resident->index || resident->identity != identity) {
             resident->index = std::make_unique<Index>(selection, options.load.cache);
             resident->identity = identity;

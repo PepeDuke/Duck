@@ -182,6 +182,23 @@ class Shapes(unittest.TestCase):
         self.assertIn("binary '*'", duckq("--explain", "_ = Speed*2").stdout)
         self.assertIn("parameters: Item* int", duckq("--explain", "_ _(Item*, int)").stdout)
 
+    def test_names_are_not_hidden_by_a_container(self):
+        # Item is a container in Core/Item.dk: elsewhere its uses show.
+        uses = found("Item", "in", MORE)
+        self.assertEqual(uses, [(MORE, 3), (MORE, 10), (MORE, 10), (MORE, 28)])
+        self.assertEqual(found("It*m", "in", MORE), uses)
+        self.assertTrue(json.loads(duckq("--json", "Item", "in", ITEM).stdout)[0].get("code"))  # Its code, where it is.
+        # A wildcard lists every place such a name is written, containers too.
+        hits = json.loads(duckq("--json", "It*m").stdout)
+        self.assertIn(("container", ITEM), [(h["kind"], h["file"]) for h in hits])
+        self.assertIn(("use", MORE), [(h["kind"], h["file"]) for h in hits])
+        self.assertFalse([h for h in hits if "code" in h])
+        self.assertLessEqual(set(found("It*m")), set(found("-i", "iT*M")))
+        self.assertIn((MORE, 24), found("-i", "iT*M"))  # The local `item` too.
+        self.assertEqual(found("-i", "rooms"), found("Rooms"))
+        # Its own name, not the names of its members.
+        self.assertNotIn("Player.Hand", [h.get("name") for h in json.loads(duckq("--json", "Pla*er").stdout)])
+
     def test_any_receiver(self):
         self.check("_.Rooms", (PLAYER, 7), (PLAYER, 12), (PLAYER, 19), (PLAYER, 30), (MORE, 6))
         self.check("_.Update()", (PLAYER, 15))

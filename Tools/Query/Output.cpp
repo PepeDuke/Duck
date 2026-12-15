@@ -26,6 +26,7 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
         const auto &file = index.files[h.file];
         out << (i ? ",\n " : "\n ") << "{\"kind\": " << jsonString(kindWord(h.kind));
         if (!h.name.empty()) out << ", \"name\": " << jsonString(h.name);
+        if (!h.note.empty()) out << ", \"note\": " << jsonString(h.note);
         out << ", \"module\": " << jsonString(file.module) << ", \"file\": " << jsonString(file.display)
             << ", \"line\": " << h.line << ", \"column\": " << h.column << ", \"endLine\": " << h.endLine
             << ", \"text\": " << jsonString(trimmed(index.lineText(h.file, h.line)));
@@ -33,6 +34,11 @@ void printJson(std::ostream &out, const std::vector<Hit> &hits, Index &index) {
             std::string code;
             for (int line = h.firstLine; line <= h.endLine; ++line) code += index.lineText(h.file, line) + "\n";
             out << ", \"firstLine\": " << h.firstLine << ", \"code\": " << jsonString(code);
+            if (!h.marked.empty()) {
+                out << ", \"marked\": [";
+                for (size_t k = 0; k < h.marked.size(); ++k) out << (k ? ", " : "") << h.marked[k];
+                out << "]";
+            }
         }
         out << "}";
     }
@@ -81,10 +87,19 @@ void print(std::ostream &out, const std::vector<Hit> &hits, Index &index, const 
         if (h.code) {
             out << file.display << ':' << h.line << ": " << kindWord(h.kind);
             if (!h.name.empty()) out << ' ' << h.name;
+            if (!h.note.empty()) out << ' ' << h.note;
+            // All of its lines, so that `in -` covers them too. It comes last.
+            if (!h.parts.empty()) out << " (" << h.firstLine << '-' << h.endLine << ')';
             out << '\n';
             const int width = int(std::to_string(h.endLine).size());
-            for (int line = h.firstLine; line <= h.endLine; ++line)
-                out << "  " << number(line, width) << " | " << index.lineText(h.file, line) << '\n';
+            auto parts = h.parts;
+            if (parts.empty()) parts.push_back({h.firstLine, h.endLine});
+            for (size_t k = 0; k < parts.size(); ++k) {
+                if (k) out << "  " << std::string(size_t(width), ' ') << " ...\n";
+                for (int line = parts[k].line; line <= parts[k].endLine; ++line)
+                    out << (std::binary_search(h.marked.begin(), h.marked.end(), line) ? "> " : "  ") << number(line, width) << " | "
+                        << index.lineText(h.file, line) << '\n';
+            }
             out << '\n';
             ++i;
             continue;
