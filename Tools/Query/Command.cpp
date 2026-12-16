@@ -34,6 +34,7 @@ wildcard. Its shape says what it finds:
   Spawn()                declarations of Spawn, every overload, with code
   Player.Update()        one method
   int _(Item&, ...)      functions with that signature (_ Name(...) for any result)
+  Spawn(Item&, int)      the same, when the parameters are types and not values
   Item* _                fields, statics and locals of that type
   Item* _ :: null        only owning ones
   Spawn(...)             calls of Spawn (arguments make it a use)

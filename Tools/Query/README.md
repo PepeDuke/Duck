@@ -45,6 +45,7 @@ name with `()` is a function and a name without is a container.
 | `Spawn()` | declarations of Spawn, every overload, with their code |
 | `Player.Update()` | one method; `Player()` gives Player's constructors |
 | `int _(Item&, ...)` | functions with that signature; `_ Name(...)` for any result |
+| `Spawn(Item&, int)` | the same for any result, when the parameters are types; with values it finds calls |
 | `Item* _` | fields, statics and locals of that type |
 | `Item* _ :: null` | owning ones only |
 | `Spawn(...)` | calls of Spawn: written with arguments, a call is a use, not a declaration |

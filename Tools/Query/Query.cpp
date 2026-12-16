@@ -190,8 +190,10 @@ size_t closing(const std::vector<Token> &tokens, size_t open) {
     return tokens.size();
 }
 
-// `int _(Item&, ...)`: a written type, a name, and a parameter list that ends the pattern.
-std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &tokens, const Source &source, const Index &index) {
+// `int _(Item&, ...)`: a written type, a name, and a parameter list that ends
+// the pattern. Without the type, as Duck leaves out void, types as parameters
+// tell `Spawn(Item&, int)` from a call. `problem` is set when only some are types.
+std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &tokens, const Source &source, const Index &index, std::string &problem) {
     size_t open = 0;
     while (open < tokens.size() && !punct(tokens[open], Tok::LeftParen)) {
         if (punct(tokens[open], Tok::LeftBrace) || punct(tokens[open], Tok::Assign) ||
@@ -199,19 +201,19 @@ std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &token
             return std::nullopt;
         ++open;
     }
-    if (open < 2 || open >= tokens.size() || closing(tokens, open) != tokens.size() - 1) return std::nullopt;
+    if (open < 1 || open >= tokens.size() || closing(tokens, open) != tokens.size() - 1) return std::nullopt;
     // The name: a dotted path just before the parenthesis.
     size_t nameStart = open - 1;
     if (!word(tokens[nameStart])) return std::nullopt;
     while (nameStart >= 2 && punct(tokens[nameStart - 1], Tok::Dot) && word(tokens[nameStart - 2])) nameStart -= 2;
-    if (nameStart == 0 || !word(tokens[0])) return std::nullopt;
+    if (!word(tokens[0]) || statementWord(tokens[nameStart])) return std::nullopt;
     for (size_t k = 0; k < nameStart; ++k)
         if (!typeToken(tokens[k])) return std::nullopt;
 
     SignaturePattern pattern;
     pattern.name = unmarked(source.slice(tokens[nameStart], tokens[open - 1]));
     if (pattern.name != "_") pattern.name = openSegments(pattern.name);
-    const bool anyResult = nameStart == 1 && hole(tokens[0]);
+    const bool anyResult = !nameStart || (nameStart == 1 && hole(tokens[0]));
     pattern.anyResult = anyResult;
     std::string text = anyResult ? std::string("int") : source.slice(tokens[0], tokens[nameStart - 1]);
     for (size_t k = 0; k < nameStart && !anyResult; ++k)
@@ -233,6 +235,7 @@ std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &token
         }
     }
     size_t written = 0;
+    std::vector<std::string> types;
     for (const auto &[from, to] : segments) {
         SignaturePattern::Parameter parameter;
         if (to - from == 1 && tokens[from].text == std::string(RestHole)) parameter.rest = true;
@@ -247,19 +250,32 @@ std::optional<SignaturePattern> signaturePattern(const std::vector<Token> &token
                     typeEnd = to - 1;
             }
             for (size_t k = from; k < typeEnd; ++k)
-                if (hole(tokens[k])) throw std::runtime_error("`_` stands for a whole parameter type, as in `Name(_, int)`");
-            text += (written ? ", " : "") + source.slice(tokens[from], tokens[typeEnd - 1]) + " DuckQueryP" + std::to_string(written);
+                if (hole(tokens[k])) {
+                    if (!nameStart) return std::nullopt; // Spawn(_ + 1)
+                    throw std::runtime_error("`_` stands for a whole parameter type, as in `Name(_, int)`");
+                }
+            types.push_back(source.slice(tokens[from], tokens[typeEnd - 1]));
+            text += (written ? ", " : "") + types.back() + " DuckQueryP" + std::to_string(written);
             ++written;
         }
         pattern.parameters.push_back(parameter);
     }
     text += ")\n{\n}\n";
+    if (!nameStart && !written) return std::nullopt; // Spawn(...) and Spawn(_) are calls.
 
     // What does not parse as a declaration, such as `Player p(3)`, is code.
     duck::Program program;
     try {
         program = parseText(text, index);
     } catch (const std::exception &) {
+        std::string wrong;
+        for (const auto &type : types) try {
+                parseText(std::string("int ") + AnyName + "(" + type + " DuckQueryP)\n{\n}\n", index);
+            } catch (const std::exception &) {
+                wrong += (wrong.empty() ? "`" : ", `") + unmarked(type) + "`";
+            }
+        if (const auto bad = size_t(std::count(wrong.begin(), wrong.end(), '`')) / 2; bad && bad < types.size())
+            problem = wrong + (bad == 1 ? " is not a type" : " are not types") + " this project knows; write _ for any type";
         return std::nullopt;
     }
     if (program.empty()) return std::nullopt;
@@ -504,7 +520,8 @@ Query Query::parse(const std::string &typed, const Index &index) {
 
     // A declaration shape is also tried as code: `Player _(...)` is both a
     // function returning a Player and a local Player built with arguments.
-    query.signature = signaturePattern(tokens, source, index);
+    std::string problem;
+    query.signature = signaturePattern(tokens, source, index, problem);
     if (!query.signature) query.field = fieldPattern(tokens, source, index);
 
     // A code pattern: the statements of a synthetic function. A loop or if
@@ -537,6 +554,7 @@ Query Query::parse(const std::string &typed, const Index &index) {
         addFilters(query);
         return query;
     }
+    if (!query.statements && !problem.empty()) throw std::runtime_error("cannot read the query: " + problem);
     if (!query.statements) {
         auto message = query.parseError;
         // Drop the synthetic location: it points into text the user never wrote.

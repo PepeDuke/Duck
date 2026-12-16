@@ -14,6 +14,7 @@ std::string nameOf(const Query &query) {
     else if (query.kind == QueryKind::Code && query.expression &&
              (query.expression->kind == duck::ExprKind::Call || query.expression->kind == duck::ExprKind::Member))
         name = query.expression->token.text.str();
+    else if (query.signature) name = query.signature->name;
     if (const auto dot = name.rfind('.'); dot != std::string::npos) name.erase(0, dot + 1);
     return name.size() < 3 || name.find('*') != std::string::npos ? std::string() : name;
 }

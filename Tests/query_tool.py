@@ -119,6 +119,13 @@ class Shapes(unittest.TestCase):
         self.check("int _(Item&, ...)", (MORE, 10))
         self.check("_ Total(_, Item&)", (MORE, 10))
         self.check("Player _(...)", (PLAYER, 29), (MORE, 23))  # Also locals built with arguments.
+        # Without a result, as Duck leaves out void, types tell it from a call.
+        self.check("Total(_, Item&)", (MORE, 10))
+        self.check("Total(Item& first, Item& second)", (MORE, 10))
+        self.check("Nope(int, float)")
+        result = duckq("Total(Item&, Itme)")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("`Itme` is not a type this project knows", result.stderr)
 
     def test_fields_and_locals(self):
         self.check("Item* _", (ITEM, 19), (PLAYER, 5), (PLAYER, 6))
