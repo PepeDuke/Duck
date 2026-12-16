@@ -1,4 +1,6 @@
 #include "Frontend.h"
+#include "Diagnostics.h"
+#include "Interfaces.h"
 #include "../../Tools/Query/Store.h"
 #include "Pipeline.h"
 #include "Timing.h"
@@ -43,122 +45,6 @@ struct Options {
   // duck_KEY.lib. Empty means the one beside duckc, built for its own system.
   std::array<std::string, standard::LibraryCount> runtimes;
 };
-
-const size_t maxReportedErrors = 20;
-
-std::string lineAt(const std::string &text, int number, bool &found) {
-  size_t start = 0;
-
-  for (int line = 1; line < number && start != std::string::npos; ++line) {
-    start = text.find('\n', start);
-
-    if (start != std::string::npos) ++start;
-  }
-
-  found = start != std::string::npos;
-
-  if (!found) return "";
-
-  auto line = text.substr(start, text.find('\n', start) - start);
-
-  if (!line.empty() && line.back() == '\r') line.pop_back();
-
-  return line;
-}
-
-// Display columns of line[from, to): tabs print as four spaces, and UTF-8
-// continuation bytes take no column of their own.
-size_t displayWidth(const std::string &line, size_t from, size_t to) {
-  size_t width = 0;
-
-  for (size_t i = from; i < to && i < line.size(); ++i)
-    width += line[i] == '\t' ? 4 : (static_cast<unsigned char>(line[i]) & 0xC0) == 0x80 ? 0 : 1;
-
-  return width;
-}
-
-// How many bytes of line the token covers, starting at index start.
-size_t tokenLength(const duck::Token &token, const std::string &line, size_t start) {
-  if (start >= line.size()) return 1;
-
-  if (token.string) {
-    const char quote = line[start];
-    size_t i = start + 1;
-
-    while (i < line.size() && line[i] != quote) i += line[i] == '\\' ? 2 : 1;
-
-    return std::min(i + 1, line.size()) - start;
-  }
-
-  if (line.compare(start, token.text.size(), token.text) == 0) return token.text.size();
-
-  // A call token holds its qualified name but sits on the member, as in p.Get.
-  const auto member = token.text.substr(token.text.rfind('.') + 1);
-  return line.compare(start, member.size(), member) == 0 ? member.size() : 1;
-}
-
-// Prints the token's source line with a caret under the token. A location
-// with no source text behind it, or on a blank line, prints nothing.
-void printSourceLine(const duck::Token &token, const duck::SourceTexts &sources) {
-  if (token.text.empty() || token.line < 1 || token.column < 1) return;
-
-  // A dependency read from its interface file was never loaded as text.
-  static duck::SourceTexts imported;
-  const auto &path = duck::sourcePath(token.source);
-  auto source = sources.find(path);
-
-  if (source == sources.end()) {
-    source = imported.find(path);
-
-    if (source == imported.end()) {
-      std::ifstream input(path, std::ios::binary);
-
-      if (!input) return;
-
-      std::ostringstream text;
-      text << input.rdbuf();
-      source = imported.emplace(path, text.str()).first;
-    }
-  }
-
-  bool found = false;
-  const auto line = lineAt(source->second, token.line, found);
-
-  if (!found || line.find_first_not_of(" \t") == std::string::npos) return;
-
-  std::string shown;
-
-  for (char c : line) shown += c == '\t' ? std::string(4, ' ') : std::string(1, c);
-
-  const size_t start = size_t(token.column) - 1;
-  const size_t length = tokenLength(token, line, start);
-  const size_t pad = displayWidth(line, 0, start) + (start > line.size() ? start - line.size() : 0);
-  const size_t width = std::max<size_t>(1, displayWidth(line, start, start + length));
-  auto number = std::to_string(token.line);
-  number.insert(0, number.size() < 5 ? 5 - number.size() : 0, ' ');
-  std::cerr << number << " | " << shown << '\n'
-            << std::string(number.size(), ' ') << " | " << std::string(pad, ' ') << '^' << std::string(width - 1, '~')
-            << '\n';
-}
-
-// The first line of what() is the error; the rest are its notes.
-void printError(const duck::CompileError &error, const duck::SourceTexts &sources) {
-  const std::string text = error.what();
-  const auto newline = text.find('\n');
-  std::cerr << text.substr(0, newline) << '\n';
-  printSourceLine(error.token, sources);
-
-  if (newline != std::string::npos) std::cerr << text.substr(newline + 1) << '\n';
-}
-
-void printErrors(const std::vector<duck::CompileError> &errors, const duck::SourceTexts &sources) {
-  for (size_t i = 0; i < errors.size() && i < maxReportedErrors; ++i) printError(errors[i], sources);
-
-  if (errors.size() > 1)
-    std::cerr << errors.size() << " errors"
-              << (errors.size() > maxReportedErrors ? " (showing the first " + std::to_string(maxReportedErrors) + ")" : "")
-              << '\n';
-}
 
 std::string libraryKeys() {
   std::string keys;
@@ -312,30 +198,6 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
 
 void writeOutput(const fs::path &outputPath, const std::string &ir);
 
-// The libraries whose types the program names. A container of its own with the
-// same name ("#{Crypto" when it has only a static block) is not the standard one.
-standard::LibrarySet usedLibraries(const duck::Inputs &inputs, duck::Target target) {
-  std::array<standard::LibrarySet, static_cast<size_t>(duck::Tok::Count)> named{};
-
-  for (const auto &info : standard::libraries)
-    for (const auto type : target == duck::Target::Wasm64 ? info.webTypes : info.types) {
-      if (type == duck::Tok::Literal) break;
-
-      const auto &name = duck::TokenText(type).str();
-
-      if (!inputs.containerNames.count(name) && !inputs.containerNames.count("#{" + name))
-        named[static_cast<size_t>(type)] |= standard::bit(info.id);
-    }
-
-  standard::LibrarySet used = 0;
-
-  for (const auto &source : inputs.sources)
-    for (const auto &token : source.tokens)
-      if (!token.string) used |= named[static_cast<size_t>(token.text.kind())];
-
-  return used;
-}
-
 // A standard library to link, and the text that identifies it in the module so
 // that a rebuilt library changes the module's output. given is the --runtime
 // path; without one it is duckc's own, beside the executable.
@@ -359,30 +221,15 @@ std::pair<std::string, std::string> runtimeLibrary(const std::string &what, cons
   return {(fs::path(executable).parent_path() / besideDuckc).generic_u8string(), builtHash};
 }
 
-// Declares the used libraries to the program, or says why it cannot have one.
-void addLibraries(duck::Inputs &inputs, standard::LibrarySet used, const Options &options) {
-  const bool web = options.target == duck::Target::Wasm64;
+// Another system's programs link that system's build of a library.
+void requireRuntimes(standard::LibrarySet used, const Options &options) {
+  if (options.target == duck::Target::Wasm64 || options.target == duck::HostTarget) return;
 
-  for (const auto &info : standard::libraries) {
-    if (!(used & standard::bit(info.id))) continue;
-
-    const auto &embedded = standard::embedded[static_cast<size_t>(info.id)];
-    const std::string name = info.name;
-
-    if (web && info.webRefusal) throw std::runtime_error(name + " is not available for wasm64: " + info.webRefusal);
-
-    // Another system's programs link that system's build of the library.
-    if (!web && options.target != duck::HostTarget && options.runtimes[static_cast<size_t>(info.id)].empty())
-      throw std::runtime_error(name + " for the " + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                               " target needs --runtime " + info.key + "=PATH: that system's " + name +
+  for (const auto &info : standard::libraries)
+    if (used & standard::bit(info.id) && options.runtimes[static_cast<size_t>(info.id)].empty())
+      throw std::runtime_error(std::string(info.name) + " for the " + (options.target == duck::Target::Linux ? "linux" : "windows") +
+                               " target needs --runtime " + info.key + "=PATH: that system's " + info.name +
                                " library (duck build finds it beside duckc)");
-
-    const char *text = web ? embedded.web : embedded.native;
-
-    if (!text) throw std::runtime_error("this duckc was built without the " + name + " library");
-
-    duck::addInterface(inputs, text, "<standard " + name + ">");
-  }
 }
 
 // Names the used libraries in the module, where its link finds them.
@@ -499,8 +346,9 @@ std::string compileInputs(duck::Frontend &loader, const Options &options, QueryF
   std::vector<duck::Program> units, importedUnits;
   std::vector<std::vector<duck::Token>> interface;
 
-  const auto used = usedLibraries(inputs, options.target);
-  addLibraries(inputs, used, options);
+  const auto used = standard::usedLibraries(inputs, options.target);
+  requireRuntimes(used, options);
+  standard::addLibraries(inputs, used, options.target);
   auto parsed = loader.parseAll(!options.interface.empty());
 
   if (queryFacts) queryFacts->parsed(inputs, parsed);
@@ -600,10 +448,10 @@ int main(int argc, char **argv) {
     std::fflush(nullptr);
     std::_Exit(0);
   } catch (const duck::CompileErrors &e) {
-    printErrors(e.errors, texts);
+    duck::printErrors(std::cerr, e.errors, texts);
     return 1;
   } catch (const duck::CompileError &e) {
-    printError(e, texts);
+    duck::printError(std::cerr, e, texts);
     return 1;
   } catch (const std::logic_error &e) {
     // map::at, vector::at, and the like: a compiler bug, not a user mistake.

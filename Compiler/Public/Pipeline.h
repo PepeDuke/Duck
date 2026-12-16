@@ -96,9 +96,11 @@ Program parse(std::vector<Token> tokens);
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names);
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names, const MacroTable &macros);
 // Parses in place and leaves `tokens` as they were given, macro calls
-// unexpanded, so an interface can be made from them without a copy. If
-// parsing throws, `tokens` is left unspecified.
-Program parseKeeping(std::vector<Token> &tokens, const std::set<std::string> &names, const MacroTable &macros);
+// unexpanded, so an interface can be made from them without a copy. They are
+// given back when parsing throws, too.
+// `written` asks for Program::written.
+Program parseKeeping(std::vector<Token> &tokens, const std::set<std::string> &names, const MacroTable &macros,
+                     bool written = false);
 // Interface files (.dki) let a dependent module skip lexing and most parsing
 // of its dependencies. One holds each source file's preprocessed tokens with
 // the function bodies emptied that an importer never reads; the bodies kept
@@ -296,11 +298,13 @@ inline bool hasField(const Record &record, const std::string &name) {
 // UserCode runs only cleanup that reaches a destructor or closes a file, and
 // leaves memory to the system, as a release build does.
 enum class ExitCleanup : std::uint8_t { None, UserCode, Full };
+struct ConstantAnalyses;
 struct Symbols : std::map<std::string, Signature> {
   std::map<std::string, Record> records;
   std::map<std::string, EnumInfo> enums;
   std::map<std::string, StaticInfo> statics;
   ExitCleanup exitCleanup = ExitCleanup::Full;
+  std::shared_ptr<ConstantAnalyses> constants; // Kept only when set.
   // The Exec table, keyed by sourceKey: this module's source files, the
   // hidden function of each one with statements, and its dependencies' files.
   std::set<std::string> sources, importedSources;
@@ -730,8 +734,26 @@ public:
   struct Shared;
   std::unique_ptr<Shared> shared;
 };
+// A name that means a local, a parameter or, inside a method, a field. One
+// place can be noted more than once.
+struct NameUse {
+  Token use, declaration; // The declaration has the statement's place, not always the name's.
+  bool receiver;          // A field of the object, or `this`.
+};
+// The analyses of field defaults and static initializers that are compile-time
+// constants, which no function holds.
+struct ConstantAnalyses {
+  struct One {
+    FunctionAnalysis analysis;
+    std::vector<NameUse> names;
+  };
+  std::map<const Expr *, One> all; // By the initializer.
+};
+// A function that fails throws; what was found before that is left in `partial`
+// and in `names`, which is only filled when given.
 FunctionAnalysis analyzeFunction(const Function &function, const Symbols &symbols,
-                                 AnalysisContext *context = nullptr);
+                                 AnalysisContext *context = nullptr, FunctionAnalysis *partial = nullptr,
+                                 std::vector<NameUse> *names = nullptr);
 // Evaluate explicit #Call expressions after all bodies have been typed, before
 // scheduling or lowering. Results use the existing typed constant tables.
 void evaluateCompileTimeCalls(const std::vector<const Function *> &functions,
@@ -1087,7 +1109,57 @@ void addDependentLibrary(std::string &module, const std::string &library);
 // Windows: adds a COFF linker option (such as /DEFAULTLIB:"name.lib") to the
 // module's one !llvm.linker.options node.
 void addLinkerOption(std::string &module, const std::string &option);
-// tests builds a test module: its entry is the generated runner and Main, if
+
+// How a module is compiled, for both halves below.
+struct CheckOptions {
+  bool entry = true;
+  bool parallel = true; // False keeps every call on the calling thread.
+  bool tests = false;
+  Target target = HostTarget;
+  // For tools that read code which may not compile: errors go into
+  // CheckedModule::errors instead of being thrown.
+  bool tolerant = false;
+  bool names = false; // Keep what names mean: CheckedModule::names and Symbols::constants.
+  // No code will be made: skips what only prepares it and reports nothing.
+  bool errorsOnly = false;
+  // Files whose functions had no errors before, with the same declarations
+  // everywhere: their functions are not analyzed again. With errorsOnly, and
+  // ignored in a module that is Program::joined or has scripts.
+  const std::set<SourceId> *settled = nullptr;
+  size_t workers = 0; // Threads for the bodies; 0 for the usual number.
+};
+// Everything known about a module once it is checked, before any code is made.
+// It points into the program and its imports, which must outlive it, and into
+// itself, so it is never copied or moved.
+struct CheckedModule {
+  // The last stage that finished. Errors come from the one after it.
+  enum class Stage : std::uint8_t {
+    Nothing,      // Declarations clash or have unknown types: symbols are incomplete.
+    Declarations, // Symbols are complete; some bodies failed, as `failed` says.
+    Bodies,       // Every body is valid on its own, but not how they run together.
+    Complete,
+  };
+  Stage stage = Stage::Nothing;
+  Symbols symbols, imported, declarations;
+  std::vector<Function> generated;
+  std::vector<const Function *> functions;  // The program's, then the generated ones.
+  std::vector<FunctionAnalysis> analyses;   // By function; only what came before the error of one that failed.
+  std::vector<char> failed;                 // By function.
+  bool joined = false;                      // No function can be judged without the others.
+  std::vector<std::vector<NameUse>> names;  // By function, when asked for.
+  std::shared_ptr<const std::set<std::string>> atomicStatics;
+  std::vector<CompileError> errors; // When tolerant.
+
+  CheckedModule() = default;
+  CheckedModule(const CheckedModule &) = delete;
+  CheckedModule &operator=(const CheckedModule &) = delete;
+};
+// Does everything that can find a mistake in a module. The compiler and the
+// tools that only read code share it, so they never disagree.
+std::unique_ptr<CheckedModule> checkModule(const Program &program, const Program &imports, const CheckOptions &options);
+// The LLVM IR of a module that was checked without errors, with the same options.
+std::string generateModule(const Program &program, const CheckedModule &checked, const CheckOptions &options);
+// Both in one. tests builds a test module: its entry is the generated runner and Main, if
 // any, is compiled but not called. It requires entry = false.
 std::string compileModule(const Program &program, const Program &imports,
                           bool entry, bool parallel = true, bool tests = false, Target target = HostTarget);

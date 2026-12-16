@@ -874,6 +874,21 @@ struct StaticField {
   std::string scope; // As for a Parameter's scope: `type` is then its slot.
   Type scopedType = Type::Void;
 };
+// A name whose place the syntax tree does not keep, noted on request for
+// tools that show where everything is used.
+struct WrittenName {
+  enum Kind : std::uint8_t {
+    Type,   // A container or enum named as a type, or a part of its path.
+    Tag,    // The same as a markup tag,
+    Parent, // in a list of parents,
+    Using,  // or in a using directive.
+    Container, // The name at the head of a container's declaration, one for each.
+    Macro,  // A macro call.
+    Local,  // Where a local is declared, under the name its scope knows it by.
+  } kind;
+  Token token;
+  std::string name; // Qualified.
+};
 struct Program : std::vector<Function> {
   std::vector<Record> records;
   std::vector<EnumFragment> enums;
@@ -890,5 +905,9 @@ struct Program : std::vector<Function> {
     Type type;
   };
   std::vector<MarkupValue> markupValues;
+  std::vector<WrittenName> written; // When asked for.
+  // Has a P{ } or a #Call(), whose errors depend on what other functions do.
+  // Any other function's errors depend only on itself and on declarations.
+  bool joined = false;
 };
 } // namespace duck

@@ -359,7 +359,23 @@ class Analyzer {
       fail(token, "type mismatch: expected " + typeName(expected) + ", got " +
                       typeName(actual));
   }
+  std::vector<NameUse> *noted = nullptr; // Where findLocal records what it finds, if anywhere.
+  // One name is looked up several times in a row.
+  static bool sameUse(const NameUse &last, const Token &token, const Local &local) {
+    const auto same = [](const Token &a, const Token &b) {
+      return a.line == b.line && a.column == b.column && a.text == b.text && a.source == b.source && a.mark == b.mark;
+    };
+    return same(last.use, token) && same(last.declaration, local.declaration);
+  }
   const Local *findLocal(const Token &token) {
+    const auto *local = searchLocal(token);
+
+    if (noted && local && !(noted->size() && sameUse(noted->back(), token, *local)))
+      noted->push_back({token, local->declaration, local->receiver});
+
+    return local;
+  }
+  const Local *searchLocal(const Token &token) {
     for (auto scope = scopes.rbegin(); scope != scopes.rend(); ++scope) {
       auto local = scope->find(token.text);
 
@@ -1035,6 +1051,38 @@ class Analyzer {
 
     return best.front();
   }
+  // Code analyzed only to learn its types, and analyzed again for real later:
+  // what it records is dropped. A trial starts with an empty record, so its
+  // cost does not grow with the function around it.
+  class Trial {
+    Analyzer &self;
+    FunctionAnalysis before;
+    const Scopes scopes;
+    bool open = true;
+
+  public:
+    explicit Trial(Analyzer &self) : self(self), before(std::move(self.analysis)), scopes(self.scopes) { clear(); }
+    Trial(const Trial &) = delete;
+    Trial &operator=(const Trial &) = delete;
+    ~Trial() { end(); }
+    void again() {
+      clear();
+      self.scopes = scopes;
+    }
+    void end() {
+      if (!open) return;
+
+      open = false;
+      self.analysis = std::move(before);
+      self.scopes = scopes;
+    }
+
+  private:
+    void clear() {
+      self.analysis = FunctionAnalysis();
+      self.analysis.captured = before.captured; // All that is read of the code around it.
+    }
+  };
   // Splits a call's arguments across construction parts in order. Each part
   // takes the arguments of one of its overloads (none for its automatic
   // overload), or, when it has no automatic overload, may be left missing.
@@ -1042,12 +1090,7 @@ class Analyzer {
   // overloads match the argument types exactly; others are ambiguous.
   std::vector<PartCall> plan(const Expr &e, const std::string &record,
                              const std::vector<ConstructionPart> &parts, PartSet &missing) {
-    const auto savedAnalysis = analysis;
-    const auto savedScopes = scopes;
-    auto restore = [&] {
-      analysis = savedAnalysis;
-      scopes = savedScopes;
-    };
+    Trial trial(*this);
     // Argument types without a target type. Addressable arguments are read
     // as storage, so reference parameters and move-only values compare too.
     std::vector<Type> natural;
@@ -1058,7 +1101,7 @@ class Analyzer {
       natural.push_back(addressable.back() ? location(*argument).type : expression(*argument));
     }
 
-    restore();
+    trial.again();
     std::map<std::pair<std::string, size_t>, std::pair<bool, bool>> checked;
     auto check = [&](const std::string &key, size_t first) {
       auto found = checked.find({key, first});
@@ -1078,7 +1121,7 @@ class Analyzer {
         viable = false;
       }
 
-      restore();
+      trial.again();
       return checked[{key, first}] = {viable, exact};
     };
     std::vector<ConstructionSplit> splits;
@@ -1116,6 +1159,7 @@ class Analyzer {
       }
     };
     search(0, 0);
+    trial.end();
     std::string given;
 
     for (size_t i = 0; i < natural.size(); ++i) given += (i ? ", " : "") + typeName(natural[i]);
@@ -1643,8 +1687,7 @@ class Analyzer {
     std::vector<Type> keys, values;
     std::vector<const Expr *> keyAt, valueAt;
     bool keyed = false, plain = false;
-    const auto savedAnalysis = analysis;
-    const auto savedScopes = scopes;
+    Trial trial(*this);
 
     for (const auto &entry : e.args) {
       if (entry->kind == ExprKind::Entry) {
@@ -1666,8 +1709,7 @@ class Analyzer {
       }
     }
 
-    analysis = savedAnalysis;
-    scopes = savedScopes;
+    trial.end();
 
     if (keyed && plain) fail(e.token, "a literal cannot mix values and key : value entries");
 
@@ -2735,8 +2777,7 @@ class Analyzer {
                 candidate->parameters[i + 1].reference == candidates.front()->parameters[i + 1].reference;
 
       Parameter parameter;
-      const auto savedAnalysis = analysis;
-      const auto savedScopes = scopes;
+      Trial trial(*this);
 
       // An argument that cannot convert is not a compile error: the call
       // keeps its own shape, and the runtime lookup reports the mismatch.
@@ -2747,16 +2788,14 @@ class Analyzer {
           agree = false;
         }
 
-        analysis = savedAnalysis;
-        scopes = savedScopes;
+        trial.again();
       }
 
       if (agree) parameter = candidates.front()->parameters[i + 1];
       else {
         parameter.name = e.args[i]->token;
         parameter.type = expression(*e.args[i]);
-        analysis = savedAnalysis;
-        scopes = savedScopes;
+        trial.again();
 
         if (parameter.type == Type::Void) fail(e.args[i]->token, "a duck call argument must produce a value");
       }
@@ -4930,11 +4969,9 @@ class Analyzer {
       return false;
     }
 
-    const auto savedAnalysis = analysis;
-    const auto savedScopes = scopes;
+    Trial trial(*this);
     const auto type = expression(*content.expr);
-    analysis = savedAnalysis;
-    scopes = savedScopes;
+    trial.end();
 
     if (markupValue(type)) {
       location(*s.target, false);
@@ -5494,6 +5531,9 @@ class Analyzer {
 public:
   Analyzer(const Symbols &symbols, Type result)
       : symbols(symbols), result(result) {}
+  // What is known so far, also after a failure.
+  FunctionAnalysis found() { return std::move(analysis); }
+  void noteNames(std::vector<NameUse> *into) { noted = into; }
   void shareFields(AnalysisContext *context) { shared = context ? context->shared.get() : nullptr; }
   // What the function's returns can hand back, as far as is known so far: a
   // body that does not analyze yet is reported by its real analysis later.
@@ -5624,10 +5664,19 @@ public:
   }
 };
 } // namespace
-FunctionAnalysis analyzeFunction(const Function &function, const Symbols &symbols, AnalysisContext *context) {
+FunctionAnalysis analyzeFunction(const Function &function, const Symbols &symbols, AnalysisContext *context, FunctionAnalysis *partial,
+                                 std::vector<NameUse> *names) {
   Analyzer analyzer(symbols, function.result);
+  analyzer.noteNames(names);
   analyzer.shareFields(context);
-  return analyzer.run(function);
+
+  try {
+    return analyzer.run(function);
+  } catch (...) {
+    if (partial) *partial = analyzer.found();
+
+    throw;
+  }
 }
 void resolveProperties(Symbols &symbols, const std::vector<const Program *> &programs,
                        const std::vector<Symbols *> &tables) {
@@ -5754,6 +5803,18 @@ void resolveReturnRoles(Symbols &symbols, const std::vector<const Program *> &pr
     }
   }
 }
+static std::optional<std::string> constantOf(Symbols &symbols, const std::string &qualified, const Expr &e, const Type &type,
+                                             const Usings &usings) {
+  Analyzer analyzer(symbols, Type::Void);
+
+  if (!symbols.constants) return analyzer.constant(qualified, e, type, usings);
+
+  auto &kept = symbols.constants->all[&e];
+  analyzer.noteNames(&kept.names);
+  auto value = analyzer.constant(qualified, e, type, usings);
+  kept.analysis = analyzer.found();
+  return value;
+}
 void resolveFieldDefaults(Symbols &symbols) {
   for (auto &[name, record] : symbols.records)
     for (auto &field : record.fields)
@@ -5761,8 +5822,7 @@ void resolveFieldDefaults(Symbols &symbols) {
         // Allocated at run time; analyzed with its generated method.
         field.runtimeDefault = true;
       } else if (field.initializer) {
-        auto value = Analyzer(symbols, Type::Void)
-                         .constant(name + "." + field.name.text, *field.initializer, field.type, field.usings);
+        auto value = constantOf(symbols, name + "." + field.name.text, *field.initializer, field.type, field.usings);
         field.runtimeDefault = !value;
 
         if (value) field.initialValue = *value;
@@ -5785,7 +5845,7 @@ void resolveStaticInitializers(Symbols &symbols) {
       continue;
     }
 
-    auto value = Analyzer(symbols, Type::Void).constant(name, *info.initializer, info.type, info.usings);
+    auto value = constantOf(symbols, name, *info.initializer, info.type, info.usings);
     info.runtime = !value;
 
     if (value) info.value = *value;

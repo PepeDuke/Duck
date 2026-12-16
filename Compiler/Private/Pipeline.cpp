@@ -23,6 +23,8 @@ Program combineUnits(std::vector<Program> units) {
     for (auto &test : unit.tests) program.tests.push_back(std::move(test));
     for (auto &host : unit.markupHosts) program.markupHosts.push_back(std::move(host));
     for (auto &value : unit.markupValues) program.markupValues.push_back(std::move(value));
+    for (auto &name : unit.written) program.written.push_back(std::move(name));
+    program.joined = program.joined || unit.joined;
 
     for (auto &function : unit) {
       if (function.script) function.name.text = "$exec." + std::to_string(scripts++);
@@ -619,20 +621,26 @@ static std::string buildTestRunner(const Program &program, const std::set<std::s
   std::sort(cases.begin(), cases.end(), [](const TestCaseInfo &a, const TestCaseInfo &b) { return a.name < b.name; });
   return testRunnerIR(cases, suites, nativeSymbols, target);
 }
-std::string compileModule(const Program &program, const Program &imports,
-                          bool entry, bool parallel, bool tests, Target target) {
-  if (target == Target::Wasm64) {
-    parallel = false;
-    if (tests) throw std::runtime_error("the wasm64 test runner is unavailable");
-  }
+// Fills `module` as far as the program allows; what fails is thrown.
+static void checkInto(CheckedModule &module, const Program &program, const Program &imports, const CheckOptions &options) {
+  const bool entry = options.entry, tests = options.tests, parallel = options.parallel;
+  auto &symbols = module.symbols;
+  auto &imported = module.imported;
+  auto &declarations = module.declarations;
+  auto &generated = module.generated;
+  auto &evaluatedFunctions = module.functions;
+  auto &analyses = module.analyses;
+  auto &atomicStatics = module.atomicStatics;
   // Each module emits its own member tables, so only the defining module may
   // add members; otherwise indices from the two modules would disagree.
   rejectImportedEnumExtensions(program, imports);
-  auto symbols = collectSymbols(program, entry);
+  symbols = collectSymbols(program, entry);
+
+  if (options.names) symbols.constants = std::make_shared<ConstantAnalyses>();
   // A wasm64 page never exits.
-  symbols.exitCleanup = target == Target::Wasm64 ? ExitCleanup::None
-                        : freeStatics             ? ExitCleanup::Full
-                                                  : ExitCleanup::UserCode;
+  symbols.exitCleanup = options.target == Target::Wasm64 ? ExitCleanup::None
+                        : freeStatics                    ? ExitCleanup::Full
+                                                         : ExitCleanup::UserCode;
 
   for (const auto &source : program.sources) symbols.sources.insert(sourceKey(source));
   for (const auto &source : imports.sources) symbols.importedSources.insert(sourceKey(source));
@@ -645,7 +653,7 @@ std::string compileModule(const Program &program, const Program &imports,
       if (f.name.text == Tok::Main)
         fail(f.name, "library module cannot define Main");
 
-  auto imported = collectSymbols(imports, false);
+  imported = collectSymbols(imports, false);
   // Only the defining module may add instance members; an importer that
   // extended the container would disagree about its layout.
   mergeImportedSymbols(symbols, imported, program, imports);
@@ -668,7 +676,7 @@ std::string compileModule(const Program &program, const Program &imports,
   validateNativeSymbols(symbols);
   // A scope builds a value from its type's default when it is first used.
   validateScopedStorage(symbols);
-  auto declarations = imported;
+  declarations = imported;
 
   for (const auto &[name, signature] : symbols)
     if (!signature.nativeSymbol.empty()) declarations.emplace(name, signature);
@@ -677,12 +685,12 @@ std::string compileModule(const Program &program, const Program &imports,
   declarations.enums.insert(symbols.enums.begin(), symbols.enums.end());
 
   phase("symbols");
-  auto generated = generateInitializers(symbols, declarations);
+  generated = generateInitializers(symbols, declarations);
   phase("generate initializers");
+  module.stage = CheckedModule::Stage::Declarations;
   // Signatures are settled and each body is checked on its own, so an error
   // in one function cannot cause a false one in another: report them all.
   std::vector<CompileError> errors;
-  std::vector<const Function *> evaluatedFunctions;
 
   for (const auto &function : program) evaluatedFunctions.push_back(&function);
 
@@ -693,23 +701,32 @@ std::string compileModule(const Program &program, const Program &imports,
   // being moved again: a FunctionAnalysis holds dozens of maps and sets, and
   // moving one of those allocates under MSVC. Failures are kept by position
   // and reported in program order.
-  std::vector<FunctionAnalysis> analyses(evaluatedFunctions.size());
+  analyses.resize(evaluatedFunctions.size());
+  module.failed.resize(evaluatedFunctions.size());
+
+  if (options.names) module.names.resize(evaluatedFunctions.size());
+
+  module.joined = program.joined || std::any_of(program.begin(), program.end(), [](const Function &f) { return f.script; });
+  const auto *settled = options.errorsOnly && !module.joined ? options.settled : nullptr;
   {
     AnalysisContext context;
     std::vector<std::exception_ptr> failures(evaluatedFunctions.size());
     std::vector<double> seconds(evaluatedFunctions.size());
 
     parallelFor(evaluatedFunctions.size(), [&](size_t i) {
+      if (settled && settled->count(evaluatedFunctions[i]->name.source)) return;
+
       const auto start = std::chrono::steady_clock::now();
 
       try {
-        analyses[i] = analyzeFunction(*evaluatedFunctions[i], symbols, &context);
+        analyses[i] = analyzeFunction(*evaluatedFunctions[i], symbols, &context, &analyses[i],
+                                      options.names ? &module.names[i] : nullptr);
       } catch (...) {
         failures[i] = std::current_exception();
       }
 
       seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    });
+    }, options.workers ? options.workers : Workers);
 
     // The work done across all workers, and the functions that took longest:
     // one long function can hold the phase up after the others finish.
@@ -733,6 +750,8 @@ std::string compileModule(const Program &program, const Program &imports,
     for (size_t i = 0; i < evaluatedFunctions.size(); ++i) {
       if (!failures[i]) continue;
 
+      module.failed[i] = 1;
+
       try {
         std::rethrow_exception(failures[i]);
       } catch (const CompileError &error) {
@@ -743,14 +762,20 @@ std::string compileModule(const Program &program, const Program &imports,
 
   if (!errors.empty()) throw CompileErrors(std::move(errors));
 
+  module.stage = CheckedModule::Stage::Bodies;
   phase("analyze functions");
+
+  if (options.errorsOnly && !module.joined) {
+    module.stage = CheckedModule::Stage::Complete;
+    return;
+  }
+
   evaluateCompileTimeCalls(evaluatedFunctions, analyses);
   markUnwinders(analyses, evaluatedFunctions, imports);
   // Exec paths are literals, so a file nothing runs is known here. Its
   // statements would otherwise be dead code that looks like it executes.
   rejectUnusedScripts(program, analyses);
   phase("compile-time calls");
-  std::shared_ptr<const std::set<std::string>> atomicStatics;
   {
     // Imported bodies are not visible, so their effects stay unknown.
     const auto scheduling = indexScheduling(program, symbols);
@@ -769,11 +794,60 @@ std::string compileModule(const Program &program, const Program &imports,
         planOrderedBlocks(*evaluatedFunctions[i], effects, symbols, analyses[i], entry, parallel, &scheduling);
     phase("plan ordered blocks");
 
-    if (parallel)
+    if (parallel && !options.errorsOnly)
       for (size_t i = 0; i < program.size(); ++i)
         scheduleTasks(program, i, effects, symbols, analyses, entry, &scheduling);
     phase("schedule tasks");
   }
+  module.stage = CheckedModule::Stage::Complete;
+}
+std::unique_ptr<CheckedModule> checkModule(const Program &program, const Program &imports, const CheckOptions &options) {
+  auto module = std::make_unique<CheckedModule>();
+
+  if (!options.tolerant) {
+    checkInto(*module, program, imports, options);
+    return module;
+  }
+
+  try {
+    checkInto(*module, program, imports, options);
+  } catch (const CompileErrors &found) {
+    module->errors = found.errors;
+  } catch (const CompileError &error) {
+    module->errors.push_back(error);
+  }
+
+  return module;
+}
+std::string compileModule(const Program &program, const Program &imports,
+                          bool entry, bool parallel, bool tests, Target target) {
+  if (target == Target::Wasm64) {
+    parallel = false;
+    if (tests) throw std::runtime_error("the wasm64 test runner is unavailable");
+  }
+
+  CheckOptions options;
+  options.entry = entry;
+  options.parallel = parallel;
+  options.tests = tests;
+  options.target = target;
+  auto checked = checkModule(program, imports, options);
+  auto module = generateModule(program, *checked, options);
+
+  // Deliberately never freed (see keepCompileStateUntilExit): leaving it
+  // behind leaves nothing large for the return to destroy.
+  if (keepStateUntilExit) checked.release();
+
+  return module;
+}
+std::string generateModule(const Program &program, const CheckedModule &checked, const CheckOptions &options) {
+  const bool entry = options.entry, tests = options.tests;
+  const auto target = options.target;
+  const auto &symbols = checked.symbols;
+  const auto &declarations = checked.declarations;
+  const auto &evaluatedFunctions = checked.functions;
+  const auto &analyses = checked.analyses;
+  const auto &atomicStatics = checked.atomicStatics;
   std::set<std::string> nativeSymbols;
 
   for (const auto &[name, signature] : declarations) {
@@ -882,18 +956,8 @@ std::string compileModule(const Program &program, const Program &imports,
   // lld reads from the object (GNU ld needs -lm instead).
   if (target == Target::Linux) addDependentLibrary(module, "m");
 
-  if (keepStateUntilExit) {
-    // Deliberately never freed (see keepCompileStateUntilExit): moving these
-    // out leaves nothing large for the return to destroy.
-    struct Kept {
-      Symbols symbols, imported, declarations;
-      std::vector<Function> generated;
-      std::vector<FunctionAnalysis> analyses;
-      std::vector<FunctionIR> fragments;
-    };
-    new Kept{std::move(symbols),   std::move(imported), std::move(declarations),
-             std::move(generated), std::move(analyses), std::move(fragments)};
-  }
+  // Left for the system to reclaim at exit, as the checked module is.
+  if (keepStateUntilExit) new std::vector<FunctionIR>(std::move(fragments));
 
   return module;
 }

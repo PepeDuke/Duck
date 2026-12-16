@@ -94,6 +94,9 @@ public:
     // copy is safe to write on another thread while this index is used.
     std::unique_ptr<Store> unsaved();
     fs::path indexFile() const { return selection.indexFile(); }
+    const Plan &project() const { return plan; } // Its files are at the same places as `files`.
+    FileKey key(size_t file) const { return files[file].key; }
+    bool cached() const { return cache; }
     // Frees syntax trees, tokens and texts when they hold more than a small project's
     // worth, for an index that stays in memory.
     void trim();

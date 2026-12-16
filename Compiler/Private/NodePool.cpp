@@ -9,12 +9,20 @@ constexpr std::size_t Grain = 16, Classes = 64, ChunkBytes = 256 * 1024;
 
 struct FreeBlock {
   FreeBlock *next;
+  FreeBlock *nextBatch; // Only in the first block of a shared batch.
 };
+static_assert(sizeof(FreeBlock) <= Grain, "every block can hold the links");
 
-// Free blocks a thread hands back when it ends, for other threads to reuse.
+// Blocks move between threads in batches of at most this many, so a process
+// that compiles again and again spreads them over its threads instead of
+// giving all to one, and handing them over never walks a list.
+constexpr std::size_t BatchBlocks = 4096;
+
+// Free blocks other threads can take: those of ended threads, and what a
+// thread freed beyond one batch.
 struct Shared {
   std::mutex lock;
-  FreeBlock *free[Classes] = {};
+  FreeBlock *batches[Classes] = {};
 };
 
 Shared &shared() {
@@ -27,18 +35,20 @@ Shared &shared() {
 // no list is ever touched by two threads and none needs a lock.
 struct Cache {
   FreeBlock *free[Classes] = {};
+  std::size_t freed[Classes] = {}; // Blocks added to `free` since it was last empty or shared.
   char *next = nullptr, *end = nullptr;
 
-  ~Cache() {
+  void share(std::size_t c) {
     auto &pool = shared();
     std::lock_guard<std::mutex> guard(pool.lock);
-
+    free[c]->nextBatch = pool.batches[c];
+    pool.batches[c] = free[c];
+    free[c] = nullptr;
+    freed[c] = 0;
+  }
+  ~Cache() {
     for (std::size_t c = 0; c < Classes; ++c)
-      while (auto *block = free[c]) {
-        free[c] = block->next;
-        block->next = pool.free[c];
-        pool.free[c] = block;
-      }
+      if (free[c]) share(c);
   }
 };
 
@@ -66,9 +76,10 @@ void *allocate(std::size_t bytes) {
       auto &pool = shared();
       std::lock_guard<std::mutex> guard(pool.lock);
 
-      if (auto *block = pool.free[sizeClass]) {
+      if (auto *block = pool.batches[sizeClass]) {
+        pool.batches[sizeClass] = block->nextBatch;
         own.free[sizeClass] = block->next;
-        pool.free[sizeClass] = nullptr;
+        own.freed[sizeClass] = 0;
         return block;
       }
     }
@@ -93,5 +104,7 @@ void release(void *block, std::size_t bytes) noexcept {
   auto *freed = static_cast<FreeBlock *>(block);
   freed->next = cache.free[sizeClass];
   cache.free[sizeClass] = freed;
+
+  if (++cache.freed[sizeClass] >= BatchBlocks) cache.share(sizeClass);
 }
 } // namespace duck::nodes

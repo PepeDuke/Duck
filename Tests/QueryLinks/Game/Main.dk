@@ -1,0 +1,52 @@
+macro Twice(int n)
+{
+    n * 2
+}
+
+int Double(int health)
+{
+    return health * Twice(health)
+}
+
+Scale(int& value)
+{
+    value *= 2
+}
+
+int Apply(func int(int) step, int value)
+{
+    return step(value)
+}
+
+Tick(Unit& unit)
+{
+    unit.Update(0.5)
+    ?unit..Update(0.5)
+    int health = unit.Health
+    Scale(health)
+    {
+        int other = health
+        Print(other)
+    }
+    if unit.Alive
+        unit.Alive = health > 2
+}
+
+Main()
+{
+    owner :: Registry.Make(Registry.Most)
+    Boss boss(7)
+    boss.Target = owner
+    Tick(boss)
+    Print(Apply(Double, 3))
+    Print((int)Tier.High + Registry.Count)
+    for tier : Tier
+        if tier == boss.Rank
+            Print(tier)
+    next :: owner
+    Print(next.Health)
+#if CHEATS
+{
+    boss.Hurt(99)
+}
+}

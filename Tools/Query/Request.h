@@ -2,16 +2,26 @@
 // What one command asks for, from its words:
 //   <query> [or <query>]... [in <scope>...] [not in <scope>...]
 //   list <kind> [in ...]
+//   check [in ...]
+//   uses|callers|calls|what|members <name or place> [or <name>]... [as <kind>...] [in ...]
 //   <place>...
 // Places can also stand where a query does: <place>... or <query> [in ...]
+#include "Links.h"
 #include "Places.h"
 
 namespace duckq {
+// What connects names, which the compiler's links answer.
+enum class Relation : std::uint8_t { None, Uses, Callers, Calls, What, Members };
+const char *relationWord(Relation relation);
+
 struct Request {
     std::vector<std::string> queries;          // As written; any may match. "-" for the piped one.
     std::vector<std::string> scopes, excluded; // After `in` and `not in`. "-" for what is piped in.
     std::vector<Place> places;                 // Files and lines to show, whatever the scopes.
     std::string list;                          // What `list` lists, when it is that.
+    bool check = false;                        // `check`: report errors.
+    Relation relation = Relation::None;        // What `queries` are asked for; they are names or places then.
+    LinkKinds kinds = 0;                       // After `as`; 0 for all.
 
     // `or`, `in` and `not in` count only as words of their own, so quoted code
     // is never read as them. Throws std::runtime_error for a mistake.

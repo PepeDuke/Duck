@@ -5,6 +5,8 @@
 // and for a few hundred small ones that costs more than parsing the project.
 #include "Facts.h"
 #include <filesystem>
+#include <functional>
+#include <iosfwd>
 #include <unordered_map>
 
 namespace duckq {
@@ -23,6 +25,10 @@ struct Store {
 bool readStore(const std::filesystem::path &path, Store &store);
 // Replaces the file in one step, so a reader sees the old one or the new one.
 bool writeStore(const std::filesystem::path &path, const Store &store);
+
+// Writes a file in one step. A reader sees the old one or the new one, and
+// nothing changes when writing fails.
+bool replaceFile(const std::filesystem::path &path, const std::function<void(std::ostream &)> &write);
 
 // Plain values in a row, for the plan.
 class ByteWriter {

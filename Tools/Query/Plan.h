@@ -2,6 +2,7 @@
 // Which files a query covers: the project files found from the working folder,
 // and every source their modules list.
 #include "Facts.h"
+#include "Pipeline.h"
 #include <filesystem>
 
 namespace duckq {
@@ -40,8 +41,26 @@ struct PlannedFile {
     // are left out, as having no one value. Facts made with other ones are out of date.
     std::string defines;
 };
+// One way a project is built: all of its modules for one system.
+struct PlannedProject {
+    std::string path;
+    duck::Target target = duck::HostTarget;
+    bool web = false; // It has [web] settings, so it is meant for a browser.
+};
+// One module of a project, as duck build would compile it.
+struct PlannedBuild {
+    std::uint32_t project = 0; // In Plan::projects.
+    std::string module;
+    std::string defines;       // As PlannedFile::defines, but only this project's.
+    std::uint32_t sources = 0; // In Plan::sourceSets; many builds share one.
+    std::vector<std::uint32_t> depends; // Other builds, each before this one.
+    bool entry = false;
+};
 struct Plan {
     std::vector<PlannedFile> files;
+    std::vector<PlannedProject> projects;
+    std::vector<PlannedBuild> builds;
+    std::vector<std::vector<std::uint32_t>> sourceSets; // Places in `files`.
     std::vector<std::string> modules, ownModules;
     std::vector<std::string> buildFolders; // Where duckc may have left facts.
     // Everything the plan was read from: project files, the folders searched

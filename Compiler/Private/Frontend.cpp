@@ -101,7 +101,7 @@ void Frontend::lexAll(SourceTexts &sourceTexts) {
   for (size_t i = 0; i < files.size(); ++i)
     if (!files[i].import && read[i]) sourceTexts[files[i].path] = std::move(texts[i]);
 
-  if (options.tolerant) {
+  if (options.tolerant || options.keepGoing) {
     for (size_t i = 0; i < files.size(); ++i) {
       if (failures[i]) continue;
 
@@ -236,6 +236,8 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
   } catch (...) {
     failures[i] = std::current_exception();
     lexed.clear();
+
+    if (options.keepGoing) lexed.push_back({file.dependency, {}, {i, 0}, {}, {}, {}});
   }
 
   return lexed;
@@ -244,10 +246,16 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
 // The interface is made from the tokens the parser sees, before parsing
 // consumes them, and the parse that tells which bodies importers read.
 void Frontend::parse(SourceFile &source, ParsedSource &result) {
+  if (source.tokens.empty()) return; // It failed to lex, which is reported there.
+
   try {
     if (!source.dependency && wantInterface) {
-      result.unit = parseKeeping(source.tokens, inputs.containerNames, inputs.macros);
+      result.unit = parseKeeping(source.tokens, inputs.containerNames, inputs.macros, options.names);
       result.interface = interfaceTokens(std::move(source.tokens), result.unit);
+    } else if (options.names) {
+      result.unit = parseKeeping(source.tokens, inputs.containerNames, inputs.macros, true);
+
+      if (source.dependency) stripDependencyBody(result.unit);
     } else {
       // A copy, not parseKeeping: a failed parse must keep its tokens too.
       result.unit = keepTokens ? duck::parse(source.tokens, inputs.containerNames, inputs.macros)

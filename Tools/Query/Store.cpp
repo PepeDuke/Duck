@@ -11,7 +11,7 @@
 namespace duckq {
 namespace fs = std::filesystem;
 namespace {
-constexpr std::uint64_t Magic = 0x3149514B44ull; // "DKQI1"
+constexpr std::uint64_t Magic = 0x3249514B44ull; // "DKQI2"
 struct Header {
     std::uint64_t magic, frontend, planBytes, planCheck, files;
 };
@@ -75,7 +75,7 @@ bool readStore(const fs::path &path, Store &store) {
     return true;
 }
 
-bool writeStore(const fs::path &path, const Store &store) {
+bool replaceFile(const fs::path &path, const std::function<void(std::ostream &)> &write) {
 #ifdef _WIN32
     const auto process = _getpid();
 #else
@@ -87,6 +87,22 @@ bool writeStore(const fs::path &path, const Store &store) {
     {
         std::ofstream out(pending, std::ios::binary);
         if (!out) return false;
+        write(out);
+        if (!out.flush()) {
+            out.close();
+            fs::remove(pending, error);
+            return false;
+        }
+    }
+    fs::rename(pending, path, error);
+    if (!error) return true;
+    // Another process has the old file open; its next writer tries again.
+    fs::remove(pending, error);
+    return false;
+}
+
+bool writeStore(const fs::path &path, const Store &store) {
+    return replaceFile(path, [&](std::ostream &out) {
         static const char zeros[8] = {};
         auto pad = [&](size_t size) { out.write(zeros, std::streamsize(padded(size) - size)); };
         const Header header{Magic, frontendId(), store.plan.size(), hashText(store.plan), store.files.size()};
@@ -101,16 +117,6 @@ bool writeStore(const fs::path &path, const Store &store) {
             const auto bytes = file.facts.bytes();
             out.write(bytes.data(), std::streamsize(bytes.size()));
         }
-        if (!out.flush()) {
-            out.close();
-            fs::remove(pending, error);
-            return false;
-        }
-    }
-    fs::rename(pending, path, error);
-    if (!error) return true;
-    // Another process has the old file open; its next writer tries again.
-    fs::remove(pending, error);
-    return false;
+    });
 }
 } // namespace duckq

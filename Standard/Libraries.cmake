@@ -105,7 +105,7 @@ function(duck_standard_library NAME)
         "-DOUTPUT=${gen}/${NAME}Native.h" -P "${embed}"
       DEPENDS ${target} "${gen}/${NAME}.dki" "${embed}" "${duck_standard_src}/Interface.h.in"
       VERBATIM)
-    target_sources(duckc PRIVATE "${gen}/${NAME}Native.h")
+    target_sources(duck_standard_interfaces PRIVATE "${gen}/${NAME}Native.h")
     string(APPEND includes "#include \"${NAME}/${NAME}Native.h\"\n")
     set(native native${NAME}Interface)
     set(hash native${NAME}Hash)
@@ -173,7 +173,7 @@ function(duck_standard_library NAME)
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${module}" ${LIB_WEB_FILES} "${list}" "${folder}"
       DEPENDS "${module}" "${gen}/${NAME}Web.h" ${LIB_WEB_FILES} "${list}"
       VERBATIM)
-    add_dependencies(duckc duck_${key}_web)
+    add_dependencies(duck_standard_interfaces duck_${key}_web)
     string(APPEND includes "#include \"${NAME}/${NAME}Web.h\"\n")
     set(web web${NAME}Interface)
   endif()
@@ -209,7 +209,7 @@ static_assert(embeddedInOrder(), \"Libraries.cmake and Libraries.h list the same
                                  \"and each has either a web build or a reason it has none\");
 } // namespace duck::standard
 ")
-  target_include_directories(duckc PRIVATE "${duck_standard_gen}")
+  target_include_directories(duck_standard_interfaces PUBLIC "${duck_standard_gen}")
 endfunction()
 
 # QUIC with HTTP/3 and WebTransport, which Net and Http link: one archive, so

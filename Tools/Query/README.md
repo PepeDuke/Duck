@@ -10,8 +10,11 @@ you write the code you are looking for and leave out what doesn't matter.
 
 duckq parses every source file with the compiler's own front end, so `World.Spawn(x)`
 and `Spawn ( x )` are the same call, a string never matches a name, and one
-container written across several files shows up as all its parts. It doesn't
-type-check, so it also works on code that doesn't compile yet.
+container written across several files shows up as all its parts. A query needs no
+types, so it also works on code that doesn't compile yet.
+
+It also knows what the compiler knows: every error, without building, and what each
+name refers to. See [Ask the compiler](#ask-the-compiler).
 
 ```powershell
 cmake --build build --config Release --target duckq
@@ -181,6 +184,85 @@ spaces, so `duckq _ :: _ in Player` works as it is. Quote a query that has
 characters the shell treats specially: `&`, `|`, `<`, `>`, `(` in PowerShell, `*`
 and `?` in a Unix shell, and quotes.
 
+## Ask the compiler
+
+A query sees code as it is written: `_.Update(...)` finds the calls of every `Update`.
+These questions are answered by the compiler's own analysis instead, so they tell one
+`Update` from another. Nothing is built, and no code is made.
+
+| | |
+|---|---|
+| `duckq check` | every error a build would report, for all projects here |
+| `duckq uses Player.Health` | every use of it, and how it is used |
+| `duckq uses Player.Health as write` | only some ways of using it |
+| `duckq callers Spawn()` | the functions that call it |
+| `duckq calls Player.Update` | what it calls |
+| `duckq what Player.Update` | its type, comment, module, overrides and number of uses |
+| `duckq members Player` | fields, properties and methods, also inherited ones |
+
+`in` and `not in` narrow them, `or` joins several names (`uses Player.Health or
+Player.Mana`), and `-r`, `-c`, `-C`, `--json`, `--refs` and pipes work as for queries.
+
+    > duckq uses Unit.Health in Game
+    Core/Unit.dk:9: field Unit.Health  int
+      Game/Boss.dk:9:9: write  Health = health  (in Boss.Boss)
+      Game/Boss.dk:15:19: read  Phases += Health  (in Boss.Update)
+
+### Names
+
+A name is written with as many of its parts as tell it apart: `Health` is every
+`Health`, each under its own heading, and `Player.Health` one. When something has
+exactly that name, only it is meant, and a note counts the rest. `()` asks for a
+function, so `Player` is the container and `Player()` its constructors. A name can have
+wildcards.
+
+A place names anything, also locals and parameters, which have no name of their own:
+`duckq uses Game/Player.dk:88:14` is about the name at line 88, column 14. The column
+can be left out when the line declares something or has only one name.
+
+### Ways of use
+
+| | |
+|---|---|
+| `call`, `construct`, `value` | called; built, as in `Item(1)`; a function used without calling it |
+| `read`, `write`, `move`, `alias`, `reference` | `x += 1` is both a read and a write; `reference` is passed by `&` or the object a method is called on |
+| `type` | written as a type, together with where: `field`, `parameter`, `result`, `local`, `cast` |
+| `parent`, `override`, `attribute`, `markup`, `using` | |
+| `path` | a container named on the way to something in it, as `World` in `World.Spawn()` |
+| `declaration` | another block of a container, or accessor of a property; only shown when asked for |
+
+### Certain, and maybe
+
+What is listed under a declaration is certain. Everything else that the name could
+mean follows under `maybe` with the reason, and is never mixed in:
+
+    maybe, in a function with errors:
+      Game/Main.dk:48:16: Print(next.Health)  (in Main)
+
+- A function with errors is known up to the first one. A file that doesn't parse, and a
+  module with errors in its declarations, are not known at all, nor are the modules that
+  use that one. There the name is searched for, as a query would.
+- Code that `#if` leaves out is searched the same way.
+- A call of a method may run one that overrides it, and `x..Update()` any method of that
+  name. `callers` lists both for the override.
+- When nothing that was checked declares the name, it says so and shows where the name
+  is written.
+
+Standard error says how many of each there are, and what has errors. `--exact` leaves
+every maybe out, and `--json` has `certain` and `reason` for each.
+
+A use that only some of the projects compile says which: `(only in Game.Web.dkp)`.
+
+### What is checked
+
+Every module of every project here, with tests and debug flags, as `duck build` would
+compile it: for this system, and for wasm64 when the project has `[web]` settings.
+`--target windows`, `linux` or `wasm64` checks all projects for that one instead. Files
+that no module lists are not checked, and a folder without a `.dkp` has nothing to check.
+
+`check` can't report what only linking finds, nor a task that starts in a wasm64 build,
+which is refused while code is made.
+
 ## Options
 
 | Option | |
@@ -193,6 +275,8 @@ and `?` in a Unix shell, and quotes.
 | `-r`, `--read` | the code around each result, as much as fits in one answer |
 | `--full` | leave nothing out of `-r`, and don't cut lines over 240 characters around the match |
 | `-i` | ignore case in names, strings and comments |
+| `--exact` | leave out what `uses`, `callers` and `calls` are not certain of |
+| `--target <system>` | what to check for: `native`, `windows`, `linux` or `wasm64` |
 | `--explain` | print how the query was read, without searching: the syntax tree it matches, and what a file must contain to be looked into |
 | `--no-cache` | neither read nor write the index, and don't ask a server |
 
@@ -200,7 +284,12 @@ and `?` in a Unix shell, and quotes.
 project has.
 
 The exit status is 0 when something was found, 1 when nothing was, and 2 on an
-error, as with grep.
+error, as with grep. `check` gives 0 without errors in the code, and 1 with some.
+
+`duckq list links` writes out everything the compiler linked, a tab between the columns,
+for scripts: the build, file, line and column, then for a declaration `symbol` with its
+kind, name, key and type, and for a use its ways, the kind, name and line of what it
+refers to, and the declaration it is in.
 
 When a query finds nothing, notes on standard error say what comes close: names that
 contain it, the same text in strings and comments, or places outside the scope.
@@ -236,6 +325,23 @@ Median of 14 queries on Hellfeather, in milliseconds, whole process:
 
 `DUCKQ_TIMINGS=1` prints how long each phase took, and how many files were lexed and
 parsed.
+
+The first question for the compiler checks every module, side by side, and keeps the
+result of each in `.duck/index/` too (45 MB for Hellfeather's 40 module builds). After
+an edit, only modules that can notice it are checked again: those with the file, and
+those that use one whose declarations changed. In such a module, when its declarations
+still mean the same, only the functions of the edited files are. Changing code inside
+functions, comments or line breaks is such an edit; adding or changing a function, a
+field or a macro is not, and then every function in the module is checked.
+
+Times on Hellfeather, whole process:
+
+| | `-p Hellfeather.dkp` | all 6 projects (40 module builds) |
+|---|---|---|
+| the first question, with no index | 1.3 s | 3.6 s |
+| after an edit inside a function | 0.4 s | 0.8 s |
+| after a changed declaration in its main module | 0.9 s | 2.8 s |
+| nothing changed | | 50 to 85 ms, 16 to 50 ms with a server |
 
 ## Code under `#if`
 
@@ -302,10 +408,27 @@ code shapes, signatures and outlines can't see inside it.
 - `Read.cpp` gathers results by function for `-r` and shares out the room. A file is
   made of functions and the stretches between them, so every line belongs to one.
   Files asked for with `-r` take their room from the same budget.
+- `Model.cpp` checks modules with `duck::checkModule`, the part of duckc that finds
+  mistakes. Each module's interface is made from its sources as they are and given to
+  those that use it, never taken from a build. A result is kept under a key of
+  everything it was made from, so projects that build a module alike share one, in a
+  `.dkqc` file for each build.
+  A file whose functions had no errors is settled: while the file and the module's
+  surroundings (a hash of what the module and those it uses declare) stay the same, its
+  links are taken over instead of analyzed again. A module with a `P{ }`, a `#Call()` or
+  file statements is always checked whole, since errors there depend on other functions.
+- `Links.cpp` walks a checked module's syntax tree and reads off what the compiler found
+  each name to be. `DUCKQ_LINK_KINDS` is the table of the ways of use: `as`, results and
+  error messages all come from it. Links are flat records like facts.
+- `Relations.cpp` answers the questions. The same thing seen from several modules has
+  the same kind and key, and is declared in the same file. Where it is comes only from
+  the module that declares it: the others may have been checked before lines moved.
+- `Check.cpp` prints errors, each once for all builds.
 - `Output.cpp` prints `file:line:column: source line` results, code blocks, or JSON.
 - `Command.cpp` runs one command; `Server.cpp` runs them for other processes, over a
   named pipe on Windows and a Unix socket elsewhere.
 
 Tests: `Tests/query_tool.py`, run by CTest as `tools.query`, against
-copies of `Tests/QueryFixture` (`Game/Broken.dk` fails to parse on purpose). Every
-query runs with the index, without it and through a server.
+copies of `Tests/QueryFixture` (`Game/Broken.dk` fails to parse on purpose) and
+`Tests/QueryLinks`, for the questions about links. Every query runs with the index,
+without it and through a server.

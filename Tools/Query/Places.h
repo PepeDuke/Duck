@@ -15,9 +15,10 @@ struct Place {
     std::string written;
     fs::path path;
     int line = 0, endLine = 0;
+    int column = 0; // Of a Line, when written: the questions about names use it.
 
-    // Nothing when the word is not a place. A column after the line, as rg and
-    // compilers print it, is ignored. Throws std::runtime_error for a range
+    // Nothing when the word is not a place. The code to
+    // show does not depend on a column, which rg and compilers print after the line. Throws std::runtime_error for a range
     // that runs backwards.
     static std::optional<Place> parse(const std::string &word, const fs::path &workingFolder);
     // Every word as a place; empty unless all of them are.

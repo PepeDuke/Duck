@@ -108,8 +108,7 @@ std::optional<Place> Place::parse(const std::string &word, const fs::path &worki
             else if (!number(place.endLine)) place.endLine = LastLine;
         } else if (at < word.size() && word[at] == ':') {
             ++at;
-            int column = 0;
-            number(column);
+            number(place.column);
             if (at < word.size() && word[at] == ':') ++at;
         }
         if (at != word.size()) return std::nullopt;

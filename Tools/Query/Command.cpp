@@ -1,11 +1,14 @@
 #include "Command.h"
+#include "Check.h"
 #include "Output.h"
 #include "Hints.h"
 #include "Read.h"
+#include "Relations.h"
 #include "Request.h"
 #include <algorithm>
 #include <cstdlib>
 #include <ostream>
+#include <tuple>
 
 namespace duckq {
 namespace {
@@ -14,6 +17,9 @@ const char *const Usage = R"HELP(duckq: search Duck code by writing the code you
 usage: duckq [options] <query> [or <query>]... [in <scope>...] [not in <scope>...]
        duckq [options] <file>.dk[:<line>[-<line>]]... [or <query>...]
        duckq [options] list containers|functions|enums|statics|tests|modules|files
+       duckq [options] check [in <scope>...]
+       duckq [options] uses <name> [as <way>...] [in <scope>...]
+       duckq [options] callers|calls|what|members <name> [in <scope>...]
        duckq serve [-p <path>] [--stop]
 
 A query is Duck with holes: _ is any one name, type or expression, ... is any
@@ -56,6 +62,21 @@ The name alone will do: Player.dk is every file called that. `or` joins files
 and searches, and `in` narrows only the searches:
   duckq -r Player.dk Item.dk or "*Boss*" in World.dk
 
+The compiler answers these, without building. Unlike a query, they tell things
+with the same name apart:
+
+  check                     every error a build would report
+  uses Player.Health        each use and its way: read, write, call, type, ...
+  uses Player as parent     only some ways (`as nothing` lists them)
+  callers Spawn()           the functions that call it
+  calls Player.Update       what it calls
+  what Player.Update        type, comment, overrides, number of uses
+  members Player            fields, properties and methods, also inherited
+  uses Game/Player.dk:88:14 the name at that place, also a local
+
+What is certain comes first. Code with errors, code that #if leaves out and calls
+that may run an override follow under "maybe", with the reason.
+
 Code under every #if is searched; "(#if CHEATS, off)" marks what this project
 does not compile, and "(#if CHEATS)" what it may or may not.
 
@@ -76,6 +97,9 @@ options:
                 answer: whole functions, or the parts around the matches
   --full        leave nothing out of -r, and don't cut long lines
   -i            ignore case in names, text and comments
+  --exact       leave out what uses, callers and calls are not certain of
+  --target <s>  check for native, windows, linux or wasm64 (default: native, and
+                wasm64 for projects with [web] settings)
   --explain     show how the query was read, without searching
   --every-file  parse files that cannot match too; only useful to check duckq
   --no-cache    neither read nor write the index in .duck/index
@@ -84,6 +108,7 @@ options:
 it, until --stop or half an hour without a query.
 
 Exit status: 0 when something was found, 1 when nothing was, 2 on an error.
+Of check: 0 without errors in the code, 1 with some, 2 when it could not run.
 )HELP";
 
 struct Options {
@@ -93,6 +118,8 @@ struct Options {
     bool explain = false, help = false;
     bool read = false; // Show the code around each result.
     bool full = false; // Leave nothing out to keep it short.
+    bool exact = false; // Only what the compiler is sure of.
+    std::optional<duck::Target> target;
     std::vector<std::string> words;
 };
 // Throws std::runtime_error for an option without its value.
@@ -119,6 +146,8 @@ Options readOptions(const std::vector<std::string> &arguments) {
             }
         } else if (a == "-r" || a == "--read") options.read = true;
         else if (a == "--full") options.full = true, options.output.cutLines = false;
+        else if (a == "--target") options.target = targetOf(value());
+        else if (a == "--exact") options.exact = true;
         else if (a == "-i") options.search.ignoreCase = true;
         else if (a == "--explain") options.explain = true;
         else if (a == "--every-file") options.search.everyFile = true;
@@ -287,10 +316,10 @@ void readOut(std::vector<Hit> &hits, const std::vector<ReadPlace> &asked, Option
     }
 }
 
-int answer(Options &options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index,
+int answer(Options &options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index, Model &model,
            std::ostream &out, std::ostream &error) {
     const auto asked = showPlaces(located(request.places, index), options, workingFolder, index, out, error);
-    if (request.queries.empty() && request.list.empty() && asked.empty()) return 0; // All were of other projects.
+    if (request.queries.empty() && request.list.empty() && !request.check && asked.empty()) return 0; // All were of other projects.
 
     size_t unknown = 0;
     const auto inside = resolveScopes(request.scopes, input, workingFolder, index, unknown);
@@ -300,9 +329,37 @@ int answer(Options &options, const Request &request, const std::string &input, c
     if (unknown)
         error << "duckq: note: " << unknown << " of the piped .dk files " << (unknown == 1 ? "is" : "are") << " not in this project, so not searched\n";
 
+    if (request.check) return check(model, index, options.target, options.search, options.output, out, error);
+    if (request.relation != Relation::None) {
+        const bool read = options.read && !options.output.count && request.relation != Relation::What && request.relation != Relation::Members;
+        auto found = relate(request, workingFolder, model, index, {options.target, options.exact}, options.search, options.output, read, out, error);
+        if (!read) return found.status;
+        std::stable_sort(found.hits.begin(), found.hits.end(), [](const Hit &a, const Hit &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
+        readOut(found.hits, asked, options, index, error);
+        print(out, found.hits, index, options.output);
+        return found.status;
+    }
     if (request.list == "modules") {
         for (const auto &module : index.modules) out << module << '\n';
         return index.modules.empty() ? 1 : 0;
+    }
+    if (request.list == "links") {
+        const auto builds = model.chosen(options.target);
+        model.check(builds);
+        size_t symbols = 0, links = 0, bytes = 0;
+        for (const auto i : builds) {
+            const auto &one = model.of(i).links;
+            symbols += one.symbols.size(), links += one.links.size();
+            bytes += one.bytes().size();
+            if (options.output.count) continue;
+            for (const auto &s : one.symbols)
+                if (s.file != NoFile) out << model.describe(i) << '\t' << one.text(one.files[s.file]) << '\t' << s.line << '\t' << s.column << "\tsymbol\t" << word(s.kind) << '\t' << one.text(s.name) << '\t' << one.text(s.key) << '\t' << one.text(s.detail) << '\n';
+            for (const auto &l : one.links)
+                out << model.describe(i) << '\t' << one.text(one.files[l.file]) << '\t' << l.line << '\t' << l.column << '\t' << words(l.kinds) << '\t' << word(one.symbols[l.to].kind) << '\t'
+                    << one.text(one.symbols[l.to].name) << '\t' << one.symbols[l.to].line << '\t' << one.text(one.symbols[l.from].name) << '\n';
+        }
+        error << symbols << " symbols, " << links << " links, " << bytes << " bytes\n";
+        return 0;
     }
     if (request.list == "files") return listFiles(index, options.search, out);
     if (!request.list.empty()) {
@@ -432,7 +489,9 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
         const auto request = Request::parse(options.words, workingFolder);
         const auto selection = request.selection(options.load, workingFolder);
         if (const auto identity = selection.identity(); !resident->index || resident->identity != identity) {
+            resident->model.reset();
             resident->index = std::make_unique<Index>(selection, options.load.cache);
+            resident->model = std::make_unique<Model>(*resident->index);
             resident->identity = identity;
         }
         auto &index = *resident->index;
@@ -440,7 +499,7 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
         index.refresh();
         index.view(options.load.references, workingFolder);
         try {
-            outcome.status = answer(options, request, input, workingFolder, index, out, error);
+            outcome.status = answer(options, request, input, workingFolder, index, *resident->model, out, error);
             index.phase("answer");
         } catch (const std::exception &e) {
             error << "duckq: " << e.what() << '\n';
@@ -448,15 +507,20 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
         }
         // What was read for this query is kept for the next one, written
         // while the answer is on its way out.
-        if (auto store = index.unsaved())
-            outcome.writer = std::thread([store = std::move(store), path = index.indexFile()] { writeStore(path, *store); });
+        auto store = index.unsaved();
+        auto checked = resident->model->unsaved();
+        if (store || checked)
+            outcome.writer = std::thread([store = std::move(store), checked = std::move(checked), path = index.indexFile()] {
+                if (store) writeStore(path, *store);
+                if (checked) checked();
+            });
     } catch (const std::exception &e) {
         error << "duckq: " << e.what() << '\n';
         outcome.status = 2;
     }
     // The process is about to end: the system takes the memory back faster
     // than freeing every tree would.
-    if (resident == &own) own.index.release();
+    if (resident == &own) own.model.release(), own.index.release();
     return outcome;
 }
 } // namespace duckq

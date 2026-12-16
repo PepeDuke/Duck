@@ -1,0 +1,15 @@
+version = 1
+
+[project]
+name = "Links"
+entry = "game"
+
+[defines]
+CHEATS = false
+
+[modules.core]
+sources = ["Core/**/*.dk"]
+
+[modules.game]
+sources = ["Game/**/*.dk"]
+depends = ["core"]

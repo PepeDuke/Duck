@@ -1,0 +1,43 @@
+Tier : int
+#@{
+    Low, High: 10
+}
+
+// Something that can be hurt.
+Unit
+{
+    int Health = 10
+    Tier Rank = Tier.Low
+    Unit* Target
+
+    // Takes health away.
+    Hurt(int amount)
+    {
+        Health -= amount
+    }
+
+    Update(float deltaTime)
+    {
+        Hurt(1)
+    }
+}
+@{
+    Alive: Health > 0
+}
+={
+    Alive: Health = value ? 1 | 0
+}
+
+Registry
+#{
+    int Count = 0
+    #int Most = 4
+
+    Unit* Make(int health)
+    {
+        Unit* made()
+        made.Health = health
+        Registry.Count += 1
+        return ::made
+    }
+}

@@ -1,0 +1,24 @@
+using Registry
+
+Boss : Unit
+{
+    int [] Phases
+
+    Boss(int health)
+    {
+        Health = health
+    }
+
+    Update(float deltaTime)
+    {
+        this.Unit.Update(deltaTime)
+        Phases += Health
+    }
+}
+T{
+    StartsWithItsHealth()
+    {
+        Boss boss(5)
+        T.AreEqual(boss.Health, 5)
+    }
+}

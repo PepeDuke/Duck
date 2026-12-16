@@ -1,4 +1,4 @@
-# Writes a header naming the front end by a hash of its SOURCES ("|" between
+# Writes a header that defines NAME as a hash of its SOURCES ("|" between
 # them). Line endings are left out, so a checkout on any system agrees.
 string(REPLACE "|" ";" SOURCES "${SOURCES}")
 set(all "")
@@ -10,4 +10,4 @@ foreach(source ${SOURCES})
 endforeach()
 string(SHA256 all ${all})
 string(SUBSTRING ${all} 0 16 all)
-file(WRITE ${OUTPUT} "#pragma once\n#define DUCKQ_FRONTEND_ID 0x${all}ull\n")
+file(WRITE ${OUTPUT} "#pragma once\n#define ${NAME} 0x${all}ull\n")

@@ -52,12 +52,15 @@ class Parser {
   bool returnsOwner = false;
   // The stable name of the test whose body is being parsed, or empty.
   std::string currentTest;
+  bool noteNames = false;    // Fill Program::written.
   Program *output = nullptr; // The unit being parsed, for what markup records on it.
   unsigned markupLocals = 0; // Numbers the hidden locals of generated markup code.
   int lambdaDepth = 0;
   bool returnsMarkup = false; // The function being parsed returns markup.
   bool expectMarkup = false;  // The next expression has a declared markup type.
   const Token &peek() const { return tokens[pos]; }
+  // A token further on, or the end of the file where there is none.
+  const Token &ahead(size_t i) const { return i < tokens.size() ? tokens[i] : tokens.back(); }
   bool at(Tok t) const { return !peek().string && peek().text == t; }
   Token pop() { return tokens[pos++]; }
   bool accept(Tok t) {
@@ -146,10 +149,31 @@ class Parser {
   // A local declared by macro output gets a name source text cannot spell, so
   // it neither captures the caller's names nor is visible to them.
   std::string declareLocal(const Token &t) {
-    if (!t.mark || t.text.find('$') != std::string::npos) return t.text;
+    std::string name = t.text;
 
-    hygiene.back().insert({t.mark, t.text});
-    return t.text + "$" + std::to_string(t.mark);
+    if (t.mark && name.find('$') == std::string::npos) {
+      hygiene.back().insert({t.mark, t.text});
+      name += "$" + std::to_string(t.mark);
+    }
+
+    if (noteNames) output->written.push_back({WrittenName::Local, t, name});
+
+    return name;
+  }
+  // Notes a path of `length` tokens at `at` that names the container `qualified`,
+  // and the containers its earlier words name.
+  void notePath(WrittenName::Kind kind, size_t at, size_t length, std::string qualified) {
+    if (!noteNames) return;
+
+    for (size_t k = at + length; k > at; k -= 2) {
+      output->written.push_back({kind, tokens[k - 1], qualified});
+      const auto dot = qualified.rfind('.');
+
+      if (dot == std::string::npos || k < at + 2) break;
+
+      qualified.resize(dot);
+      kind = WrittenName::Type;
+    }
   }
   // A name in macro output means that expansion's own local when one is in
   // scope; any other name is looked up where the macro was expanded.
@@ -288,6 +312,8 @@ class Parser {
     expandedTokens += use.macro->body.size() + 1;
 
     if (expandedTokens > 200000) fail(call, "macro expansion exceeded the 200000-token limit");
+
+    if (noteNames) output->written.push_back({WrittenName::Macro, tokens[use.open - 1], use.qualified});
 
     return std::make_shared<const Expansion>(Expansion{call, use.qualified, use.macro->name, ++expansionMarks});
   }
@@ -440,7 +466,7 @@ class Parser {
     replaceTokens(pos, close, std::move(out));
   }
   bool atSectionLabel() const {
-    return at(Tok::Case) || (at(Tok::Default) && punctuation(tokens.at(pos + 1), Tok::Colon));
+    return at(Tok::Case) || (at(Tok::Default) && punctuation(ahead(pos + 1), Tok::Colon));
   }
   // `case a, b:` and `default:`, including labels stacked on one section.
   void sectionLabels(Stmt &switchStatement, Stmt &section) {
@@ -637,7 +663,7 @@ class Parser {
   // `Space s` where Space is only a nested type outside this scope: name the
   // qualified path instead of reporting a generic syntax error.
   void unreachableNestedType() const {
-    const auto &t = peek(), &next = tokens.at(pos + 1);
+    const auto &t = peek(), &next = ahead(pos + 1);
     auto word = [](const Token &w) {
       return !w.string && !w.text.empty() &&
              isIdentifierStart(w.text[0]);
@@ -652,7 +678,7 @@ class Parser {
   }
   // int.Max, i3.Min, double.Max: a built-in type followed by a member.
   bool typeMember() const {
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return isType() && !next.string && next.text == Tok::Dot;
   }
   bool declarationType() const {
@@ -660,7 +686,7 @@ class Parser {
 
     if (!length) return isType() && !typeMember();
 
-    const auto &next = tokens.at(pos + length);
+    const auto &next = ahead(pos + length);
     return !next.string && (next.text == Tok::Star || next.text == Tok::Ampersand || arraySuffix(pos + length) ||
            isIdentifierStart(next.text[0]));
   }
@@ -716,11 +742,11 @@ class Parser {
   bool taskKeyword() const {
     if (!at(Tok::Task) || taskContainer) return false;
 
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return !next.string && !next.text.empty() && (isIdentifierStart(next.text[0]) || next.text == Tok::Ampersand);
   }
   bool nativeMathType() const {
-    const auto &token = tokens.at(pos);
+    const auto &token = ahead(pos);
     return !token.string && !token.character && nativeMath(token.text);
   }
   // `file` is a type only where one can be, as in `file log` or `file& log`:
@@ -728,20 +754,20 @@ class Parser {
   bool fileKeyword() const {
     if (!at(Tok::File) || fileContainer) return false;
 
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return !next.string && !next.text.empty() && (isIdentifierStart(next.text[0]) || next.text == Tok::Ampersand);
   }
   // `markup` is a type only where one can be: it is still a usable name.
   bool markupKeyword() const {
     if (!at(Tok::Markup) || markupContainer) return false;
 
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return !next.string && !next.text.empty() &&
            isIdentifierStart(next.text[0]);
   }
   // char(...), date(...), time(...), and datetime(...) construct validated values.
   bool constructorType() const {
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return (at(Tok::Char) || at(Tok::Date) || at(Tok::Time) || at(Tok::Datetime) || nativeMathType()) &&
            !next.string && next.text == Tok::LeftParen;
   }
@@ -877,7 +903,7 @@ class Parser {
   bool collectionWord() const {
     if (!at(Tok::Queue) && !at(Tok::Stack) && !at(Tok::Pair) && !at(Tok::Channel)) return false;
 
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return !next.string && (next.text == Tok::Ampersand || isIdentifierStart(next.text[0]));
   }
   Type baseType() {
@@ -886,6 +912,7 @@ class Parser {
     if (const auto length = typePath(pos, &qualified)) {
       Type t = containerNames.count("#@" + qualified) ? Type::Enum : Type::Record;
       t.record = qualified;
+      notePath(WrittenName::Type, pos, length, qualified);
       identifier();
 
       for (size_t k = 1; k < length; ++k) pop();
@@ -1122,14 +1149,15 @@ class Parser {
   bool detachedAhead() const {
     if (!at(Tok::P) || pContainer) return false;
 
-    const auto &next = tokens.at(pos + 1);
-    return punctuation(next, Tok::LeftBracket) ? punctuation(tokens.at(pos + 2), Tok::ColonColon)
+    const auto &next = ahead(pos + 1);
+    return punctuation(next, Tok::LeftBracket) ? punctuation(ahead(pos + 2), Tok::ColonColon)
                                                : punctuation(next, Tok::LeftBrace);
   }
   // After the 'P': the moved locals, if any, then the body, as a lambda
   // without parameters. args[0] is the body and the rest name the moved locals.
   void detachedTask(Expr &e) {
     e.kind = ExprKind::Detached;
+    output->joined = true;
     std::vector<std::unique_ptr<Expr>> moved;
 
     if (accept(Tok::LeftBracket)) {
@@ -1243,7 +1271,7 @@ class Parser {
     while (!at(Tok::RightBrace)) {
       // A word right before ':' is a field-style key, even a keyword such
       // as `name` in {name: "Bob"}.
-      const auto &next = tokens.at(pos + 1);
+      const auto &next = ahead(pos + 1);
       std::unique_ptr<Expr> first;
 
       if (!peek().string && isIdentifierStart(peek().text[0]) &&
@@ -1301,6 +1329,7 @@ class Parser {
       hygiene.pop_back();
     } else if (accept(Tok::Hash)) {
       e->kind = ExprKind::CompileTime;
+      output->joined = true;
       e->args.push_back(expression(11, stopAtPipe));
 
       if (e->args[0]->kind != ExprKind::Call)
@@ -1321,9 +1350,9 @@ class Parser {
           e->args[0]->kind != ExprKind::Member && !(e->args[0]->kind == ExprKind::Call && e->args[0]->receiver))
         fail(e->token, "'?' guards an index such as ?a[i], a method call such as ?p.Foo(), "
                        "a duck call such as ?e..Foo(), or a scoped variable");
-    } else if (at(Tok::At) && word(tokens.at(pos + 1)) && !punctuation(tokens.at(pos + 2), Tok::LeftParen) &&
-               !punctuation(tokens.at(pos + 2), Tok::Star) && !punctuation(tokens.at(pos + 2), Tok::LeftBracket) &&
-               !punctuation(tokens.at(pos + 2), Tok::Dot)) {
+    } else if (at(Tok::At) && word(ahead(pos + 1)) && !punctuation(ahead(pos + 2), Tok::LeftParen) &&
+               !punctuation(ahead(pos + 2), Tok::Star) && !punctuation(ahead(pos + 2), Tok::LeftBracket) &&
+               !punctuation(ahead(pos + 2), Tok::Dot)) {
       // `@Name` asks whether that scope is active. A lambda's result type is
       // always followed by its parameter list.
       pop();
@@ -1604,7 +1633,7 @@ class Parser {
 
     return k + 1 < tokens.size() && punctuation(tokens[k], Tok::Less) && word(tokens[k + 1]);
   }
-  bool closingTagAhead() const { return at(Tok::Less) && punctuation(tokens.at(pos + 1), Tok::Slash); }
+  bool closingTagAhead() const { return at(Tok::Less) && punctuation(ahead(pos + 1), Tok::Slash); }
   // A value written directly inside an element, and the `value` field it needs.
   bool literalContent(Type &type) {
     const auto &t = peek();
@@ -1619,7 +1648,7 @@ class Parser {
       return true;
     }
 
-    const auto &digit = at(Tok::Minus) ? tokens.at(pos + 1) : t;
+    const auto &digit = at(Tok::Minus) ? ahead(pos + 1) : t;
 
     if (digit.string || digit.text.empty() || !std::isdigit(static_cast<unsigned char>(digit.text[0]))) return false;
 
@@ -1689,6 +1718,7 @@ class Parser {
     if (!length || closing != tag)
       fail(closingAt, "expected closing tag </" + written + ">");
 
+    notePath(WrittenName::Tag, pos, length, tag);
     pos += length;
     expect(Tok::Greater);
   }
@@ -1711,6 +1741,7 @@ class Parser {
 
     const auto written = peek().text;
     auto tagToken = peek();
+    notePath(WrittenName::Tag, pos, length, tag);
     pos += length;
     const auto local = "$element" + std::to_string(markupLocals++);
     auto group = std::make_unique<Stmt>();
@@ -1773,7 +1804,7 @@ class Parser {
     const Place self = [](const Token &at) { return localName(at, "this"); };
 
     // A block's root may be written out; it is always the container itself.
-    if (root && at(Tok::Less) && tokens.at(pos + 1).text == bare && !punctuation(tokens.at(pos + 2), Tok::Dot)) {
+    if (root && at(Tok::Less) && ahead(pos + 1).text == bare && !punctuation(ahead(pos + 2), Tok::Dot)) {
       pop();
       const auto rootName = pop();
       markupAttributes(e.bindings, self);
@@ -1833,8 +1864,8 @@ class Parser {
   // Whether `T.Name(` here is an assertion. A program's own container named
   // T keeps its members, so only the assertion names are claimed.
   bool assertionAhead() const {
-    if (!at(Tok::T) || !punctuation(tokens.at(pos + 1), Tok::Dot) || !word(tokens.at(pos + 2)) ||
-        !punctuation(tokens.at(pos + 3), Tok::LeftParen))
+    if (!at(Tok::T) || !punctuation(ahead(pos + 1), Tok::Dot) || !word(ahead(pos + 2)) ||
+        !punctuation(ahead(pos + 3), Tok::LeftParen))
       return false;
 
     const bool container = tContainer;
@@ -1991,7 +2022,7 @@ class Parser {
 
     return assertionCheck(start, std::move(condition), std::move(failure), std::move(statements));
   }
-  bool scopeMarkAhead() const { return at(Tok::LeftBracket) && punctuation(tokens.at(pos + 1), Tok::At); }
+  bool scopeMarkAhead() const { return at(Tok::LeftBracket) && punctuation(ahead(pos + 1), Tok::At); }
   // `[@Name]` before a field or loop: the scope's name.
   Token scopeMark() {
     expect(Tok::LeftBracket);
@@ -2015,9 +2046,9 @@ class Parser {
     stored = scopeSlotType();
   }
   bool scopeStatementAhead() const {
-    return at(Tok::At) && tokens.at(pos + 2).line == peek().line &&
-           (tokens.at(pos + 1).text == Tok::Start || tokens.at(pos + 1).text == Tok::End) && !tokens.at(pos + 1).string &&
-           word(tokens.at(pos + 2));
+    return at(Tok::At) && ahead(pos + 2).line == peek().line &&
+           (ahead(pos + 1).text == Tok::Start || ahead(pos + 1).text == Tok::End) && !ahead(pos + 1).string &&
+           word(ahead(pos + 2));
   }
   std::unique_ptr<Stmt> scopeStatement() {
     auto s = std::make_unique<Stmt>();
@@ -2107,14 +2138,15 @@ class Parser {
   bool parallelAhead() const {
     if (!at(Tok::P)) return false;
     size_t k = pos + 1;
-    if (punctuation(tokens.at(k), Tok::LeftBrace)) return true;
-    if (!punctuation(tokens.at(k), Tok::LeftParen) || !skipToCloseParen(k)) return false;
-    return punctuation(tokens.at(k + 1), Tok::LeftParen) || punctuation(tokens.at(k + 1), Tok::LeftBrace);
+    if (punctuation(ahead(k), Tok::LeftBrace)) return true;
+    if (!punctuation(ahead(k), Tok::LeftParen) || !skipToCloseParen(k)) return false;
+    return punctuation(ahead(k + 1), Tok::LeftParen) || punctuation(ahead(k + 1), Tok::LeftBrace);
   }
   std::unique_ptr<Stmt> parallelGroup() {
     auto group = std::make_unique<Stmt>();
     group->token = pop();
     group->kind = StmtKind::Parallel;
+    output->joined = true;
     do {
       if (at(Tok::LeftBrace)) {
         auto branch = std::make_unique<Expr>();
@@ -2149,11 +2181,11 @@ class Parser {
     if (at(Tok::Switch)) return switchStatement();
     if (parallelAhead()) return parallelGroup();
 
-    if (at(Tok::Macro) && word(tokens.at(pos + 1)) && punctuation(tokens.at(pos + 2), Tok::LeftParen))
+    if (at(Tok::Macro) && word(ahead(pos + 1)) && punctuation(ahead(pos + 2), Tok::LeftParen))
       fail(peek(), "a macro cannot be declared inside a function; declare it at file scope or in a container");
 
     if (at(Tok::Case)) {
-      const auto &next = tokens.at(pos + 1);
+      const auto &next = ahead(pos + 1);
 
       if (next.string || next.text == Tok::Minus || word(next) || std::isdigit(static_cast<unsigned char>(next.text[0])))
         fail(peek(), "'case' is valid only directly inside a Switch body");
@@ -2176,7 +2208,7 @@ class Parser {
       return s;
     }
 
-    if (at(Tok::Dollar) && punctuation(tokens.at(pos + 1), Tok::LeftBrace)) {
+    if (at(Tok::Dollar) && punctuation(ahead(pos + 1), Tok::LeftBrace)) {
       pop();
       s->kind = StmtKind::Ordered;
       s->body = block();
@@ -2553,7 +2585,7 @@ class Parser {
   // Moves k from a '(' to its matching ')'; false if the input ends first.
   bool skipToCloseParen(size_t &k) const {
     for (int depth = 0;; ++k) {
-      const auto &t = tokens.at(k);
+      const auto &t = ahead(k);
 
       if (punctuation(t, Tok::Eof)) return false;
 
@@ -2566,7 +2598,7 @@ class Parser {
   bool owningFieldAhead(const Type &t) const {
     if (t.depth != 1 || !heapValue(t.pointee())) return false;
 
-    auto punct = [&](size_t k, auto text) { return !tokens.at(k).string && tokens.at(k).text == text; };
+    auto punct = [&](size_t k, auto text) { return !ahead(k).string && ahead(k).text == text; };
     size_t k = pos;
 
     if (!skipToCloseParen(k)) return false;
@@ -2698,7 +2730,7 @@ class Parser {
         continue;
       }
 
-      if (at(Tok::This) && punctuation(tokens.at(pos + 1), Tok::LeftBrace)) {
+      if (at(Tok::This) && punctuation(ahead(pos + 1), Tok::LeftBrace)) {
         markupBlock(program, record, members, bare);
         endMember();
         continue;
@@ -2831,7 +2863,7 @@ class Parser {
   bool testBody() const {
     if (!at(Tok::T)) return false;
 
-    const auto &next = tokens.at(pos + 1);
+    const auto &next = ahead(pos + 1);
     return !next.string && next.text == Tok::LeftBrace && next.source == peek().source && next.line == peek().line &&
            next.column == peek().column + 1;
   }
@@ -2884,11 +2916,11 @@ class Parser {
   }
   // `#{` starts a static body.
   bool staticBody() const {
-    return at(Tok::Hash) && !tokens.at(pos + 1).string && tokens.at(pos + 1).text == Tok::LeftBrace;
+    return at(Tok::Hash) && !ahead(pos + 1).string && ahead(pos + 1).text == Tok::LeftBrace;
   }
   // `@{` starts a getter block and `={` a setter block.
   bool accessorBody() const {
-    return (at(Tok::At) || at(Tok::Assign)) && !tokens.at(pos + 1).string && tokens.at(pos + 1).text == Tok::LeftBrace;
+    return (at(Tok::At) || at(Tok::Assign)) && !ahead(pos + 1).string && ahead(pos + 1).text == Tok::LeftBrace;
   }
   // A getter block, `@{ Age: Years }`, or a setter block, `={ Age: Years =
   // value }`. Each entry declares one accessor of a property: an optional
@@ -2973,6 +3005,8 @@ class Parser {
     Token qualified = tag;
     qualified.text = prefix + tag.text;
     Record record{qualified, {}, std::move(parents)};
+
+    if (noteNames) output->written.push_back({WrittenName::Container, tag, qualified.text});
     std::set<std::string> members;
     bool instance = false;
 
@@ -3045,7 +3079,7 @@ class Parser {
     return false;
   }
   bool enumBlock() const {
-    return at(Tok::Hash) && !tokens.at(pos + 1).string && tokens.at(pos + 1).text == Tok::At;
+    return at(Tok::Hash) && !ahead(pos + 1).string && ahead(pos + 1).text == Tok::At;
   }
   // Name [: type] #@{ Member[: literal], ... } with members separated by
   // commas or newlines. The type may be omitted on an extension fragment.
@@ -3143,7 +3177,7 @@ class Parser {
     if (at(Tok::Extern) || at(Tok::LeftBrace) || at(Tok::RightBrace) || at(Tok::Plus) || at(Tok::Minus)) return false;
 
     if (at(Tok::Hash)) {
-      const auto &next = tokens.at(pos + 1);
+      const auto &next = ahead(pos + 1);
       return next.string || (next.text != Tok::LeftBrace && next.text != Tok::At);
     }
 
@@ -3154,7 +3188,7 @@ class Parser {
     return !functionAhead() && !containerAhead();
   }
   bool macroDeclaration() const {
-    return at(Tok::Macro) && word(tokens.at(pos + 1)) && punctuation(tokens.at(pos + 2), Tok::LeftParen);
+    return at(Tok::Macro) && word(ahead(pos + 1)) && punctuation(ahead(pos + 2), Tok::LeftParen);
   }
   // collectMacros already captured it; a macro's body is checked only when used.
   void skipMacroDeclaration() {
@@ -3403,7 +3437,7 @@ class Parser {
       Token name = identifier();
 
       // `itn F() { ... }`: the word before the function name is not a type.
-      if (!typed && !external && isWord(peek()) && !tokens.at(pos + 1).string && tokens.at(pos + 1).text == Tok::LeftParen)
+      if (!typed && !external && isWord(peek()) && !ahead(pos + 1).string && ahead(pos + 1).text == Tok::LeftParen)
         unknownType(name);
 
       if (nested && !external && typed && (!at(Tok::LeftParen) || ownedConstruction(result))) {
@@ -3481,6 +3515,9 @@ class Parser {
 
       if (target.empty()) fail(start, "unknown container '" + path + "' in using directive");
 
+      const size_t length = 2 * size_t(std::count(path.begin(), path.end(), '.')) + 1;
+      notePath(WrittenName::Using, pos - length, length, target);
+
       for (const auto &directive : visible)
         if (directive.level == scope && directive.target == target)
           fail(start, "duplicate using directive for '" + target + "'");
@@ -3500,6 +3537,9 @@ class Parser {
   Token parentName() {
     std::string qualified;
     const auto length = typePath(pos, &qualified);
+
+    if (length) notePath(WrittenName::Parent, pos, length, qualified);
+
     auto token = identifier();
 
     if (length) {
@@ -3516,8 +3556,9 @@ public:
       : tokens(std::move(t)), containerNames(names), macros(macroTable), taskContainer(names.count("task") != 0),
         fileContainer(names.count("file") != 0), markupContainer(names.count("markup") != 0),
         pContainer(names.count("P") != 0), tContainer(names.count("T") != 0 || names.count("#{T") != 0) {}
-  Program parse() {
+  Program parse(bool names = false) {
     Program functions;
+    noteNames = names;
     output = &functions;
     functions.sources.push_back(sourcePath(tokens.front().source));
     // The last statement of a file need not end in a newline.
@@ -3830,10 +3871,16 @@ Program parse(std::vector<Token> tokens, const std::set<std::string> &names) {
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names, const MacroTable &macros) {
   return Parser(std::move(tokens), names, macros).parse();
 }
-Program parseKeeping(std::vector<Token> &tokens, const std::set<std::string> &names, const MacroTable &macros) {
+Program parseKeeping(std::vector<Token> &tokens, const std::set<std::string> &names, const MacroTable &macros, bool written) {
   Parser parser(std::move(tokens), names, macros);
-  auto program = parser.parse();
-  tokens = std::move(parser).restoredTokens();
-  return program;
+
+  try {
+    auto program = parser.parse(written);
+    tokens = std::move(parser).restoredTokens();
+    return program;
+  } catch (...) {
+    tokens = std::move(parser).restoredTokens();
+    throw;
+  }
 }
 } // namespace duck

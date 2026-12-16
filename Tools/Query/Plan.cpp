@@ -24,6 +24,13 @@ std::vector<fs::path> findProjects(const fs::path &start) {
         if (folder == folder.parent_path()) return {};
     }
 }
+// Whether a project, or one it references, says anything about its web page.
+bool forWeb(const duckbuild::WebSettings &web) {
+    return web.memory || web.maxMemory || web.stack || web.memoryGrowth || web.jspi || !web.runtimeMethods.empty();
+}
+duck::Target targetNamed(const std::string &name) {
+    return name == "linux" ? duck::Target::Linux : name == "wasm64" ? duck::Target::Wasm64 : duck::HostTarget;
+}
 } // namespace
 
 Selection Selection::find(const LoadOptions &options, const fs::path &workingFolder) {
@@ -84,10 +91,17 @@ Plan Plan::read(const Selection &selection) {
             if (file.defines != defines) settle(at->second, defines);
         }
     };
+    std::map<std::vector<std::uint32_t>, std::uint32_t> sets;
+    auto sourceSet = [&](std::vector<std::uint32_t> files) {
+        const auto [at, added] = sets.emplace(std::move(files), std::uint32_t(plan.sourceSets.size()));
+        if (added) plan.sourceSets.push_back(at->first);
+        return at->second;
+    };
     auto remember = [](std::vector<std::string> &names, const std::string &name) {
         if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
     };
 
+    bool loose = false; // A file without a project, which is a program of its own.
     if (!selection.projects.empty()) {
         // Every project, for every system its {system} patterns can name, so
         // Windows-, Linux- and Web-only files are all found. A file belongs to
@@ -100,7 +114,7 @@ Plan Plan::read(const Selection &selection) {
         for (const auto &path : selection.projects) {
             bool systems = false; // Whether any pattern depends on the system.
             for (const char *target : {"native", "linux", "wasm64"}) {
-                if (target != std::string("native") && !systems) break;
+                if (target != std::string("native") && (!systems || targetNamed(target) == duck::HostTarget)) continue;
                 try {
                     duckbuild::ProjectOptions options;
                     options.project = path;
@@ -108,14 +122,45 @@ Plan Plan::read(const Selection &selection) {
                     const duckbuild::ProjectFile project(options);
                     for (const auto &[id, module] : project.modules)
                         for (const auto &pattern : module.patterns) systems = systems || pattern.find("{system}") != std::string::npos;
+                    const auto first = plan.builds.size();
+                    const auto projectIndex = std::uint32_t(plan.projects.size());
+                    std::map<std::string, std::uint32_t> placed; // This project's builds, by module.
                     for (const auto &[id, paths] : project.plan("")) {
                         const bool own = project.ownModules.count(id) != 0;
                         remember(plan.modules, id);
                         if (own) remember(plan.ownModules, id);
                         std::string defines;
                         for (const auto &define : project.modules.at(id).defines) defines += define + "\n";
-                        for (const auto &file : paths) add(file, id, own, defines);
+                        PlannedBuild build;
+                        build.project = projectIndex;
+                        build.module = id;
+                        build.defines = defines;
+                        build.entry = id == project.entry;
+                        std::vector<std::uint32_t> places;
+                        for (const auto &file : paths) {
+                            add(file, id, own, defines);
+                            places.push_back(std::uint32_t(seen.at(file)));
+                        }
+                        build.sources = sourceSet(std::move(places));
+                        for (const auto &dependency : project.modules.at(id).depends) build.depends.push_back(placed.at(dependency));
+                        placed.emplace(id, std::uint32_t(plan.builds.size()));
+                        plan.builds.push_back(std::move(build));
                     }
+                    plan.projects.push_back({path.u8string(), targetNamed(target), forWeb(project.web)});
+                    // Without {system} in a pattern, every system has the same files.
+                    if (!systems)
+                        for (const char *other : {"linux", "wasm64"}) {
+                            if (targetNamed(other) == duck::HostTarget) continue;
+                            const auto last = first + placed.size();
+                            const auto moved = std::uint32_t(plan.builds.size() - first);
+                            for (size_t i = first; i < last; ++i) {
+                                auto build = plan.builds[i];
+                                build.project = std::uint32_t(plan.projects.size());
+                                for (auto &dependency : build.depends) dependency += moved;
+                                plan.builds.push_back(std::move(build));
+                            }
+                            plan.projects.push_back({path.u8string(), targetNamed(other), forWeb(project.web)});
+                        }
                     remember(plan.buildFolders, project.buildDir.u8string());
                     ++loaded;
                 } catch (const std::exception &error) {
@@ -127,6 +172,7 @@ Plan Plan::read(const Selection &selection) {
         if (!loaded) throw std::runtime_error(firstError);
     } else if (selection.folder.empty()) {
         add(selection.origin, "", true, "");
+        loose = true;
     } else {
         std::vector<fs::path> paths;
         watch(selection.origin);
@@ -140,6 +186,13 @@ Plan Plan::read(const Selection &selection) {
         }
         std::sort(paths.begin(), paths.end());
         for (const auto &path : paths) add(path, "", true, "");
+    }
+
+    if (loose) {
+        plan.projects.push_back({selection.origin.u8string()});
+        PlannedBuild build;
+        build.sources = sourceSet({0});
+        plan.builds.push_back(std::move(build));
     }
 
     // The standard library (Net, Http, Json, DB, Crypto) reaches duckc as
@@ -180,6 +233,17 @@ std::string Plan::save(const std::string &identity) const {
     for (const auto &w : watches) out.text(w.path), out.number(w.key.size), out.number(std::uint64_t(w.key.time));
     out.number(files.size());
     for (const auto &f : files) out.text(f.path), out.number(std::uint64_t(f.role)), out.text(f.module), out.text(f.ownModule), out.text(f.defines);
+    auto numbers = [&](const std::vector<std::uint32_t> &values) {
+        out.number(values.size());
+        for (const auto value : values) out.number(value);
+    };
+    out.number(projects.size());
+    for (const auto &p : projects) out.text(p.path), out.number(std::uint64_t(p.target)), out.number(p.web);
+    out.number(sourceSets.size());
+    for (const auto &set : sourceSets) numbers(set);
+    out.number(builds.size());
+    for (const auto &b : builds)
+        out.number(b.project), out.text(b.module), out.text(b.defines), out.number(b.sources), numbers(b.depends), out.number(b.entry);
     return std::move(out.bytes);
 }
 bool Plan::load(const std::string &bytes, const std::string &identity, Plan &plan) {
@@ -199,6 +263,23 @@ bool Plan::load(const std::string &bytes, const std::string &identity, Plan &pla
             PlannedFile f;
             f.path = in.text(), f.role = FileRole(in.number()), f.module = in.text(), f.ownModule = in.text(), f.defines = in.text();
             plan.files.push_back(std::move(f));
+        }
+        auto numbers = [&] {
+            std::vector<std::uint32_t> values;
+            for (auto n = in.number(); n; --n) values.push_back(std::uint32_t(in.number()));
+            return values;
+        };
+        for (auto n = in.number(); n; --n) {
+            PlannedProject p;
+            p.path = in.text(), p.target = duck::Target(in.number()), p.web = in.number() != 0;
+            plan.projects.push_back(std::move(p));
+        }
+        for (auto n = in.number(); n; --n) plan.sourceSets.push_back(numbers());
+        for (auto n = in.number(); n; --n) {
+            PlannedBuild b;
+            b.project = std::uint32_t(in.number()), b.module = in.text(), b.defines = in.text(), b.sources = std::uint32_t(in.number());
+            b.depends = numbers(), b.entry = in.number() != 0;
+            plan.builds.push_back(std::move(b));
         }
         return true;
     } catch (const std::exception &) {

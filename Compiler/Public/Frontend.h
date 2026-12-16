@@ -61,6 +61,10 @@ struct FrontendOptions {
   // in order, with no tokens when it could not be lexed. A byte order mark is
   // skipped. The code of every #if branch is loaded, also of those not taken.
   bool tolerant = false;
+  // Only the first half of that: a file that fails keeps its failure and the
+  // others still load, one source for each input, but as a compile reads them.
+  bool keepGoing = false;
+  bool names = false; // Fill Program::written of every source that is not a dependency.
   // Threads that read, lex and parse.
   size_t workers = 4;
   // Called on the worker thread that read and lexed source file i, with its

@@ -763,5 +763,248 @@ Start(int n)
         self.assertEqual(self.ask("Update()")[0], [(PLAYER, 15)])  # Runs by itself again.
 
 
+UNIT, BOSS, MAIN = "Core/Unit.dk", "Game/Boss.dk", "Game/Main.dk"
+
+
+class Links(unittest.TestCase):
+    """What the compiler knows of QueryLinks: two modules, and two projects that
+    differ in a flag. Runs with an index, which the first question writes."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(dir=TEMP.name)).resolve() / "links"
+        shutil.copytree(SOURCE.parent / "QueryLinks", self.folder, ignore=shutil.ignore_patterns(".duck"))
+
+    def ask(self, *args):
+        result = duckq("--json", *args, folder=self.folder)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        return json.loads(result.stdout)
+
+    def uses(self, *args):
+        """(file, line, column, how) of each certain use, and (file, line, reason) of the others."""
+        all = self.ask(*args)
+        return ([(u["file"], u["line"], u["column"], " ".join(u["uses"])) for u in all if u["certain"]],
+                [(u["file"], u["line"], u["reason"]) for u in all if not u["certain"]])
+
+    def edit(self, file, old, new):
+        path = self.folder / file
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    def test_field(self):
+        self.assertEqual(self.uses("uses", "Unit.Health"), ([
+            (UNIT, 16, 9, "read write"), (UNIT, 25, 12, "read"), (UNIT, 28, 12, "write"), (UNIT, 39, 14, "write"),
+            (BOSS, 9, 9, "write"), (BOSS, 15, 19, "read"), (BOSS, 22, 25, "read"), (MAIN, 25, 23, "read"), (MAIN, 47, 16, "read")], []))
+        self.assertEqual(self.uses("uses", "Unit.Health", "as", "write", "in", "Game")[0], [(BOSS, 9, 9, "write")])
+        self.assertEqual(self.uses("uses", "Unit.Health", "as", "write,", "read", "not", "in", "Core")[0][0], (BOSS, 9, 9, "write"))
+
+    def test_container(self):
+        self.assertEqual(self.uses("uses", "Unit")[0], [
+            (UNIT, 11, 5, "type field"), (UNIT, 36, 5, "type result"), (UNIT, 38, 9, "type local"), (BOSS, 3, 8, "parent"),
+            (BOSS, 14, 14, "reference"), (MAIN, 21, 6, "type parameter")])
+        self.assertEqual(self.uses("uses", "Registry")[0], [
+            (UNIT, 40, 9, "path"), (BOSS, 1, 7, "using"), (MAIN, 37, 14, "path"), (MAIN, 37, 28, "path"), (MAIN, 42, 28, "path")])
+
+    def test_others(self):
+        for name, expected in {
+            "Tier.High": [(MAIN, 42, 21, "read")],
+            "Registry.Most": [(MAIN, 37, 37, "read")],
+            "Unit.Alive": [(MAIN, 31, 13, "read"), (MAIN, 32, 14, "write")],
+            "Twice": [(MAIN, 8, 21, "call")],
+            "Double()": [(MAIN, 41, 17, "value")],
+            "Scale": [(MAIN, 26, 5, "call")],
+        }.items():
+            self.assertEqual(self.uses("uses", name), (expected, []), name)
+
+    def test_local_by_place(self):
+        """`health` is four different ones; a use and the declaration name the same."""
+        expected = [(MAIN, 26, 11, "reference"), (MAIN, 28, 21, "read"), (MAIN, 32, 22, "read")]
+        for place in ("25:9", "26:11", "32:24"):
+            self.assertEqual(self.uses("uses", "Main.dk:" + place), (expected, []), place)
+        result = duckq("uses", "Main.dk:26", folder=self.folder)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Scale at 5, health at 11", result.stderr)
+        result = duckq("uses", "health", folder=self.folder)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("4 locals", result.stderr)
+
+    def test_calls_that_may_reach_an_override(self):
+        certain, maybe = self.uses("callers", "Unit.Update()")
+        self.assertEqual(certain, [(BOSS, 14, 19, "call"), (MAIN, 23, 10, "call")])
+        self.assertEqual(maybe, [(MAIN, 24, "a call of any method named Update")])
+        # this.Unit.Update() never runs the override.
+        self.assertEqual(self.uses("callers", "Boss.Update()"), ([], [
+            (MAIN, 23, "a call of Unit.Update, which it overrides"), (MAIN, 24, "a call of any method named Update")]))
+        self.assertEqual(self.uses("callers", "Boss.Update()", "--exact"), ([], []))
+
+    def test_callers_and_calls(self):
+        text = duckq("callers", "Boss()", folder=self.folder).stdout
+        self.assertEqual(text, "Game/Boss.dk:7: constructor Boss.Boss(int health)\n"
+                               "  Game/Boss.dk:19: test Boss.StartsWithItsHealth  at 21 (19-23)\n"
+                               "  Game/Main.dk:35: function Main  at 38 (35-52)\n")
+        calls = self.ask("calls", "Tick()")
+        self.assertEqual([(c["name"], c["at"], c["certain"]) for c in calls], [
+            ("..Update", [24], True), ("Scale", [26], True), ("Unit.Alive", [31, 32], True), ("Unit.Update", [23], True), ("Boss.Update", [23], False)])
+        # A caller stands for all of its code in a pipe.
+        piped = duckq("Print(_)", "in", "-", folder=self.folder, piped=text).stdout
+        self.assertEqual(len(piped.splitlines()), 4, piped)
+
+    def test_what_and_members(self):
+        what, = self.ask("what", "Boss.Update")
+        self.assertEqual((what["overrides"], what["uses"], what["maybe"], what["module"]), ("Unit.Update", {}, 2, "game"))
+        self.assertEqual(self.ask("what", "Unit.Hurt")[0]["comment"], "// Takes health away.")
+        members = self.ask("members", "Boss")
+        self.assertEqual([m["name"] for m in members if not m["inherited"]], ["Boss.Phases", "Boss.Boss", "Boss.Update", "Boss.StartsWithItsHealth"])
+        self.assertEqual([m["name"] for m in members if m["inherited"]],
+                         ["Unit.Health", "Unit.Rank", "Unit.Target", "Unit.Hurt", "Unit.Update", "Unit.Alive"])
+        self.assertEqual([m["name"] for m in members if m.get("overridden")], ["Unit.Update"])
+        self.assertEqual([(m["name"], m["type"]) for m in self.ask("members", "Tier")], [("Tier.Low", "0"), ("Tier.High", "10")])
+
+    def test_only_some_builds(self):
+        hurt = {u["line"]: u.get("onlyIn") for u in self.ask("uses", "Hurt()")}
+        self.assertEqual(hurt, {21: None, 50: "Cheats.dkp"})
+        self.edit("Cheats.dkp", "CHEATS = true", "CHEATS = false")
+        self.assertEqual(self.uses("uses", "Hurt()"), ([(UNIT, 21, 9, "call")], [(MAIN, 50, "not compiled here")]))
+
+    def test_function_with_errors(self):
+        """What comes before the error is known; the rest is found by name."""
+        self.edit(MAIN, "    Print(next.Health)", "    nothing.Here()\n    Print(next.Health)")
+        certain, maybe = self.uses("uses", "Unit.Health")
+        self.assertIn((MAIN, 25, 23, "read"), certain)  # Another function of the file.
+        self.assertEqual(maybe, [(MAIN, 48, "in a function with errors")])
+        result = duckq("uses", "Unit.Health", folder=self.folder)
+        self.assertIn("maybe, in a function with errors:\n  Game/Main.dk:48:16: Print(next.Health)", result.stdout)
+        self.assertIn("1 function has errors", result.stderr)
+        self.assertEqual(duckq("check", folder=self.folder).returncode, 1)
+
+    def test_broken_files(self):
+        self.edit(MAIN, "    Scale(health)", "    Scale( {")  # It crashed the parser once.
+        certain, maybe = self.uses("uses", "Unit.Health")
+        self.assertEqual([c[0] for c in certain], [UNIT] * 4)
+        self.assertEqual(set(m[:2] for m in maybe), {(BOSS, 9), (BOSS, 15), (BOSS, 22), (MAIN, 25), (MAIN, 47)})
+        self.assertIn((MAIN, 25, "the file does not parse"), maybe)
+
+    def test_broken_declarations(self):
+        self.edit(UNIT, "    Tier Rank = Tier.Low", "    Tear Rank = Tier.Low")
+        certain, maybe = self.uses("uses", "Health")
+        self.assertEqual(certain, [])
+        self.assertEqual(len(maybe), 10)  # Its declaration too.
+        self.assertIn("found by name only", duckq("uses", "Health", folder=self.folder).stderr.lower())
+
+    def test_unknown_names(self):
+        result = duckq("uses", "Nobody", folder=self.folder)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("Nobody is not declared", result.stderr)
+        self.assertIn("there is Unit.Hurt", duckq("calls", "Thing.Hurt()", folder=self.folder).stderr)
+        for wrong, message in ((("uses", "Unit", "as", "bar"), "read, write"), (("callers", "Tier"), "has no callers"),
+                               (("uses", "Spawn(1)"), "takes a name"), (("callers", "Unit", "as", "read"), "goes with `uses`")):
+            result = duckq(*wrong, folder=self.folder)
+            self.assertEqual(result.returncode, 2, wrong)
+            self.assertIn(message, result.stderr)
+        # A word alone is still a name to look for.
+        self.assertIn("nothing matches uses", duckq("uses", folder=self.folder).stderr)
+
+    def test_edits_are_seen(self):
+        self.assertEqual(len(self.uses("uses", "Registry.Count")[0]), 2)
+        self.edit(BOSS, "        Phases += Health", "        Phases += Registry.Count")
+        self.assertEqual([u[0] for u in self.uses("uses", "Registry.Count")[0]], [UNIT, BOSS, MAIN])
+        # A file added moves the others' places in the plan.
+        (self.folder / "Core/Added.dk").write_text("Added()\n{\n    Registry.Count = 1\n}\n", encoding="utf-8")
+        self.assertEqual([u[0] for u in self.uses("uses", "Registry.Count")[0]], ["Core/Added.dk", UNIT, BOSS, MAIN])
+
+    def test_rechecks_match_a_full_check(self):
+        """Only edited files are read again, so after each edit everything is
+        compared with a check that keeps nothing."""
+        def same(step):
+            for question in (("check",), ("uses", "*"), ("callers", "*()")):
+                kept, full = duckq("--json", *question, folder=self.folder), duckq("--no-cache", "--json", *question, folder=self.folder)
+                self.assertEqual(kept.stdout, full.stdout, (step, question))
+        same("start")
+        for step in (
+            (MAIN, "    Print(next.Health)", "    Print(next.Health + 1)"),
+            (MAIN, "    Print(next.Health + 1)", "\n    Print(next.Helth)"),             # An error, and lines moved.
+            (BOSS, "        Phases += Health", "        Phases += Registry.Count"),    # Another file; the error stays.
+            (MAIN, "\n    Print(next.Helth)", "    Print(next.Health)"),
+            (UNIT, "        Hurt(1)", "        Hurt(2)"),
+            (UNIT, "// Takes health away.", "// Takes health away.\n    //"),          # Declarations move.
+            (UNIT, "    Hurt(int amount)", "    Hurt(long amount)"),                   # One changes.
+            (UNIT, "    Hurt(long amount)", "    Hurt(int amount)"),
+            (MAIN, "macro Twice(int n)\n{\n    n * 2", "macro Twice(int n)\n{\n    n * Double(2)"),
+            (UNIT, "    Tier Rank = Tier.Low", "    Tear Rank = Tier.Low"),            # A declaration breaks,
+            (UNIT, "    Tear Rank = Tier.Low", "    Tier Rank = Tier.High"),           # and works again.
+        ):
+            self.edit(*step)
+            same(step)
+
+    def test_tasks_need_the_whole_module(self):
+        """Whether a task may use a static depends on functions in other files."""
+        (self.folder / "Game/Work.dk").write_text("Work\n#{\n    int [] Jobs\n    int Done = 0\n}\n\nServe()\n{\n"
+                                                  "    worker : P{ Work.Done += 1 }\n    worker.Join()\n}\n", encoding="utf-8")
+        self.assertEqual(self.ask("check"), [])
+        self.edit(BOSS, "        Phases += Health", "        Work.Done = Work.Done + Health")
+        self.assertEqual({e["file"] for e in self.ask("check")}, {"Game/Work.dk"})
+        self.edit(BOSS, "        Work.Done = Work.Done + Health", "        Phases += Health")
+        self.assertEqual(self.ask("check"), [])
+
+    def test_check(self):
+        self.assertEqual(duckq("check", folder=self.folder).returncode, 0)
+        self.edit(BOSS, "        Health = health", "        Health = helth")
+        self.edit(MAIN, "    boss.Hurt(99)", "    boss.Hurt(99, 1)")
+        errors = self.ask("check")
+        self.assertEqual([(e["file"], e["line"], len(e["builds"])) for e in errors], [(BOSS, 9, 2), (MAIN, 50, 1)])
+        self.assertEqual([e["line"] for e in self.ask("check", "in", "Boss.dk")], [9])
+
+    def test_file_that_fails_to_lex(self):
+        self.edit("Links.dkp", "CHEATS = false", "")  # #if CHEATS is an error then; it crashed once.
+        self.assertIn("'CHEATS' is not defined here", duckq("check", folder=self.folder).stdout)
+
+
+class LinksWithoutIndex(Links):
+    def setUp(self):
+        super().setUp()
+        MODE.append("--no-cache")
+        self.addCleanup(MODE.remove, "--no-cache")
+
+
+class LinksWithServer(Links):
+    def setUp(self):
+        super().setUp()
+        server = Server(self.folder)
+        server.__enter__()
+        self.addCleanup(server.__exit__, None, None, None)
+
+
+class KeptLinks(unittest.TestCase):
+    def test_kept_between_runs(self):
+        folder = Path(tempfile.mkdtemp(dir=TEMP.name)).resolve() / "links"
+        shutil.copytree(SOURCE.parent / "QueryLinks", folder, ignore=shutil.ignore_patterns(".duck"))
+
+        def builds(*args):
+            result = duckq("--json", *args, folder=folder, timings=True)
+            return int(re.search(r"check (\d+) module builds", result.stderr)[1]), result.stdout
+        made, expected = builds("uses", "Unit.Health")
+        self.assertEqual(made, 4)
+        self.assertEqual(builds("uses", "Unit.Health"), (0, expected))
+        # An edit inside a body is no news to the modules that use this one.
+        unit = folder / UNIT
+        text = unit.read_text(encoding="utf-8")
+        unit.write_text(text.replace("Hurt(1)", "Hurt(11)"), encoding="utf-8")
+        self.assertEqual(builds("uses", "Unit.Health"), (2, expected))
+        # Nor are other line numbers, but places are the new ones.
+        unit.write_text("// One more line.\n" + text, encoding="utf-8")
+        made, moved = builds("uses", "Unit.Health")
+        self.assertEqual(made, 2)
+        self.assertEqual({u["of"]["line"] for u in json.loads(moved)}, {10})
+        self.assertEqual(builds("uses", "Unit.dk:10"), (0, moved))
+        self.assertEqual(json.loads(builds("uses", "Unit.dk:37:11")[1])[0]["file"], MAIN)
+        unit.write_text(text.replace("Hurt(int amount)", "Hurt(int by)").replace("-= amount", "-= by"), encoding="utf-8")
+        self.assertEqual(builds("uses", "Unit.Health")[0], 4)
+        for path in (folder / ".duck/index").glob("*.dkqc"):
+            whole = path.read_bytes()
+            for damaged in (b"", whole[:40], whole[:-5], whole[:200] + bytes(b ^ 255 for b in whole[200:208]) + whole[208:]):
+                path.write_bytes(damaged)
+                self.assertEqual(builds("uses", "Unit.Health")[1], duckq("--no-cache", "--json", "uses", "Unit.Health", folder=folder).stdout)
+
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0], *rest])
