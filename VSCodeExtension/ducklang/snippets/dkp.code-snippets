@@ -57,6 +57,17 @@
             "$0"
         ]
     },
+    "Browser settings": {
+        "prefix": "web",
+        "description": "What a wasm64 program asks of the page",
+        "body": [
+            "[web]",
+            "jspi = ${1:true}",
+            "memory = \"${2:128MB}\"",
+            "memory_growth = ${3:true}",
+            "$0"
+        ]
+    },
     "Toolchain overrides": {
         "prefix": "toolchain",
         "description": "Override the compiler and clang executables",

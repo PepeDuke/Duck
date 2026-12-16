@@ -16,6 +16,7 @@ addToLibrary({
   $DuckHttp__postset: 'DuckHttp.requests = new Map(); DuckHttp.lasting = new Map();',
   $DuckHttp: {
     next: 1,
+    warned: false,
     // Error values: HttpError in Http.dk.
     None: 0, BadUrl: 1, Connect: 2, Tls: 3, Timeout: 4, TooLarge: 5, Canceled: 6, Unavailable: 7, Other: 8,
 
@@ -230,7 +231,12 @@ addToLibrary({
   // Without JSPI or Asyncify nothing can block the page: poll Done instead.
   duck_http_wait: (handle, milliseconds) => {
     const r = DuckHttp.get(handle);
-    return !r || r.state === 3 ? 1 : 0;
+    if (!r || r.state === 3) return 1;
+    if (milliseconds && !DuckHttp.warned) {
+      DuckHttp.warned = true;
+      console.warn('Duck: Http Wait and WaitFor return at once without JSPI. Set jspi = true in the project\'s [web] table, or poll Done.');
+    }
+    return 0;
   },
 #endif
 

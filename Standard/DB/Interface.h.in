@@ -1,2 +1,0 @@
-inline constexpr char dbInterface[] = @NET_INTERFACE@;
-inline constexpr char dbRuntimeHash[] = "@NET_HASH@";

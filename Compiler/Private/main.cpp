@@ -2,11 +2,8 @@
 #include "../../Tools/Query/Store.h"
 #include "Pipeline.h"
 #include "Timing.h"
-#include "WebHttpInterface.h"
-#include "WebJsonInterface.h"
-#include "WebInterface.h"
-#if defined(DUCK_NET_LIBRARY) || defined(DUCK_CRYPTO_LIBRARY) || defined(DUCK_DB_LIBRARY) || defined(DUCK_HTTP_LIBRARY) || \
-    defined(DUCK_JSON_LIBRARY)
+#include "Libraries.h"
+#include "StandardInterfaces.h"
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -15,23 +12,8 @@
 #include <climits>
 #include <unistd.h>
 #endif
-#endif
-#ifdef DUCK_NET_LIBRARY
-#include "NetInterface.h"
-#endif
-#ifdef DUCK_CRYPTO_LIBRARY
-#include "CryptoInterface.h"
-#endif
-#ifdef DUCK_DB_LIBRARY
-#include "DBInterface.h"
-#endif
-#ifdef DUCK_HTTP_LIBRARY
-#include "HttpInterface.h"
-#endif
-#ifdef DUCK_JSON_LIBRARY
-#include "JsonInterface.h"
-#endif
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -43,6 +25,7 @@
 namespace {
 
 namespace fs = std::filesystem;
+namespace standard = duck::standard;
 
 struct Options {
   duck::Target target = duck::HostTarget;
@@ -56,17 +39,9 @@ struct Options {
   // This module's --define arguments, sorted and one per line: the facts above
   // only hold for sources preprocessed with the same ones.
   std::string defineText;
-  // The Net runtime library to link: the target's libduck_net.a or
-  // duck_net.lib. Empty means the one beside duckc, built for its own system.
-  std::string netRuntime;
-  // The same for the Crypto runtime: libduck_crypto.a or duck_crypto.lib.
-  std::string cryptoRuntime;
-  // And for the DB runtime: libduck_db.a or duck_db.lib.
-  std::string dbRuntime;
-  // And for the Http runtime: libduck_http.a or duck_http.lib.
-  std::string httpRuntime;
-  // And for the Json runtime: libduck_json.a or duck_json.lib.
-  std::string jsonRuntime;
+  // The standard libraries to link, by Library: the target's libduck_KEY.a or
+  // duck_KEY.lib. Empty means the one beside duckc, built for its own system.
+  std::array<std::string, standard::LibraryCount> runtimes;
 };
 
 const size_t maxReportedErrors = 20;
@@ -185,19 +160,26 @@ void printErrors(const std::vector<duck::CompileError> &errors, const duck::Sour
               << '\n';
 }
 
+std::string libraryKeys() {
+  std::string keys;
+
+  for (const auto &info : standard::libraries) keys += (keys.empty() ? "" : ", ") + std::string(info.key);
+
+  return keys;
+}
+
 void printHelp() {
-  std::cout << "Usage: duckc [--target native|windows|linux|wasm64] [--net-runtime LIBRARY] [--crypto-runtime LIBRARY]\n"
-               "             [--db-runtime LIBRARY] [--http-runtime LIBRARY]\n"
-               "             [--json-runtime LIBRARY] [--library | --test] [--sequential] [--release] [--dependency file.dk]\n"
+  std::cout << "Usage: duckc [--target native|windows|linux|wasm64] [--runtime LIBRARY=PATH ...]\n"
+               "             [--library | --test] [--sequential] [--release] [--dependency file.dk]\n"
                " [--import module.dki] [--interface module.dki [--interface-key KEY]]\n"
                " [--query-facts module.dkqi]\n"
                "             [--define NAME=VALUE ...] [--dependency-project] [--dependency-define NAME=VALUE ...]\n"
                "             <source.dk> [more.dk ...] -o <output.ll>\n"
                "Emits LLVM IR; compile and link with clang output.ll -o program\n"
                "(on Linux add -fuse-ld=lld). native, the default, is the system duckc runs on.\n"
-               "--net-runtime names the Net library to link for another target (duck build passes it),\n"
-               "--crypto-runtime the Crypto library, --db-runtime the DB library,\n"
-               "--http-runtime the Http library and --json-runtime the Json library.\n"
+               "--runtime names the file of a standard library to link for another target, as in\n"
+               "--runtime json=libduck_json.a; duck build passes them. LIBRARY is one of:\n"
+            << libraryKeys() << ".\n"
                "--import reads a dependency from its interface file instead of its sources.\n"
                "--interface also writes this module's interface file, recording KEY in it.\n"
                "--query-facts also writes an index of this module's sources for duckq.\n"
@@ -254,15 +236,16 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
       continue;
     }
 
-    if (path == "--net-runtime" || path == "--crypto-runtime" || path == "--db-runtime" || path == "--http-runtime" ||
-        path == "--json-runtime") {
-      if (++i >= argc - 2) throw std::runtime_error(path + " requires a library path");
-      (path == "--net-runtime"      ? options.netRuntime
-       : path == "--crypto-runtime" ? options.cryptoRuntime
-       : path == "--db-runtime"     ? options.dbRuntime
-       : path == "--http-runtime"   ? options.httpRuntime
-                                    : options.jsonRuntime) =
-          fs::absolute(fs::u8path(argv[i])).generic_u8string();
+    if (path == "--runtime") {
+      const std::string value = ++i < argc - 2 ? argv[i] : "";
+      const auto equals = value.find('=');
+      const auto library = std::find_if(standard::libraries.begin(), standard::libraries.end(),
+                                        [&](const auto &info) { return value.substr(0, equals) == info.key; });
+
+      if (equals == std::string::npos || equals + 1 == value.size() || library == standard::libraries.end())
+        throw std::runtime_error("--runtime requires LIBRARY=PATH, where LIBRARY is one of: " + libraryKeys());
+
+      options.runtimes[static_cast<size_t>(library->id)] = fs::absolute(fs::u8path(value.substr(equals + 1))).generic_u8string();
       continue;
     }
 
@@ -329,11 +312,33 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
 
 void writeOutput(const fs::path &outputPath, const std::string &ir);
 
-#if defined(DUCK_NET_LIBRARY) || defined(DUCK_CRYPTO_LIBRARY) || defined(DUCK_DB_LIBRARY) || defined(DUCK_HTTP_LIBRARY) || defined(DUCK_JSON_LIBRARY)
-// A standard runtime library to link, and the text that identifies it in the
-// module so that a rebuilt runtime changes the module's output. given is the
-// --net-runtime or --crypto-runtime path; without one it is duckc's own,
-// beside the executable.
+// The libraries whose types the program names. A container of its own with the
+// same name ("#{Crypto" when it has only a static block) is not the standard one.
+standard::LibrarySet usedLibraries(const duck::Inputs &inputs, duck::Target target) {
+  std::array<standard::LibrarySet, static_cast<size_t>(duck::Tok::Count)> named{};
+
+  for (const auto &info : standard::libraries)
+    for (const auto type : target == duck::Target::Wasm64 ? info.webTypes : info.types) {
+      if (type == duck::Tok::Literal) break;
+
+      const auto &name = duck::TokenText(type).str();
+
+      if (!inputs.containerNames.count(name) && !inputs.containerNames.count("#{" + name))
+        named[static_cast<size_t>(type)] |= standard::bit(info.id);
+    }
+
+  standard::LibrarySet used = 0;
+
+  for (const auto &source : inputs.sources)
+    for (const auto &token : source.tokens)
+      if (!token.string) used |= named[static_cast<size_t>(token.text.kind())];
+
+  return used;
+}
+
+// A standard library to link, and the text that identifies it in the module so
+// that a rebuilt library changes the module's output. given is the --runtime
+// path; without one it is duckc's own, beside the executable.
 std::pair<std::string, std::string> runtimeLibrary(const std::string &what, const std::string &given, const char *besideDuckc,
                                                    const char *builtHash) {
   if (!given.empty()) {
@@ -353,7 +358,66 @@ std::pair<std::string, std::string> runtimeLibrary(const std::string &what, cons
 #endif
   return {(fs::path(executable).parent_path() / besideDuckc).generic_u8string(), builtHash};
 }
-#endif
+
+// Declares the used libraries to the program, or says why it cannot have one.
+void addLibraries(duck::Inputs &inputs, standard::LibrarySet used, const Options &options) {
+  const bool web = options.target == duck::Target::Wasm64;
+
+  for (const auto &info : standard::libraries) {
+    if (!(used & standard::bit(info.id))) continue;
+
+    const auto &embedded = standard::embedded[static_cast<size_t>(info.id)];
+    const std::string name = info.name;
+
+    if (web && info.webRefusal) throw std::runtime_error(name + " is not available for wasm64: " + info.webRefusal);
+
+    // Another system's programs link that system's build of the library.
+    if (!web && options.target != duck::HostTarget && options.runtimes[static_cast<size_t>(info.id)].empty())
+      throw std::runtime_error(name + " for the " + (options.target == duck::Target::Linux ? "linux" : "windows") +
+                               " target needs --runtime " + info.key + "=PATH: that system's " + name +
+                               " library (duck build finds it beside duckc)");
+
+    const char *text = web ? embedded.web : embedded.native;
+
+    if (!text) throw std::runtime_error("this duckc was built without the " + name + " library");
+
+    duck::addInterface(inputs, text, "<standard " + name + ">");
+  }
+}
+
+// Names the used libraries in the module, where its link finds them.
+void linkLibraries(std::string &ir, standard::LibrarySet used, const Options &options) {
+  if (options.target == duck::Target::Wasm64) {
+    if (!used) return;
+
+    std::ostringstream mark;
+    mark << standard::webMark << std::hex << used << '\n';
+    ir.insert(0, mark.str());
+    return;
+  }
+
+  const bool windows = options.target == duck::Target::Windows;
+
+  for (const auto &info : standard::libraries) {
+    if (!(used & standard::bit(info.id))) continue;
+
+    const auto &embedded = standard::embedded[static_cast<size_t>(info.id)];
+    const auto [library, hash] = runtimeLibrary(info.name, options.runtimes[static_cast<size_t>(info.id)], embedded.file, embedded.hash);
+    ir += std::string("\n; Duck ") + info.name + " runtime " + hash + "\n";
+
+    // COFF carries these dependencies through separately compiled Duck
+    // modules; ELF carries them as dependent libraries, which lld reads.
+    if (windows) duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
+    else duck::addDependentLibrary(ir, library);
+
+    for (const char *system : windows ? info.windowsLibraries : info.linuxLibraries) {
+      if (!system) break;
+
+      if (windows) duck::addLinkerOption(ir, std::string("/DEFAULTLIB:") + system);
+      else duck::addDependentLibrary(ir, system);
+    }
+  }
+}
 
 // What duckq keeps about this module's sources, gathered from the lexing and
 // parsing done here anyway, so a query after a build has nothing to parse.
@@ -422,126 +486,8 @@ std::string compileInputs(duck::Frontend &loader, const Options &options, QueryF
   std::vector<duck::Program> units, importedUnits;
   std::vector<std::vector<duck::Token>> interface;
 
-  const bool webNet = options.target == duck::Target::Wasm64 && std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      return !t.string && (t.text == duck::Tok::Net || t.text == duck::Tok::NetReceiveEvent || t.text == duck::Tok::WebTransportSession ||
-                           t.text == duck::Tok::WebTransportStream) && !inputs.containerNames.count(t.text);
-    });
-  });
-  if (webNet) duck::addInterface(inputs, webInterface, "<standard WebTransport>");
-  // The Net runtime is a native library built with duckc, so only duckc's own
-  // system can link it.
-  const bool usesNet = options.target != duck::Target::Wasm64 && std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      return !t.string && (t.text == duck::Tok::Net || t.text == duck::Tok::TcpListener || t.text == duck::Tok::TcpConnection ||
-                           t.text == duck::Tok::UdpSocket || t.text == duck::Tok::UdpEndpoint || t.text == duck::Tok::NetReceiveSettings ||
-                           t.text == duck::Tok::NetReceiveEvent || t.text == duck::Tok::NetIncoming) &&
-             !inputs.containerNames.count(t.text);
-    });
-  });
-  // Another system's programs link that system's build of the runtime.
-  if (usesNet && options.target != duck::HostTarget && options.netRuntime.empty())
-    throw std::runtime_error(std::string("Net for the ") + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                             " target needs --net-runtime: that system's Net library (duck build finds it beside duckc)");
-#ifdef DUCK_NET_LIBRARY
-  const bool needsNet = usesNet;
-  if (needsNet) duck::addInterface(inputs, netInterface, "<standard Net>");
-#endif
-  // Crypto is a native runtime too, built the same way.
-  const bool usesCrypto = std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      // A program's own Crypto ("#{Crypto" when it has only a static block) is not the standard one.
-      if (t.string) return false;
-      const char *name = t.text == duck::Tok::Crypto ? "Crypto" : t.text == duck::Tok::CryptoHash ? "CryptoHash" : nullptr;
-      return name && !inputs.containerNames.count(name) && !inputs.containerNames.count(std::string("#{") + name);
-    });
-  });
-  if (usesCrypto && options.target == duck::Target::Wasm64)
-    throw std::runtime_error("Crypto is not available for wasm64 yet: it needs the native Windows or Linux target");
-  if (usesCrypto && options.target != duck::HostTarget && options.cryptoRuntime.empty())
-    throw std::runtime_error(std::string("Crypto for the ") + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                             " target needs --crypto-runtime: that system's Crypto library (duck build finds it beside duckc)");
-#ifdef DUCK_CRYPTO_LIBRARY
-  const bool needsCrypto = usesCrypto;
-  if (needsCrypto) duck::addInterface(inputs, cryptoInterface, "<standard Crypto>");
-#else
-  if (usesCrypto) throw std::runtime_error("this duckc was built without the Crypto runtime");
-#endif
-  // DB too: SQLite is built into it, and libpq is loaded when a program connects to Postgres.
-  const bool usesDB = std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      if (t.string) return false;
-      const char *name = t.text == duck::Tok::DB             ? "DB"
-                         : t.text == duck::Tok::DbConnection ? "DbConnection"
-                         : t.text == duck::Tok::DbRows       ? "DbRows"
-                         : t.text == duck::Tok::DbStatement  ? "DbStatement"
-                         : t.text == duck::Tok::DbError      ? "DbError"
-                                                             : nullptr;
-      return name && !inputs.containerNames.count(name) && !inputs.containerNames.count(std::string("#{") + name);
-    });
-  });
-  if (usesDB && options.target == duck::Target::Wasm64)
-    throw std::runtime_error("DB is not available for wasm64: a browser reaches a database through its server");
-  if (usesDB && options.target != duck::HostTarget && options.dbRuntime.empty())
-    throw std::runtime_error(std::string("DB for the ") + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                             " target needs --db-runtime: that system's DB library (duck build finds it beside duckc)");
-#ifdef DUCK_DB_LIBRARY
-  const bool needsDB = usesDB;
-  if (needsDB) duck::addInterface(inputs, dbInterface, "<standard DB>");
-#else
-  if (usesDB) throw std::runtime_error("this duckc was built without the DB runtime");
-#endif
-  // Http: WinHTTP on Windows; libcurl, loaded when the first request runs, on Linux.
-  const bool usesHttp = std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      if (t.string) return false;
-      const char *name = t.text == duck::Tok::Http          ? "Http"
-                         : t.text == duck::Tok::HttpRequest ? "HttpRequest"
-                         : t.text == duck::Tok::HttpError   ? "HttpError"
-                         : t.text == duck::Tok::HttpServer  ? "HttpServer"
-                         : t.text == duck::Tok::HttpServerRequest ? "HttpServerRequest"
-                                                            : nullptr;
-      return name && !inputs.containerNames.count(name) && !inputs.containerNames.count(std::string("#{") + name);
-    });
-  });
-  // In a browser Http runs over fetch: Http.dk built for wasm64, and
-  // HttpFetch.js linked by duck build.
-  const bool webHttp = usesHttp && options.target == duck::Target::Wasm64;
-  if (webHttp) duck::addInterface(inputs, webHttpInterface, "<standard Http>");
-  if (usesHttp && !webHttp && options.target != duck::HostTarget && options.httpRuntime.empty())
-    throw std::runtime_error(std::string("Http for the ") + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                             " target needs --http-runtime: that system's Http library (duck build finds it beside duckc)");
-#ifdef DUCK_HTTP_LIBRARY
-  const bool needsHttp = usesHttp && !webHttp;
-  if (needsHttp) duck::addInterface(inputs, httpInterface, "<standard Http>");
-#else
-  if (usesHttp && !webHttp) throw std::runtime_error("this duckc was built without the Http runtime");
-#endif
-  // Json: its parser and writer, which need only the C library.
-  const bool usesJson = std::any_of(inputs.sources.begin(), inputs.sources.end(), [&](const duck::SourceFile &file) {
-    return std::any_of(file.tokens.begin(), file.tokens.end(), [&](const duck::Token &t) {
-      if (t.string) return false;
-      const char *name = t.text == duck::Tok::Json           ? "Json"
-                         : t.text == duck::Tok::JsonValue    ? "JsonValue"
-                         : t.text == duck::Tok::JsonDocument ? "JsonDocument"
-                         : t.text == duck::Tok::JsonWriter   ? "JsonWriter"
-                         : t.text == duck::Tok::JsonKind     ? "JsonKind"
-                                                             : nullptr;
-      return name && !inputs.containerNames.count(name) && !inputs.containerNames.count(std::string("#{") + name);
-    });
-  });
-  // In a browser duck build compiles Json's C side with emcc when it links.
-  const bool webJson = usesJson && options.target == duck::Target::Wasm64;
-  if (webJson) duck::addInterface(inputs, webJsonInterface, "<standard Json>");
-  if (usesJson && !webJson && options.target != duck::HostTarget && options.jsonRuntime.empty())
-    throw std::runtime_error(std::string("Json for the ") + (options.target == duck::Target::Linux ? "linux" : "windows") +
-                             " target needs --json-runtime: that system's Json library (duck build finds it beside duckc)");
-#ifdef DUCK_JSON_LIBRARY
-  const bool needsJson = usesJson && !webJson;
-  if (needsJson) duck::addInterface(inputs, jsonInterface, "<standard Json>");
-#else
-  if (usesJson && !webJson) throw std::runtime_error("this duckc was built without the Json runtime");
-#endif
+  const auto used = usedLibraries(inputs, options.target);
+  addLibraries(inputs, used, options);
   auto parsed = loader.parseAll(!options.interface.empty());
 
   if (queryFacts) queryFacts->parsed(inputs, parsed);
@@ -572,82 +518,7 @@ std::string compileInputs(duck::Frontend &loader, const Options &options, QueryF
   auto ir = duck::compileModule(program, imports, options.entry && !options.test, options.parallel, options.test, options.target);
   duck::phase("release module state");
 
-#ifdef DUCK_NET_LIBRARY
-  if (needsNet) {
-    const auto [library, hash] = runtimeLibrary("Net", options.netRuntime, DUCK_NET_LIBRARY, netRuntimeHash);
-    ir += "\n; Duck Net runtime " + hash + "\n";
-    if (options.target == duck::Target::Windows) {
-      // COFF carries these dependencies through separately compiled Duck modules.
-      duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Ws2_32.lib");
-    } else {
-      // ELF carries them as dependent libraries, which lld reads.
-      duck::addDependentLibrary(ir, library);
-      duck::addDependentLibrary(ir, "pthread");
-    }
-  }
-#endif
-#ifdef DUCK_CRYPTO_LIBRARY
-  if (needsCrypto) {
-    const auto [library, hash] = runtimeLibrary("Crypto", options.cryptoRuntime, DUCK_CRYPTO_LIBRARY, cryptoRuntimeHash);
-    ir += "\n; Duck Crypto runtime " + hash + "\n";
-    if (options.target == duck::Target::Windows) {
-      duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Bcrypt.lib"); // BCryptGenRandom
-    } else {
-      duck::addDependentLibrary(ir, library);
-    }
-  }
-#endif
-#ifdef DUCK_DB_LIBRARY
-  if (needsDB) {
-    const auto [library, hash] = runtimeLibrary("DB", options.dbRuntime, DUCK_DB_LIBRARY, dbRuntimeHash);
-    ir += "\n; Duck DB runtime " + hash + "\n";
-    if (options.target == duck::Target::Windows) {
-      duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-    } else {
-      duck::addDependentLibrary(ir, library);
-      duck::addDependentLibrary(ir, "m");       // SQLite's math functions
-      duck::addDependentLibrary(ir, "dl");      // dlopen for libpq, before glibc 2.34
-      duck::addDependentLibrary(ir, "pthread");
-    }
-  }
-#endif
-#ifdef DUCK_HTTP_LIBRARY
-  if (needsHttp) {
-    const auto [library, hash] = runtimeLibrary("Http", options.httpRuntime, DUCK_HTTP_LIBRARY, httpRuntimeHash);
-    ir += "\n; Duck Http runtime " + hash + "\n";
-    if (options.target == duck::Target::Windows) {
-      duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Winhttp.lib");
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Crypt32.lib"); // checking a Trust file's certificates
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Ws2_32.lib");  // HttpServer's sockets
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Secur32.lib"); // and its TLS: SChannel
-      duck::addLinkerOption(ir, "/DEFAULTLIB:Ncrypt.lib");
-    } else {
-      duck::addDependentLibrary(ir, library);
-      duck::addDependentLibrary(ir, "dl");      // dlopen for libcurl, before glibc 2.34
-      duck::addDependentLibrary(ir, "pthread");
-    }
-  }
-#endif
-#ifdef DUCK_JSON_LIBRARY
-  if (needsJson) {
-    const auto [library, hash] = runtimeLibrary("Json", options.jsonRuntime, DUCK_JSON_LIBRARY, jsonRuntimeHash);
-    ir += "\n; Duck Json runtime " + hash + "\n";
-    if (options.target == duck::Target::Windows) {
-      duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-    } else {
-      duck::addDependentLibrary(ir, library);
-      duck::addDependentLibrary(ir, "m");
-      duck::addDependentLibrary(ir, "pthread");
-    }
-  }
-#endif
-  // The first line names the browser libraries duck build links.
-  if (webNet || webHttp || webJson)
-    ir.insert(0, std::string("; Duck web:") + (webNet ? " WebTransport" : "") + (webHttp ? " Http" : "") +
-                     (webJson ? " Json" : "") + "\n");
+  linkLibraries(ir, used, options);
   // Written only once the module compiles, so a dependent never imports one
   // that would not.
   if (!options.interface.empty()) {

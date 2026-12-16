@@ -9,13 +9,22 @@ import argparse
 import hashlib
 import hmac
 import os
+import queue
 import subprocess
 import tempfile
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--compiler", required=True)
 parser.add_argument("--clang", required=True)
+# With these the same checks also run as a wasm64 program, in Node.
+parser.add_argument("--builder")
+parser.add_argument("--emcc")
+parser.add_argument("--node")
+parser.add_argument("--browser")  # and in this headless Chrome or Edge
 args = parser.parse_args()
 
 
@@ -115,6 +124,17 @@ Main()
     Print(Crypto.Random(&r1[0], 32) && Crypto.Random(&r2[0], 32))
     Print(!Crypto.Equal(&r1[0], &r2[0], 32))
     Print(Crypto.Random(null, 0))
+    // More than a browser gives per call (256 bytes): every part is filled.
+    byte [700] many
+    Print(Crypto.Random(&many[0], 700))
+    bool filled = true
+    for i : 0; i < 700; i += 50
+    {
+        bool any = false
+        for j : 0; j < 50; j++ { if many[i + j] != 0 { any = true } }
+        if !any { filled = false }
+    }
+    Print(filled)
     Print(!Crypto.Random(&r1[0], -1) && !Crypto.Random(null, 4))
 
     // X25519, RFC 7748.
@@ -254,11 +274,54 @@ Main()
 
 CHECKS = program.count("    Print(")
 
-with tempfile.TemporaryDirectory(prefix="duck crypto ") as directory:
+
+def browse(browser, folder, script, profile):
+    """What the program prints when a page in a headless browser runs it."""
+    reports = queue.Queue()
+    page = """<meta charset="utf-8"><script>
+const lines = [];
+const report = message => fetch('/result', {method: 'POST', body: String(message)});
+window.onerror = message => report('error: ' + message);
+window.onunhandledrejection = event => report('error: ' + event.reason);
+var Module = {print: line => lines.push(line), printErr: console.error, onExit: () => report(lines.join('\\n'))};
+</script><script src="SCRIPT"></script>""".replace("SCRIPT", script).encode()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *arguments):
+            pass
+
+        def do_GET(self):
+            if self.path != "/":
+                return super().do_GET()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def do_POST(self):
+            reports.put(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self.send_response(204)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(folder))) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with subprocess.Popen([browser, "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
+                                   f"http://127.0.0.1:{server.server_port}/"], stderr=subprocess.DEVNULL) as process:
+                try:
+                    return reports.get(timeout=60)
+                finally:
+                    process.terminate()
+        finally:
+            server.shutdown()
+
+
+with tempfile.TemporaryDirectory(prefix="duck crypto ", ignore_cleanup_errors=True) as directory:
     root = Path(directory)
 
-    def run(*command, success=True):
-        result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=60)
+    def run(*command, success=True, timeout=60):
+        result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=timeout)
         if (result.returncode == 0) != success:
             raise RuntimeError(f"{command}: {result.stdout}{result.stderr}")
         return result
@@ -282,12 +345,33 @@ with tempfile.TemporaryDirectory(prefix="duck crypto ") as directory:
     run(args.compiler, "own.dk", "-o", "own.ll")
     assert "Crypto runtime" not in (root / "own.ll").read_text(encoding="utf-8")
 
-    # No browser build yet, and another system's build needs that system's library.
-    error = run(args.compiler, "--target", "wasm64", "crypto.dk", "-o", "web.ll", success=False).stderr
-    assert "Crypto is not available for wasm64" in error, error
+    # In a browser duck build links the C side, from the IR's first line.
+    run(args.compiler, "--target", "wasm64", "crypto.dk", "-o", "web.ll")
+    assert (root / "web.ll").read_text(encoding="utf-8").splitlines()[0] == "; duck-libraries 2"
+    web_checks = ""
+    if args.builder and args.emcc and args.node:
+        # Json beside it: C and C++ sources in one link.
+        (root / "json.dk").write_text("WithJson\n#{\n    void Reads() { document :: Json.Parse(\"[1]\") }\n}\n",
+                                      encoding="utf-8")
+        (root / "CryptoWeb.dkp").write_text('version = 1\n[project]\nname = "CryptoWeb"\nentry = "app"\n'
+                                            '[modules.app]\nsources = ["crypto.dk", "json.dk"]\n', encoding="utf-8")
+        for profile in ("debug", "release"):
+            run(args.builder, "build", "CryptoWeb.dkp", "--compiler", args.compiler, "--target", "wasm64",
+                "--profile", profile, "--emcc", args.emcc, timeout=600)
+            folder = root / f".duck/build/wasm64/{profile}"
+            outputs = {"Node": run(args.node, str(folder / "CryptoWeb.js")).stdout}
+            if args.browser:
+                outputs["browser"] = browse(args.browser, folder, "CryptoWeb.js", root / f"profile {profile}")
+            for where, output in outputs.items():
+                lines = output.splitlines()
+                failed = [i + 1 for i, line in enumerate(lines) if line != "1"]
+                assert len(lines) == CHECKS and not failed, f"{where} {profile}: checks {failed} of {CHECKS} failed:\n{output}"
+        web_checks = ", also on wasm64 in " + " and ".join(outputs)
+
+    # Another system's build needs that system's library.
     other = "linux" if os.name == "nt" else "windows"
     error = run(args.compiler, "--target", other, "crypto.dk", "-o", "other.ll", success=False).stderr
-    assert "--crypto-runtime" in error, error
+    assert "--runtime crypto=" in error, error
 
-print(f"Crypto: {CHECKS} checks passed (RFC 7748, RFC 8032, XChaCha20-Poly1305, BLAKE2b, SHA-512, HMAC, "
+print(f"Crypto: {CHECKS} checks passed{web_checks} (RFC 7748, RFC 8032, XChaCha20-Poly1305, BLAKE2b, SHA-512, HMAC, "
       "crypto_kx session keys, RFC 5869 HKDF, Argon2id)")

@@ -1,2 +1,0 @@
-inline constexpr char cryptoInterface[] = @NET_INTERFACE@;
-inline constexpr char cryptoRuntimeHash[] = "@NET_HASH@";

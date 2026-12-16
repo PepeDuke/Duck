@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
@@ -308,6 +309,88 @@ public:
         return result;
     }
 };
+// A project's [web] table: what its wasm64 program asks of the page. The
+// settings of referenced projects apply too, where the project has none.
+struct WebSettings {
+    std::optional<uint64_t> memory, maxMemory, stack; // Bytes.
+    std::optional<bool> memoryGrowth, jspi;
+    Strings runtimeMethods; // Emscripten's own JavaScript that the page's scripts call.
+
+    WebSettings() = default;
+    explicit WebSettings(const toml::node* node) {
+        const auto& config = table(node, {"memory", "max_memory", "stack", "memory_growth", "jspi", "runtime_methods"}, "web");
+        memory = size(config.get("memory"), "web.memory");
+        maxMemory = size(config.get("max_memory"), "web.max_memory");
+        stack = size(config.get("stack"), "web.stack");
+        memoryGrowth = truth(config.get("memory_growth"), "web.memory_growth");
+        jspi = truth(config.get("jspi"), "web.jspi");
+        static const std::regex identifier("[A-Za-z_$][A-Za-z0-9_$]*");
+        for (const auto& method : runtimeMethods = strings(config.get("runtime_methods"), "web.runtime_methods"))
+            if (!std::regex_match(method, identifier)) fail("web.runtime_methods: not a JavaScript name: " + method);
+    }
+    // Adds another referenced project's: the larger size, and whatever either needs.
+    void join(const WebSettings& other) {
+        const auto larger = [](auto& mine, const auto& theirs) { if (theirs && (!mine || *theirs > *mine)) mine = theirs; };
+        larger(memory, other.memory);
+        larger(maxMemory, other.maxMemory);
+        larger(stack, other.stack);
+        larger(memoryGrowth, other.memoryGrowth);
+        larger(jspi, other.jspi);
+        joinMethods(other);
+    }
+    // Takes what this project does not set from the ones it references.
+    void inherit(const WebSettings& references) {
+        const auto missing = [](auto& mine, const auto& theirs) { if (!mine) mine = theirs; };
+        missing(memory, references.memory);
+        missing(maxMemory, references.maxMemory);
+        missing(stack, references.stack);
+        missing(memoryGrowth, references.memoryGrowth);
+        missing(jspi, references.jspi);
+        joinMethods(references);
+    }
+    void check() const {
+        if (maxMemory && !memoryGrowth.value_or(false)) fail("web.max_memory needs web.memory_growth = true");
+        if (memory && maxMemory && *memory > *maxMemory) fail("web.memory is larger than web.max_memory");
+        if (memory && stack && *stack >= *memory) fail("web.stack must be smaller than web.memory, which holds it");
+    }
+    // As emcc link options.
+    Strings arguments() const {
+        Strings result;
+        const auto add = [&](const char* option, uint64_t value) { result.push_back(option + std::to_string(value)); };
+        if (memoryGrowth) add("-sALLOW_MEMORY_GROWTH=", *memoryGrowth);
+        if (memory) add("-sINITIAL_MEMORY=", *memory);
+        if (maxMemory) add("-sMAXIMUM_MEMORY=", *maxMemory);
+        if (stack) add("-sSTACK_SIZE=", *stack);
+        if (jspi.value_or(false)) result.push_back("-sJSPI=1"); // emcc takes even =0 as on.
+        if (!runtimeMethods.empty()) {
+            std::string list;
+            for (const auto& method : runtimeMethods) list += (list.empty() ? "" : ",") + method;
+            result.push_back("-sEXPORTED_RUNTIME_METHODS=" + list);
+        }
+        return result;
+    }
+
+private:
+    void joinMethods(const WebSettings& other) {
+        for (const auto& method : other.runtimeMethods)
+            if (std::find(runtimeMethods.begin(), runtimeMethods.end(), method) == runtimeMethods.end()) runtimeMethods.push_back(method);
+    }
+    static std::optional<bool> truth(const toml::node* node, const std::string& location) {
+        if (!node) return {};
+        if (!node->is_boolean()) fail(location + " must be true or false");
+        return *node->value<bool>();
+    }
+    static std::optional<uint64_t> size(const toml::node* node, const std::string& location) {
+        if (!node) return {};
+        static const std::regex valid("([1-9][0-9]{0,5})(KB|MB|GB)");
+        const auto text = string(node, location);
+        std::smatch parts;
+        if (!std::regex_match(text, parts, valid)) fail(location + " must be a size such as \"64KB\", \"128MB\" or \"8GB\"");
+        const auto bytes = static_cast<uint64_t>(std::stoul(parts[1])) << (parts[2] == "KB" ? 10 : parts[2] == "MB" ? 20 : 30);
+        if (bytes % 65536) fail(location + " must be a multiple of 64KB, WebAssembly's page size");
+        return bytes;
+    }
+};
 struct Link {
     Strings libraries, directories;
     explicit Link(const toml::table& config, const std::string& location)
@@ -341,6 +424,7 @@ public:
     std::set<std::string> ownModules;
     Strings order;
     Link link{toml::table{}, "link"};
+    WebSettings web;
 
     explicit ProjectFile(const ProjectOptions& options, std::set<fs::path> activeProjects = {}) {
         auto path = fs::weakly_canonical(fs::absolute(options.project));
@@ -355,7 +439,7 @@ public:
 #endif
         system = options.target == "native" ? host : options.target == "wasm64" ? "Web" : "Linux";
         auto data = toml::parse_file(path.u8string());
-        table(&data, {"version", "project", "modules", "toolchain", "link", "references", "include", "defines"}, "project file");
+        table(&data, {"version", "project", "modules", "toolchain", "link", "references", "include", "defines", "web"}, "project file");
         auto version = data.get("version");
         if (!version || !version->is_integer() || version->value<int64_t>() != 1)
             fail("project file requires version = 1");
@@ -399,6 +483,8 @@ public:
             declarations.emplace_back(value.source().begin, id);
         }
         if (!entry.empty() && !modules.count(entry)) fail("entry module '" + entry + "' does not exist");
+        if (auto settings = data.get("web")) web = WebSettings(settings);
+        WebSettings referenced;
         // References contribute separately compiled modules, never an executable entry.
         for (const auto& reference : strings(data.get("references"), "references")) {
             ProjectOptions childOptions;
@@ -425,10 +511,13 @@ public:
                     fail("duplicate module from project reference: " + id);
                 declarations.emplace_back(toml::source_position{}, id);
             }
+            referenced.join(child.web);
             rebaseLink(child.link);
             link.libraries.insert(link.libraries.end(), child.link.libraries.begin(), child.link.libraries.end());
             link.directories.insert(link.directories.end(), child.link.directories.begin(), child.link.directories.end());
         }
+        web.inherit(referenced);
+        if (activeProjects.size() == 1) web.check(); // A referenced project may leave settings to its users.
         for (const auto& id : options.enable)
             if (std::find(options.disable.begin(), options.disable.end(), id) != options.disable.end())
                 fail("a module cannot be both enabled and disabled");

@@ -15,6 +15,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__EMSCRIPTEN__)
+#include <unistd.h>
 #else
 #include <cerrno>
 #include <sys/random.h>
@@ -33,13 +35,22 @@ size_t length(int size) { return static_cast<size_t>(size); }
 extern "C" {
 
 // Fills size bytes from the system's cryptographic random source:
-// BCryptGenRandom on Windows, getrandom on Linux. 0 if it failed, and then
-// the buffer holds nothing usable.
+// BCryptGenRandom on Windows, getrandom on Linux, crypto.getRandomValues (as
+// Emscripten's getentropy) in a browser. 0 if it failed, and then the buffer
+// holds nothing usable.
 int duck_crypto_random(void *data, int size) {
     if (!span(data, size)) return 0;
     if (size == 0) return 1; // BCryptGenRandom refuses a null buffer even for nothing
 #ifdef _WIN32
     return BCryptGenRandom(nullptr, bytes(data), static_cast<ULONG>(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 1 : 0;
+#elif defined(__EMSCRIPTEN__)
+    // getentropy gives at most 256 bytes per call.
+    for (size_t done = 0; done < length(size);) {
+        const size_t left = length(size) - done, part = left < 256 ? left : 256;
+        if (getentropy(bytes(data) + done, part) != 0) return 0;
+        done += part;
+    }
+    return 1;
 #else
     // getrandom gives at most 32 MiB per call, and a signal can cut a large
     // request short.

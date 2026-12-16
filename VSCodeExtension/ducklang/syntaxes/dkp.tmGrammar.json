@@ -25,7 +25,7 @@
       }
     },
     {
-      "match": "^\\s*(version|include|name|entry|build_dir|sources|depends|enabled|compiler|clang|library_paths|libraries)\\s*(=)",
+      "match": "^\\s*(version|include|name|entry|build_dir|sources|depends|enabled|compiler|clang|library_paths|libraries|jspi|memory|memory_growth|max_memory|stack|runtime_methods)\\s*(=)",
       "captures": {
         "1": {
           "name": "keyword.other.key.dkp"

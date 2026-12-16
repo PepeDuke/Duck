@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -594,6 +595,35 @@ CHEATS = true
         result = run("EMCC_CFLAGS", "-ffast-math")  # not a wasm64 build: emcc does not run
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_changed_clang_options_rebuild(self):
+        # Options that the environment adds to clang are part of what an output is built from.
+        def steps(value):
+            env = dict(os.environ, CCC_OVERRIDE_OPTIONS=value)
+            result = subprocess.run([options.builder, "build", str(self.project), "--compiler", options.compiler,
+                                     "--clang", options.clang], capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+        steps("+-ffp-contract=off")
+        self.assertIn(", 0 steps", steps("+-ffp-contract=off"))
+        self.assertNotIn(", 0 steps", steps("+-fno-fast-math"))
+
+    def test_web_settings(self):
+        # Checked when the project is read, for every target.
+        for text, message in (
+                ('memory = 128', "web.memory must be a nonempty string"),
+                ('memory = "128"', 'web.memory must be a size such as'),
+                ('stack = "100KB"', "web.stack must be a multiple of 64KB"),
+                ('max_memory = "1GB"', "web.max_memory needs web.memory_growth = true"),
+                ('memory = "2GB"\nmax_memory = "1GB"\nmemory_growth = true', "web.memory is larger than web.max_memory"),
+                ('memory = "16MB"\nstack = "16MB"', "web.stack must be smaller than web.memory"),
+                ('jspi = "yes"', "web.jspi must be true or false"),
+                ('runtime_methods = ["FS,x"]', "not a JavaScript name"),
+                ('growth = true', "web: unknown keys: growth")):
+            self.write(BASE + "\n[web]\n" + text + "\n")
+            self.assertIn(message, self.invoke(success=False).stderr)
+        self.write(BASE + '\n[web]\nmemory = "32MB"\nmax_memory = "8GB"\nmemory_growth = true\nstack = "1MB"\njspi = true\n')
+        self.invoke()
+
     def test_missing_library(self):
         self.write(BASE + '\n[link]\nlibraries = ["missing.lib"]\n')
         result = self.invoke(success=False)
@@ -962,6 +992,30 @@ CHEATS = true
         self.assertFalse((self.root / ".duck/build/debug").exists())
         if native_linux:
             self.assertEqual(subprocess.check_output([str(program)], text=True).strip(), "42")
+
+    @unittest.skipUnless(os.environ.get("DUCK_LINUX_SYSROOT"), "set DUCK_LINUX_SYSROOT to cross-build a Linux program")
+    def test_changed_standard_library_rebuilds(self):
+        # Every library beside duckc, not only some, is part of what a program is built from.
+        tools = self.root / "tools"
+        tools.mkdir()
+        compiler = Path(options.compiler)
+        shutil.copy2(compiler, tools)
+        shutil.copytree(compiler.parent / "linux-x86_64", tools / "linux-x86_64")
+        (self.root / "app.dk").write_text("""Main()
+{
+    Print(Add(20, 22))
+    server :: Http.Serve("127.0.0.1", 0)
+    Print(server.Port())
+}
+""", encoding="utf-8")
+        build = ("--target", "linux", "--compiler", str(tools / compiler.name))
+        self.invoke(*build)
+        self.assertIn(", 0 steps", self.invoke(*build).stdout)
+        for library in ("net", "crypto", "db", "http", "json"):
+            with self.subTest(library=library):
+                file = tools / f"linux-x86_64/libduck_{library}.a"
+                os.utime(file, (1_000_000_000, 1_000_000_000))
+                self.assertNotIn(", 0 steps", self.invoke(*build).stdout)
 
     def test_program_named_like_a_module(self):
         # The program's link stamp must not be the module's stamp, also where

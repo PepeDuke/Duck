@@ -125,15 +125,13 @@ duckc emits IR for the system it runs on; `--target windows` or `--target
 linux` emits for the other one. The IR names no CPU, so the same Linux IR
 builds for x86-64 and AArch64. Linking a Linux program elsewhere needs the
 target's C library, which a sysroot supplies, and a module that uses `Net`
-needs that system's Net runtime, named with `--net-runtime libduck_net.a`
-(one that uses `Crypto`, `--crypto-runtime libduck_crypto.a`, and one that
-uses `DB`, `--db-runtime libduck_db.a`; `Http`, `--http-runtime
-libduck_http.a`; `Json`, `--json-runtime libduck_json.a`).
+needs that system's Net library, named with `--runtime net=libduck_net.a`.
+`crypto`, `db`, `http` and `json` name the other standard libraries' files.
 `duck build --target linux` (or `linux-arm64`) does all of this from Windows:
 see [Building for Linux](../BuildTool/README.md#building-for-linux). By hand:
 
 ```powershell
-duckc --target linux --net-runtime build/Release/linux-x86_64/libduck_net.a server.dk -o server.ll
+duckc --target linux --runtime net=build/Release/linux-x86_64/libduck_net.a server.dk -o server.ll
 clang --target=x86_64-linux-gnu --sysroot=C:/sysroots/x86_64-linux -fuse-ld=lld -Wno-override-module server.ll -o server -lm
 ```
 

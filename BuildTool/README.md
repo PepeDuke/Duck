@@ -61,9 +61,9 @@ variable. A program that uses `Net` also needs the Linux Net runtime:
 configure Duck with `-DDUCK_LINUX_SYSROOTS=C:/sysroots/x86_64-linux` (a
 semicolon-separated list, one per CPU) and the build puts
 `linux-<cpu>/libduck_net.a` beside duckc, where `duck build` finds it and
-passes it to duckc as `--net-runtime`. The same goes for the Crypto runtime,
-`linux-<cpu>/libduck_crypto.a`, passed as `--crypto-runtime`. `duck test` always builds for the system
-it runs on.
+passes it to duckc as `--runtime net=PATH`. `Crypto`, `DB`, `Http` and `Json`
+work the same way, each with its own `libduck_<name>.a`. `duck test` always
+builds for the system it runs on.
 
 ## Building for a browser
 
@@ -77,6 +77,25 @@ the normal project build with a target:
 Serve the project's `.duck/build/wasm64/debug/` directory over HTTP and open
 `ModularDemo.html` in a browser with Memory64 support. Deploy the HTML, JS,
 and Wasm files together. Use `--profile release` for an optimized build.
+What the program asks of the page goes in the project's `[web]` table:
+
+```toml
+[web]
+jspi = true            # Duck code may wait for the browser, as Http's Wait does
+memory = "128MB"       # at the start; emcc's default is 16MB
+memory_growth = true   # more as needed; always on in a program that uses Crypto,
+                       # unless this is false
+max_memory = "8GB"     # needs memory_growth; emcc's default is 2GB
+stack = "16MB"         # emcc's default is 64KB
+runtime_methods = ["FS"] # Emscripten JavaScript that the page's own scripts call
+```
+
+Every key is optional, and sizes are multiples of 64KB in `KB`, `MB` or `GB`.
+A referenced project's settings apply too: of several, the largest size and
+anything one of them turns on. The project's own setting wins over those.
+Options in the `EMCC_CFLAGS` environment variable still reach every emcc
+command, and changing them builds again.
+
 The default target is `native`. Each target keeps its own objects and module
 interfaces. For a custom SDK location use `--emcc PATH` or `[toolchain].emcc`.
 
@@ -85,9 +104,10 @@ rules, and the compiler's sequential schedule. Parallel branches retain their
 safety checks and joins. The browser provides WebTransport sessions, bidirectional streams and
 datagrams through `Net.ConnectWebTransport(url)`. The build links the Duck and
 JavaScript bindings for modules that use them. `Http` requests run over the
-browser's `fetch`, and `Json` is compiled for the page as it links. Keep
-`WebTransport.ll`, `WebTransport.js`, `HttpWeb.ll`, `HttpFetch.js`,
-`JsonWeb.ll` and `JsonWeb.cpp` beside `duckc` when moving the toolchain. `file` and the
+browser's `fetch`. A standard library's C side (`Json`, `Crypto`) is compiled
+by emcc the first time a build needs it and kept in the output folder's
+`libraries`. Keep the `web` folder beside `duckc` when moving the toolchain: it
+holds each library's web build. `file` and the
 `file.Remove`, `file.MakeFolder` and `file.List` functions work on the page's
 in-memory file system. Worker threads, native sockets, and the project test
 runner currently require the native target. External C functions need implementations built
@@ -156,6 +176,10 @@ enabled = false
 # [link]
 # library_paths = ["native/lib"]
 # libraries = ["example", "native/support.lib"]
+
+# Optional for --target wasm64 (see Building for a browser):
+# [web]
+# memory = "128MB"
 ```
 
 Paths/globs are relative to the project file. `{system}` in a source pattern
@@ -295,9 +319,10 @@ Distributing libraries without sources is future work.
 Builds are incremental. Each compiled module also publishes `<module>.stamp`,
 and the executable `<name>.stamp`, recording a key of everything the output
 was built from: the module's interface key (its sources and flags, its dependencies'
-keys, and the compiler), clang, the optimization level, and whether it is the
+keys, and the compiler), clang and the options `CCC_OVERRIDE_OPTIONS` or
+`EMCC_CFLAGS` add to it, the target's standard libraries, the optimization level, and whether it is the
 entry module; for the link, every object's key, the link flags, the identity
-of library files given by path, and clang. A module whose outputs and stamp
+of library files given by path, the `[web]` settings, and clang. A module whose outputs and stamp
 match is skipped, and the link is skipped when every module was and the
 executable's stamp matches. A change to a module rebuilds it and every module
 that depends on it, directly or not. The build prints how many modules were up

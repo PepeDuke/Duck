@@ -1,5 +1,7 @@
+#include "Keys.h"
 #include "Process.h"
 #include "Project.h"
+#include "Web.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -14,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <regex>
 #include <set>
@@ -92,8 +95,6 @@ public:
     }
 };
 
-static Strings toolIdentity(const std::string& tool);
-
 // What a build makes programs for. native is the system the build tool runs
 // on; linux and linux-arm64 build Linux programs from any system, with clang,
 // a Linux sysroot and lld (Tools/linux-sysroot.sh makes the sysroot).
@@ -102,11 +103,8 @@ struct BuildTarget {
     bool wasm64 = false, isLinux = false;
     bool cross = false;        // Built for another system: clang gets --target and --sysroot.
     std::string triple, sysroot;
-    std::string netRuntime;    // The target's Net library, for duckc --net-runtime.
-    std::string cryptoRuntime; // The target's Crypto library, for duckc --crypto-runtime.
-    std::string dbRuntime;     // The target's DB library, for duckc --db-runtime.
-    std::string httpRuntime;   // The target's Http library, for duckc --http-runtime.
-    std::string jsonRuntime;   // The target's Json library, for duckc --json-runtime.
+    // The target's standard libraries, for duckc --runtime; empty where there is none.
+    std::array<std::string, duck::standard::LibraryCount> runtimes;
     fs::path folder;           // Under the build directory; empty for native.
 
     std::string duckcTarget() const { return wasm64 ? "wasm64" : isLinux ? "linux" : ""; }
@@ -126,24 +124,11 @@ struct BuildTarget {
     // The parts of the target that change what a build makes.
     Strings identity() const {
         Strings parts{name, triple, sysroot};
-        if (!netRuntime.empty()) for (auto& part : toolIdentity(netRuntime)) parts.push_back(part);
-        if (!cryptoRuntime.empty()) for (auto& part : toolIdentity(cryptoRuntime)) parts.push_back(part);
+        for (const auto& runtime : runtimes)
+            if (!runtime.empty()) append(parts, toolIdentity(runtime));
         return parts;
     }
 };
-
-// getenv, which MSVC deprecates only for its thread safety; the build tool
-// reads the environment before it starts any thread.
-static const char* environment(const char* name) {
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    return std::getenv(name);
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-}
 
 static BuildTarget buildTarget(const std::string& name, const std::string& sysroot,
                                const std::map<std::string, std::string>& toolchain, const fs::path& root,
@@ -172,11 +157,10 @@ static BuildTarget buildTarget(const std::string& name, const std::string& sysro
     target.cross = cpu != host;
     target.triple = cpu + "-linux-gnu";
     const auto runtimes = fs::u8path(compiler).parent_path() / ("linux-" + cpu);
-    if (fs::is_regular_file(runtimes / "libduck_net.a")) target.netRuntime = (runtimes / "libduck_net.a").u8string();
-    if (fs::is_regular_file(runtimes / "libduck_crypto.a")) target.cryptoRuntime = (runtimes / "libduck_crypto.a").u8string();
-    if (fs::is_regular_file(runtimes / "libduck_db.a")) target.dbRuntime = (runtimes / "libduck_db.a").u8string();
-    if (fs::is_regular_file(runtimes / "libduck_http.a")) target.httpRuntime = (runtimes / "libduck_http.a").u8string();
-    if (fs::is_regular_file(runtimes / "libduck_json.a")) target.jsonRuntime = (runtimes / "libduck_json.a").u8string();
+    for (const auto& info : duck::standard::libraries) {
+        const auto file = runtimes / (std::string("libduck_") + info.key + ".a");
+        if (fs::is_regular_file(file)) target.runtimes[static_cast<size_t>(info.id)] = file.u8string();
+    }
     if (!target.cross) return target;
     const std::string key = cpu == "aarch64" ? "linux_arm64_sysroot" : "linux_sysroot";
     const std::string variable = cpu == "aarch64" ? "DUCK_LINUX_ARM64_SYSROOT" : "DUCK_LINUX_SYSROOT";
@@ -258,45 +242,6 @@ static std::string readFile(const fs::path& path) {
     return text.str();
 }
 
-// FNV-1a over each part, with each part's length mixed in so parts cannot
-// run together.
-static void mix(uint64_t& hash, const std::string& bytes) {
-    for (unsigned char c : bytes + '\0' + std::to_string(bytes.size())) {
-        hash ^= c;
-        hash *= 1099511628211ull;
-    }
-}
-
-static std::string hashOf(const Strings& parts) {
-    uint64_t hash = 14695981039346656037ull;
-    for (const auto& part : parts) mix(hash, part);
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
-}
-
-// A tool binary's identity for keys: rebuilding or replacing it changes these.
-static Strings toolIdentity(const std::string& tool) {
-    std::error_code error;
-    const auto path = fs::u8path(tool);
-    const auto stamp = fs::last_write_time(path, error).time_since_epoch().count();
-    const auto size = error ? 0 : fs::file_size(path, error);
-    return {tool, std::to_string(size), std::to_string(stamp)};
-}
-
-// The key in a stamp file, which records what an output was built from.
-static std::string stampKey(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    std::string key;
-    std::getline(input, key);
-    return key;
-}
-
-static void writeStamp(const fs::path& path, const std::string& key) {
-    std::ofstream output(path, std::ios::binary);
-    if (!(output << key << '\n') || !output.flush()) fail("cannot write " + path.u8string());
-}
-
 // The key recorded in an interface file, or empty if there is none.
 static std::string storedKey(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -356,7 +301,7 @@ class TestBuilder {
     fs::path destination;
     WorkDirectory work;
     Interfaces known;
-    Strings clangIdentity;
+    Strings clangTool;
     fs::path icon; // The duck icon resource beside the build tool, linked into each runner.
     const BuildTarget target = buildTarget("native", "", {}, {}, "");
 
@@ -379,7 +324,7 @@ class TestBuilder {
 
     std::string objectKey(const std::string& id, const std::string& name, const std::string& opt) const {
         Strings parts{"duck-test-object 1", known.keys.at(id), name, opt};
-        parts.insert(parts.end(), clangIdentity.begin(), clangIdentity.end());
+        append(parts, clangTool);
         return hashOf(parts);
     }
 
@@ -480,7 +425,7 @@ public:
         : project(p), compiler(std::move(compilerPath)), clang(std::move(clangPath)),
           optimize(options.profile == "debug" ? "-O0" : "-O2"), optDeps(options.optDeps),
           destination(p.buildDir / options.profile / "tests"), work(destination),
-          known(interfaces(p, selected, compiler, destination)), clangIdentity(toolIdentity(clang)) {
+          known(interfaces(p, selected, compiler, destination)), clangTool(clangIdentity(clang, false)) {
         // Read-only fallback: reuse fresh .dki interfaces published by `duck build`.
         const auto buildOut = p.buildDir / options.profile;
         for (const auto& [id, key] : known.keys) {
@@ -592,7 +537,7 @@ public:
             if (!fs::is_regular_file(fs::u8path(flag), error)) linkParts.push_back(flag);
             else for (auto& part : toolIdentity(flag)) linkParts.push_back(part);
         }
-        linkParts.insert(linkParts.end(), clangIdentity.begin(), clangIdentity.end());
+        append(linkParts, clangTool);
         const auto linkKey = hashOf(linkParts);
         if (fs::is_regular_file(result.executable) && stampKey(linkStampPath) == linkKey) return result;
 
@@ -963,17 +908,16 @@ static bool loosensFloatMath(std::string option) {
 // Refuses a build whose compiler would be given such an option through the
 // environment: project files cannot pass compiler options at all.
 static void refuseLooseFloatMath(bool wasm64) {
-    std::vector<std::pair<const char*, bool>> variables{{"CCC_OVERRIDE_OPTIONS", true}};
-    if (wasm64) variables.push_back({"EMCC_CFLAGS", false});
-    for (const auto& [variable, edits] : variables) {
-        const char* text = environment(variable);
+    for (const auto& variable : optionVariables(wasm64)) {
+        const bool edits = variable == "CCC_OVERRIDE_OPTIONS";
+        const char* text = environment(variable.c_str());
         if (!text) continue;
         std::istringstream words(text);
         for (std::string word; words >> word;) {
             // CCC_OVERRIDE_OPTIONS adds options as ^OPTION or +OPTION.
             if (edits && !word.empty() && (word[0] == '^' || word[0] == '+')) word.erase(0, 1);
             if (loosensFloatMath(word))
-                fail(std::string(variable) + " has " + word +
+                fail(variable + " has " + word +
                      ", which lets the compiler reorder, fuse or approximate float math. Duck builds keep float "
                      "math exact so every machine computes the same results; remove it");
         }
@@ -1099,6 +1043,14 @@ struct Progress {
 
     Progress(size_t total, size_t width) : total(total), width(width) {}
 
+    // A finished step not counted when the build began.
+    void added(const std::string& tool, const std::string& subject, Clock::duration took) {
+        {
+            std::lock_guard<std::mutex> lock(print);
+            ++total;
+        }
+        finished(tool, subject, took);
+    }
     void finished(const std::string& tool, const std::string& subject, Clock::duration took) {
         std::lock_guard<std::mutex> lock(print);
         const auto digits = std::to_string(total).size();
@@ -1165,11 +1117,9 @@ static void compileModules(const Project& project, const Plan& sources, const st
                 if (!target.duckcTarget().empty()) command.insert(command.begin() + 1, {"--target", target.duckcTarget()});
                 // A release program leaves static memory to the system at exit.
                 if (optimize != "-O0") command.insert(command.begin() + 1, "--release");
-                if (!target.netRuntime.empty()) command.insert(command.begin() + 1, {"--net-runtime", target.netRuntime});
-                if (!target.cryptoRuntime.empty()) command.insert(command.begin() + 1, {"--crypto-runtime", target.cryptoRuntime});
-                if (!target.dbRuntime.empty()) command.insert(command.begin() + 1, {"--db-runtime", target.dbRuntime});
-                if (!target.httpRuntime.empty()) command.insert(command.begin() + 1, {"--http-runtime", target.httpRuntime});
-                if (!target.jsonRuntime.empty()) command.insert(command.begin() + 1, {"--json-runtime", target.jsonRuntime});
+                for (const auto& info : duck::standard::libraries)
+                    if (const auto& runtime = target.runtimes[static_cast<size_t>(info.id)]; !runtime.empty())
+                        command.insert(command.begin() + 1, {"--runtime", std::string(info.key) + "=" + runtime});
                 step("duckc", command);
                 Strings assemble{clang, "-c", optimize, ir.u8string(), "-o", object.u8string()};
                 if (target.wasm64) assemble.push_back("-m64");
@@ -1253,13 +1203,9 @@ static void build(const Options& options, const fs::path& bin) {
     // dependencies' keys and the compiler), clang, the optimization level,
     // and whether it is the entry module. A changed dependency changes the
     // key of every module above it, so those rebuild too.
-    auto clangTool = toolIdentity(clang);
-    if (wasm64) {
-        // An SDK update can replace the driver behind the emcc launcher.
-        std::string version;
-        run({clang, "--version"}, version);
-        clangTool.push_back(version);
-    }
+    std::optional<WebTarget> web;
+    if (wasm64) web.emplace(clang, fs::u8path(compiler).parent_path(), project.web);
+    const auto clangTool = web ? web->identity() : clangIdentity(clang, false);
     std::map<std::string, std::string> objectKeys;
     std::set<std::string> upToDate;
     for (const auto& [id, files] : sources) {
@@ -1280,10 +1226,6 @@ static void build(const Options& options, const fs::path& bin) {
     const auto linkStamp = fs::u8path(project.projectName + ".link.stamp");
     if (wasm64) executable += ".html";
     else if (!target.isLinux) executable += ".exe";
-    const auto runtimeDir = fs::u8path(compiler).parent_path();
-    const auto webIR = runtimeDir / "WebTransport.ll", webJS = runtimeDir / "WebTransport.js";
-    const auto httpIR = runtimeDir / "HttpWeb.ll", httpJS = runtimeDir / "HttpFetch.js";
-    const auto jsonIR = runtimeDir / "JsonWeb.ll", jsonC = runtimeDir / "JsonWeb.cpp";
     std::string linkKey;
     if (linking) {
         Strings parts{"duck-link 2"};
@@ -1292,10 +1234,7 @@ static void build(const Options& options, const fs::path& bin) {
             (void)files;
             parts.push_back(objectKeys[id]);
         }
-        if (wasm64) {
-            for (const auto& file : {webIR, webJS, httpIR, httpJS, jsonIR, jsonC})
-                for (const auto& part : toolIdentity(file.u8string())) parts.push_back(part);
-        }
+        if (web) append(parts, web->linkIdentity());
         // A native library given by path relinks when the file changes.
         for (const auto& flag : flags) {
             std::error_code error;
@@ -1343,25 +1282,14 @@ static void build(const Options& options, const fs::path& bin) {
         if (wasm64) command.insert(command.end(), {"-m64", "-sEXIT_RUNTIME=1", optimize});
         else target.linkFlags(command);
         command.insert(command.end(), objects.begin(), objects.end());
-        if (wasm64) {
-            // duckc's first line in a module's IR names the browser libraries it uses.
-            bool transport = false, http = false, json = false;
+        if (web) {
+            duck::standard::LibrarySet used = 0;
             for (const auto& [id, files] : sources) {
                 (void)files;
-                const auto line = stampKey((upToDate.count(id) ? destination : work.path) / (id + ".ll"));
-                if (line.rfind("; Duck web:", 0) != 0) continue;
-                std::istringstream words(line.substr(11));
-                for (std::string word; words >> word;) {
-                    transport = transport || word == "WebTransport";
-                    http = http || word == "Http";
-                    json = json || word == "Json";
-                }
+                used |= WebTarget::used((upToDate.count(id) ? destination : work.path) / (id + ".ll"));
             }
-            // Json's C side needs only the C library: emcc compiles it here.
-            if (json)
-                command.insert(command.end(), {jsonIR.u8string(), "-std=c++17", "-fno-exceptions", "-fno-rtti", jsonC.u8string()});
-            if (transport) command.insert(command.end(), {webIR.u8string(), "--js-library", webJS.u8string()});
-            if (http) command.insert(command.end(), {httpIR.u8string(), "--js-library", httpJS.u8string()});
+            append(command, web->link(used, destination, work.path, options.verbose,
+                                      [&](const std::string& library, Clock::duration took) { progress.added("emcc", library, took); }));
         }
         command.insert(command.end(), flags.begin(), flags.end());
         command.insert(command.end(), {"-o", output.u8string()});
@@ -1388,8 +1316,9 @@ static void help() {
         "[defines] flags for this build only and may be repeated.\n"
         "--target linux and linux-arm64 build Linux programs from any system with clang and lld. From another\n"
         "system they need a Linux sysroot (Tools/linux-sysroot.sh): --sysroot, toolchain.linux_sysroot\n"
-        "(linux_arm64_sysroot) or DUCK_LINUX_SYSROOT (DUCK_LINUX_ARM64_SYSROOT). Net programs also need\n"
-        "linux-<cpu>/libduck_net.a beside duckc (CMake option DUCK_LINUX_SYSROOTS builds it).\n"
+        "(linux_arm64_sysroot) or DUCK_LINUX_SYSROOT (DUCK_LINUX_ARM64_SYSROOT). Programs that use a standard\n"
+        "library such as Net or Json also need that system's build of it in linux-<cpu> beside duckc\n"
+        "(CMake option DUCK_LINUX_SYSROOTS builds them).\n"
         "--module builds objects for the module and its dependencies without linking.\n"
         "Each step prints [done/total] as it finishes; --verbose also prints every tool command.\n"
         "--enable and --disable may be repeated. Tool overrides resolve from the working directory.\n"

@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix="duck db ") as directory:
     assert "DB is not available for wasm64" in error, error
     other = "linux" if os.name == "nt" else "windows"
     error = run(args.compiler, "--target", other, "db0.dk", "-o", "other.ll", success=False, cwd=directory).stderr
-    assert "--db-runtime" in error, error
+    assert "--runtime db=" in error, error
 
 where = "SQLite" + (" and Postgres" if postgres else " (set DUCK_TEST_POSTGRES for Postgres)")
 print(f"DB: cases, {CHECKS} API checks and SQL\"...\" literal checks passed on {where}")

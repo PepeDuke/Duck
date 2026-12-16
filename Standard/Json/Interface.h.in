@@ -1,2 +1,0 @@
-inline constexpr char jsonInterface[] = @NET_INTERFACE@;
-inline constexpr char jsonRuntimeHash[] = "@NET_HASH@";

@@ -45,8 +45,9 @@ and native text arguments; see the
 | Capability | Windows x64 | Linux x86-64 and AArch64 | Browser wasm64 |
 |---|---|---|---|
 | Parallel execution | Automatic tasks and explicit `P` branches can use workers. | The same, on pthreads. | One thread runs the branches. The compiler still checks conflicting accesses and preserves joins. |
-| Built-in `file` API | Opens, reads, and writes local files. | The same, with UTF-8 paths. | The compiler rejects use of the built-in file runtime. |
+| Built-in `file` API | Opens, reads, and writes local files. | The same, with UTF-8 paths. | The same calls, on the page's in-memory file system. |
 | TCP and UDP sockets | Connect or listen on TCP, bind UDP, and receive socket callbacks. | The same `Net` API, on POSIX sockets. | Browser pages cannot bind a listening port or open raw TCP/UDP sockets. Duck exposes WebTransport sessions, streams, and datagrams through `Net.ConnectWebTransport`. |
+| Standard libraries | `Net`, `Crypto`, `DB`, `Http` and `Json`. | The same. | `Crypto`, `Json` and `Http` requests (no `HttpServer`); `Net` is WebTransport; no `DB`. |
 | Stop requests | `P.Stopping` on Ctrl+C, Ctrl+Break, console close, logoff, shutdown. | `P.Stopping` on SIGTERM, SIGINT, SIGHUP. | Not applicable. |
 | Platform interop | Link x64 Windows libraries and call Win32 APIs. | Link ELF libraries and call the C library and POSIX APIs. `string` arrives as UTF-16 (`char16_t*`). | External functions need a wasm64 implementation or a JavaScript binding. Windowing and other OS-specific calls require browser equivalents. |
 | Running Duck unit tests | `duck test` and `duckc --test` build native test runners. | The same. | The Duck test runner is unavailable. Browser integration fixtures build and execute applications in Chromium. |
@@ -2038,14 +2039,15 @@ Callback data is valid during the call.
 
 ## Cryptography
 
-On Windows and Linux, the `Crypto` namespace provides what networked games
+The `Crypto` namespace provides what networked games
 need to protect their traffic: random keys, key exchange, encrypted packets,
 signed tokens and hashes. It is built on [Monocypher](https://monocypher.org)
 4.0.3 (CC0 or 2-clause BSD, vendored in `Standard/Crypto/vendor`), which is
 audited and runs in constant time on secrets. As with `Net`, the compiler links
 the Crypto runtime automatically into programs that use it; keep
 `duck_crypto.lib` (Windows) or `libduck_crypto.a` (Linux) beside duckc when
-moving the toolchain.
+moving the toolchain. For the browser, `duck build` compiles the same C code
+with emcc, and turns on memory growth so `PasswordHash` can get its 64 MiB.
 
 ```c++
 // The client makes a key pair and sends the public half.
@@ -2075,7 +2077,7 @@ false for a negative size or a null pointer with a nonzero size.
 
 | Call | What it does |
 |---|---|
-| `Random(data, size)` | Fills `size` bytes from the system's cryptographic source (`BCryptGenRandom`, `getrandom`). False if the system could not; do not use the bytes then. |
+| `Random(data, size)` | Fills `size` bytes from the system's cryptographic source (`BCryptGenRandom`, `getrandom`, `crypto.getRandomValues` in a browser). False if the system could not; do not use the bytes then. |
 | `PublicKey(public, secret)` | X25519: the 32-byte public key for a 32-byte random secret key. |
 | `ClientSessionKeys(receiveKey, sendKey, clientSecret, clientPublic, serverPublic)`, `ServerSessionKeys(receiveKey, sendKey, serverSecret, serverPublic, clientPublic)` | X25519 key exchange giving one 32-byte key per direction: the client's send key is the server's receive key and the reverse, so the two directions never share a nonce space. The same keys as libsodium's `crypto_kx`. False for a malicious public key. |
 | `SharedKey(shared, secret, theirPublic)` | X25519: the raw 32-byte secret both sides compute, for protocols of your own. False for a malicious public key. Hash it with both public keys before use; the session-key calls above do this for you. |
@@ -2108,8 +2110,7 @@ state.Finish(&digest[0])                // ends it; Start begins the next
 
 Ed25519 signatures interoperate with other languages' Ed25519 (libsodium,
 Go's `crypto/ed25519`, Python's `cryptography`), so a service written in one
-of them can verify tokens a Duck server signs, and the reverse. The browser
-target has no `Crypto` yet; duckc reports an error there.
+of them can verify tokens a Duck server signs, and the reverse.
 
 ## Databases
 
@@ -2269,9 +2270,10 @@ build. The browser makes some of the choices native code makes:
 - The browser chooses some headers itself, and drops some you add, such as
   `Host` and `Cookie`.
 - `Done()` works in every build, so poll it each frame. `Wait()` and
-  `WaitFor(ms)` block only in a build linked with `-sJSPI` (or Asyncify),
-  where they suspend Duck code while the page goes on; without either they
-  cannot block the page and return at once.
+  `WaitFor(ms)` block only in a project with `jspi = true` in its
+  [`[web]` table](BuildTool/README.md#building-for-a-browser), where they
+  suspend Duck code while the page goes on; without it they cannot block the
+  page and return at once, which the browser's console mentions once.
 
 `Http.Serve` and `Http.ServeHttps` give a server that is not listening, since
 a page cannot accept connections. `Error()` says why.
@@ -2402,7 +2404,7 @@ NaN, makes `Failed()` true, and `Result()` is `""` until the JSON is one
 complete value, so broken JSON never goes out. `Clear()` starts over.
 
 `Json` works the same on Windows, Linux and `wasm64`. For the browser,
-`duck build` has emcc compile Json's C side when it links.
+`duck build` has emcc compile Json's C side.
 
 ## Files in Duck
 `file` is a built-in type for reading and writing files on disk. A file starts closed, cannot be copied, and closes itself when it goes away, so `Close()` is only needed to finish early.

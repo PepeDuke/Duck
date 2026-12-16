@@ -3,12 +3,11 @@ in a headless Chrome or Edge, against a local Python server.
 
 python Tests/http_web.py --builder PATH --compiler PATH --emcc PATH --node PATH [--browser CHROME]
 
-Wait blocks through JSPI, so the program is linked with -sJSPI.
+Wait blocks through JSPI, so the project sets jspi = true.
 """
 import argparse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-import os
 from pathlib import Path
 import queue
 import subprocess
@@ -178,6 +177,8 @@ PROJECT = '''version = 1
 [project]
 name = "Fetch"
 entry = "app"
+[web]
+jspi = true
 [modules.app]
 sources = ["app.dk"]
 '''
@@ -282,10 +283,9 @@ if __name__ == "__main__":
         root = Path(temporary)
         (root / "Fetch.dkp").write_text(PROJECT)
         (root / "app.dk").write_text(PROGRAM, encoding="utf-8")
-        env = dict(os.environ, EMCC_CFLAGS=os.environ.get("EMCC_CFLAGS", "") + " -sJSPI")
         build = subprocess.run([args.builder, "build", root / "Fetch.dkp", "--compiler", args.compiler,
                                 "--target", "wasm64", "--emcc", args.emcc],
-                               capture_output=True, encoding="utf-8", errors="replace", env=env)
+                               capture_output=True, encoding="utf-8", errors="replace")
         assert build.returncode == 0, build.stdout + build.stderr
         directory = root / ".duck/build/wasm64/debug"
         main, other = serve(directory), serve(directory)
