@@ -1,7 +1,9 @@
 #include "Links.h"
 #include "Facts.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 #include <tuple>
 #include <unordered_map>
 
@@ -54,8 +56,10 @@ struct Draft {
         return found->second;
     }
 };
+// Then the files, the failures, paths, names, symbols, places, the links to each
+// symbol, runs, links and texts: what every question reads comes first.
 struct BlockHead {
-    std::uint32_t symbols, links, files, failed, texts, unused;
+    std::uint32_t files, failed, paths, names, symbols, places, links, runs, texts, unused;
 };
 static_assert(sizeof(Symbol) == 28 && sizeof(Link) == 24 && std::is_trivially_copyable_v<Symbol> && std::is_trivially_copyable_v<Link>,
               "they are written to index files as they are in memory");
@@ -710,19 +714,21 @@ class Collector {
     // Adds the links of settled files. Symbols get the places they have now:
     // every declaration of the program has been seen when this runs.
     void takeOver(const ModuleLinks &old) {
-        std::vector<std::uint32_t> moved(old.symbols.size(), UINT32_MAX), place(old.files.size(), NoFile);
-        std::vector<char> keep(old.files.size());
+        std::vector<std::uint32_t> moved(old.symbolCount(), UINT32_MAX), place(old.fileCount(), NoFile);
+        const auto symbolsThen = old.allSymbols();
+        const auto linksThen = old.allLinks();
+        std::vector<char> keep(old.fileCount());
         std::set<std::string> kept;
         for (const auto source : earlier.settled) kept.insert(sourcePath(source));
-        for (size_t i = 0; i < old.files.size(); ++i) keep[i] = kept.count(std::string(old.text(old.files[i]))) != 0;
+        for (size_t i = 0; i < old.fileCount(); ++i) keep[i] = kept.count(std::string(old.path(i))) != 0;
         auto fileNow = [&](std::uint32_t i) {
-            if (i != NoFile && place[i] == NoFile) place[i] = file(std::string(old.text(old.files[i])));
+            if (i != NoFile && place[i] == NoFile) place[i] = file(std::string(old.path(i)));
             return i == NoFile ? NoFile : place[i];
         };
         auto symbolNow = [&](std::uint32_t i) {
             auto &now = moved[i];
             if (now != UINT32_MAX) return now;
-            const auto &s = old.symbols[i];
+            const auto &s = symbolsThen[i];
             const std::string key(old.text(s.key));
             if (s.kind == SymbolKind::Builtin) return now = 0;
             if (s.kind == SymbolKind::Container || s.kind == SymbolKind::Enum) return now = typeSymbol(key);
@@ -737,10 +743,10 @@ class Collector {
             }
             return now = found->second;
         };
-        for (std::uint32_t i = 0; i < old.symbols.size(); ++i)
-            if (const auto &s = old.symbols[i]; (s.kind == SymbolKind::Local || s.kind == SymbolKind::Parameter) && s.file != NoFile && keep[s.file]) symbolNow(i);
-        out.links.reserve(out.links.size() + old.links.size());
-        for (const auto &one : old.links)
+        for (std::uint32_t i = 0; i < symbolsThen.size(); ++i)
+            if (const auto &s = symbolsThen[i]; (s.kind == SymbolKind::Local || s.kind == SymbolKind::Parameter) && s.file != NoFile && keep[s.file]) symbolNow(i);
+        out.links.reserve(out.links.size() + linksThen.size());
+        for (const auto &one : linksThen)
             if (keep[one.file]) out.links.push_back({symbolNow(one.from), symbolNow(one.to), fileNow(one.file), one.line, one.column, one.kinds});
     }
     // Code checked twice, and a macro's output all at its call, repeat links.
@@ -815,41 +821,216 @@ std::string words(LinkKinds kinds) {
     return text;
 }
 
+namespace {
+std::uint32_t nameHash(std::string_view name) { return std::uint32_t(hashText(name)); }
+} // namespace
+
 ModuleLinks collectLinks(const Program &program, const Program &imports, const CheckedModule &checked, const MacroTable &macros,
                          const EarlierLinks &earlier) {
-    const auto draft = Collector(program, imports, checked, macros, earlier).run();
-    const BlockHead head{std::uint32_t(draft.symbols.size()), std::uint32_t(draft.links.size()), std::uint32_t(draft.files.size()),
-                         std::uint32_t(draft.failed.size()), std::uint32_t(draft.texts.size()), 0};
+    auto draft = Collector(program, imports, checked, macros, earlier).run();
+    const auto &links = draft.links;
+    std::string paths;
+    for (auto &file : draft.files) {
+        const std::string path = draft.texts.c_str() + file;
+        file = std::uint32_t(paths.size());
+        paths.append(path.c_str(), path.size() + 1);
+    }
+    paths.resize((paths.size() + 3) / 4 * 4);
+
+    std::vector<ModuleLinks::Name> names;
+    for (std::uint32_t i = 1; i < draft.symbols.size(); ++i) {
+        const std::string_view name = draft.texts.c_str() + draft.symbols[i].name;
+        auto last = lastPart(name);
+        names.push_back({nameHash(last), i});
+        if (draft.symbols[i].kind == SymbolKind::Constructor) names.push_back({nameHash(lastPart(name.substr(0, std::min(name.rfind('.'), name.size())))), i});
+        if (!last.empty() && (last[0] == '~' || last[0] == '-')) names.push_back({nameHash(last.substr(1)), i});
+        if (shared(draft.symbols[i].kind) && last.size() < name.size()) names.push_back({nameHash(name.substr(0, name.size() - last.size())), i}); // "Player."
+    }
+    std::sort(names.begin(), names.end(), [](const auto &x, const auto &y) { return std::tie(x.hash, x.symbol) < std::tie(y.hash, y.symbol); });
+    names.erase(std::unique(names.begin(), names.end(), [](const auto &x, const auto &y) { return x.hash == y.hash && x.symbol == y.symbol; }), names.end());
+
+    std::vector<std::uint32_t> places;
+    for (std::uint32_t i = 1; i < draft.symbols.size(); ++i)
+        if (draft.symbols[i].file != NoFile) places.push_back(i);
+    std::stable_sort(places.begin(), places.end(), [&](std::uint32_t x, std::uint32_t y) {
+        const auto &a = draft.symbols[x], &b = draft.symbols[y];
+        return std::tie(a.file, a.line) < std::tie(b.file, b.line);
+    });
+
+    std::vector<std::uint32_t> toStart(draft.symbols.size() + 1), toLinks(links.size());
+    for (const auto &link : links) ++toStart[link.to + 1];
+    for (size_t i = 1; i < toStart.size(); ++i) toStart[i] += toStart[i - 1];
+    auto next = toStart;
+    std::vector<ModuleLinks::Run> runs;
+    for (std::uint32_t i = 0; i < links.size(); ++i) {
+        if (!runs.empty() && runs.back().from == links[i].from) ++runs.back().count;
+        else runs.push_back({links[i].from, i, 1});
+    }
+    for (const bool declaring : {true, false})
+        for (std::uint32_t i = 0; i < links.size(); ++i)
+            if (((links[i].kinds & bit(LinkKind::Declare)) != 0) == declaring) toLinks[next[links[i].to]++] = i;
+    std::sort(runs.begin(), runs.end(), [](const auto &x, const auto &y) { return std::tie(x.from, x.first) < std::tie(y.from, y.first); });
+
+    const BlockHead head{std::uint32_t(draft.files.size()), std::uint32_t(draft.failed.size()), std::uint32_t(paths.size()), std::uint32_t(names.size()),
+                         std::uint32_t(draft.symbols.size()), std::uint32_t(places.size()), std::uint32_t(links.size()), std::uint32_t(runs.size()),
+                         std::uint32_t(draft.texts.size()), 0};
     auto bytes = std::make_shared<std::string>();
-    auto add = [&](const void *data, size_t size) { bytes->append(static_cast<const char *>(data), size); };
-    add(&head, sizeof head);
-    add(draft.symbols.data(), draft.symbols.size() * sizeof(Symbol));
-    add(draft.links.data(), draft.links.size() * sizeof(Link));
-    add(draft.files.data(), draft.files.size() * 4);
-    add(draft.failed.data(), draft.failed.size() * 4);
-    add(draft.texts.data(), draft.texts.size());
+    auto add = [&](const auto &row) { bytes->append(reinterpret_cast<const char *>(row.data()), row.size() * sizeof row[0]); };
+    bytes->append(reinterpret_cast<const char *>(&head), sizeof head);
+    add(draft.files), add(draft.failed), add(paths), add(names), add(draft.symbols), add(places), add(toStart), add(toLinks), add(runs), add(links), add(draft.texts);
     bytes->shrink_to_fit();
     ModuleLinks result;
     result.view(bytes, *bytes);
     return result;
 }
 
+std::vector<std::uint64_t> pageChecks(std::string_view block) {
+    std::vector<std::uint64_t> checks;
+    for (size_t at = 0; at < block.size(); at += LinkPage) checks.push_back(hashText(block.substr(at, LinkPage)));
+    return checks;
+}
+
+struct ModuleLinks::State {
+    std::shared_ptr<const void> memory;
+    // Of a block that is not all here.
+    char *block = nullptr;
+    LinkSource source;
+    std::unique_ptr<std::atomic<bool>[]> here; // By page.
+    std::mutex reading;
+    std::atomic<bool> damaged{false};
+
+    void load(size_t first, size_t last) { // Pages.
+        std::lock_guard<std::mutex> guard(reading);
+        for (auto page = first; page <= last; ++page) {
+            if (here[page].load(std::memory_order_relaxed)) continue;
+            auto stop = page; // Those in a row are read together.
+            while (stop < last && !here[stop + 1].load(std::memory_order_relaxed)) ++stop;
+            const auto from = page * LinkPage, size = std::min(source.size, (stop + 1) * LinkPage) - from;
+            const bool read = source.read(from, block + from, size);
+            for (; page <= stop; ++page) {
+                const auto at = page * LinkPage, part = std::min(LinkPage, source.size - at);
+                if (!read || hashText({block + at, part}) != source.checks[page]) {
+                    std::memset(block + at, 0, part);
+                    damaged = true;
+                }
+                here[page].store(true, std::memory_order_release);
+            }
+            page = stop;
+        }
+    }
+};
+
+void ModuleLinks::load(const void *from, const void *to) const {
+    if (!state || !state->here || from == to) return;
+    const auto first = size_t(static_cast<const char *>(from) - begin) / LinkPage, last = size_t(static_cast<const char *>(to) - begin - 1) / LinkPage;
+    for (auto page = first; page <= last; ++page)
+        if (!state->here[page].load(std::memory_order_acquire)) return state->load(page, last);
+}
+bool ModuleLinks::damaged() const { return state && state->damaged; }
+
 bool ModuleLinks::view(std::shared_ptr<const void> owner, std::string_view bytes) {
+    if (bytes.size() < sizeof(BlockHead) || !divide(bytes.data(), bytes.size())) return false;
+    state = std::make_shared<State>();
+    state->memory = std::move(owner);
+    return true;
+}
+bool ModuleLinks::open(LinkSource source) {
+    const auto size = source.size, pages = (size + LinkPage - 1) / LinkPage;
+    if (size < sizeof(BlockHead) || source.checks.size() != pages) return false;
+    // Pages of it that are never touched take no memory.
+    std::shared_ptr<std::uint64_t> memory(static_cast<std::uint64_t *>(::operator new(size + 8)), [](std::uint64_t *p) { ::operator delete(p); });
+    auto made = std::make_shared<State>();
+    made->block = reinterpret_cast<char *>(memory.get());
+    std::memset(made->block + size, 0, 8); // Ends a text whose page is damaged.
+    made->memory = std::move(memory);
+    made->source = std::move(source);
+    made->here.reset(new std::atomic<bool>[pages]);
+    for (size_t i = 0; i < pages; ++i) made->here[i] = false;
+    made->load(0, 0);
+    if (made->damaged || !divide(made->block, size)) return false;
+    state = std::move(made);
+    load(begin, names.begin()); // The files, read for every question.
+    return !damaged();
+}
+bool ModuleLinks::divide(const char *memory, size_t size) {
     BlockHead head;
-    if (bytes.size() < sizeof head) return false;
-    std::memcpy(&head, bytes.data(), sizeof head);
-    const auto total = sizeof head + size_t(head.symbols) * sizeof(Symbol) + size_t(head.links) * sizeof(Link) + (size_t(head.files) + head.failed) * 4 + head.texts;
-    if (total != bytes.size() || !head.symbols || !head.texts || bytes.back()) return false;
-    const char *at = bytes.data() + sizeof head;
+    std::memcpy(&head, memory, sizeof head);
+    begin = memory, end = memory + size;
+    size_t total = sizeof head;
     auto row = [&](auto &into, size_t count) {
         using T = std::remove_const_t<std::remove_pointer_t<decltype(into.first)>>;
-        into = {reinterpret_cast<const T *>(at), count};
-        at += count * sizeof(T);
+        into = {reinterpret_cast<const T *>(memory + total), count};
+        total += count * sizeof(T);
     };
-    row(symbols, head.symbols), row(links, head.links), row(files, head.files), row(failed, head.failed);
-    texts = at;
-    block = bytes;
-    memory = std::move(owner);
-    return true;
+    row(files, head.files), row(failed, head.failed);
+    paths = memory + total, total += head.paths;
+    row(names, head.names), row(symbols, head.symbols), row(places, head.places), row(toStart, head.symbols + size_t(1)), row(toLinks, head.links), row(runs, head.runs), row(links, head.links);
+    texts = memory + total, total += head.texts;
+    return total == size && head.symbols && head.texts;
+}
+
+std::string_view ModuleLinks::text(std::uint32_t at) const {
+    const char *first = texts + at;
+    if (first >= end) return {};
+    if (!state->here) return first;
+    for (const char *from = first;;) { // Up to the end of one page after another.
+        const char *stop = std::min(end, begin + (size_t(from - begin) / LinkPage + 1) * LinkPage);
+        load(from, stop);
+        if (const auto *zero = static_cast<const char *>(std::memchr(from, 0, size_t(stop - from)))) return {first, size_t(zero - first)};
+        if (stop == end) return {first, size_t(stop - first)};
+        from = stop;
+    }
+}
+std::vector<std::uint32_t> ModuleLinks::called(std::string_view last) const { return hashed(nameHash(last)); }
+std::vector<std::uint32_t> ModuleLinks::inside(std::string_view container) const { return hashed(nameHash(std::string(container) + ".")); }
+std::vector<std::uint32_t> ModuleLinks::onLine(std::uint32_t file, int line) const {
+    size_t low = 0, high = places.size();
+    while (low < high) {
+        const auto middle = (low + high) / 2;
+        const auto &s = symbol(one(places, middle));
+        if (std::tie(s.file, s.line) < std::tie(file, line)) low = middle + 1;
+        else high = middle;
+    }
+    std::vector<std::uint32_t> found;
+    for (; low < places.size(); ++low) {
+        const auto &s = symbol(one(places, low));
+        if (s.file != file || s.line != line) break;
+        found.push_back(places[low]);
+    }
+    return found;
+}
+std::vector<std::uint32_t> ModuleLinks::hashed(std::uint32_t hash) const {
+    size_t low = 0, high = names.size();
+    while (low < high) {
+        const auto middle = (low + high) / 2;
+        if (one(names, middle).hash < hash) low = middle + 1;
+        else high = middle;
+    }
+    std::vector<std::uint32_t> found;
+    for (; low < names.size() && one(names, low).hash == hash; ++low) found.push_back(names[low].symbol);
+    return found;
+}
+size_t ModuleLinks::firstRun(std::uint32_t from) const {
+    size_t low = 0, high = runs.size();
+    while (low < high) {
+        const auto middle = (low + high) / 2;
+        if (one(runs, middle).from < from) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+size_t ModuleLinks::firstLink(std::uint32_t file, int line, int column) const {
+    size_t low = 0, high = links.size();
+    while (low < high) {
+        const auto middle = (low + high) / 2;
+        const auto &l = one(links, middle);
+        if (std::tie(l.file, l.line, l.column) < std::tie(file, line, column)) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+bool ModuleLinks::linked(std::uint32_t file, int line, int column) const {
+    const auto i = firstLink(file, line, column);
+    return i < links.size() && link(i).file == file && link(i).line == line && link(i).column == column;
 }
 } // namespace duckq

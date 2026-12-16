@@ -327,7 +327,7 @@ Median of 14 queries on Hellfeather, in milliseconds, whole process:
 parsed.
 
 The first question for the compiler checks every module, side by side, and keeps the
-result of each in `.duck/index/` too (45 MB for Hellfeather's 40 module builds). After
+result of each in `.duck/index/` too (50 MB for Hellfeather's 40 module builds). After
 an edit, only modules that can notice it are checked again: those with the file, and
 those that use one whose declarations changed. In such a module, when its declarations
 still mean the same, only the functions of the edited files are. Changing code inside
@@ -341,7 +341,7 @@ Times on Hellfeather, whole process:
 | the first question, with no index | 1.3 s | 3.6 s |
 | after an edit inside a function | 0.4 s | 0.8 s |
 | after a changed declaration in its main module | 0.9 s | 2.8 s |
-| nothing changed | | 50 to 85 ms, 16 to 50 ms with a server |
+| nothing changed | | 30 to 50 ms, 20 to 35 ms with a server |
 
 ## Code under `#if`
 
@@ -420,6 +420,12 @@ code shapes, signatures and outlines can't see inside it.
 - `Links.cpp` walks a checked module's syntax tree and reads off what the compiler found
   each name to be. `DUCKQ_LINK_KINDS` is the table of the ways of use: `as`, results and
   error messages all come from it. Links are flat records like facts.
+  A question reads few of them: lists sorted by name, by place, and by which symbol a
+  link is from or to lead straight to the right ones, and only the 16 KB pages they are
+  on are read from the file. Each page has a hash of its own. When one turns out to be
+  damaged, the files are read whole, what is damaged is checked again, and the answer is
+  made anew. Only a name with a wildcard is compared with all of them. A server reads the
+  files whole and then closes them.
 - `Relations.cpp` answers the questions. The same thing seen from several modules has
   the same kind and key, and is declared in the same file. Where it is comes only from
   the module that declares it: the others may have been checked before lines moved.

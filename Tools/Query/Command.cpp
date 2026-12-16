@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <ostream>
+#include <sstream>
 #include <tuple>
 
 namespace duckq {
@@ -316,7 +317,7 @@ void readOut(std::vector<Hit> &hits, const std::vector<ReadPlace> &asked, Option
     }
 }
 
-int answer(Options &options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index, Model &model,
+int answer(Options options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index, Model &model,
            std::ostream &out, std::ostream &error) {
     const auto asked = showPlaces(located(request.places, index), options, workingFolder, index, out, error);
     if (request.queries.empty() && request.list.empty() && !request.check && asked.empty()) return 0; // All were of other projects.
@@ -349,14 +350,16 @@ int answer(Options &options, const Request &request, const std::string &input, c
         size_t symbols = 0, links = 0, bytes = 0;
         for (const auto i : builds) {
             const auto &one = model.of(i).links;
-            symbols += one.symbols.size(), links += one.links.size();
+            const auto all = one.allSymbols();
+            const auto uses = one.allLinks();
+            symbols += all.size(), links += uses.size();
             bytes += one.bytes().size();
             if (options.output.count) continue;
-            for (const auto &s : one.symbols)
-                if (s.file != NoFile) out << model.describe(i) << '\t' << one.text(one.files[s.file]) << '\t' << s.line << '\t' << s.column << "\tsymbol\t" << word(s.kind) << '\t' << one.text(s.name) << '\t' << one.text(s.key) << '\t' << one.text(s.detail) << '\n';
-            for (const auto &l : one.links)
-                out << model.describe(i) << '\t' << one.text(one.files[l.file]) << '\t' << l.line << '\t' << l.column << '\t' << words(l.kinds) << '\t' << word(one.symbols[l.to].kind) << '\t'
-                    << one.text(one.symbols[l.to].name) << '\t' << one.symbols[l.to].line << '\t' << one.text(one.symbols[l.from].name) << '\n';
+            for (const auto &s : all)
+                if (s.file != NoFile) out << model.describe(i) << '\t' << one.path(s.file) << '\t' << s.line << '\t' << s.column << "\tsymbol\t" << word(s.kind) << '\t' << one.text(s.name) << '\t' << one.text(s.key) << '\t' << one.text(s.detail) << '\n';
+            for (const auto &l : uses)
+                out << model.describe(i) << '\t' << one.path(l.file) << '\t' << l.line << '\t' << l.column << '\t' << words(l.kinds) << '\t' << word(all[l.to].kind) << '\t'
+                    << one.text(all[l.to].name) << '\t' << all[l.to].line << '\t' << one.text(all[l.from].name) << '\n';
         }
         error << symbols << " symbols, " << links << " links, " << bytes << " bytes\n";
         return 0;
@@ -450,6 +453,36 @@ bool timingsWanted() {
 #endif
 }
 
+namespace {
+// An answer from the compiler's results reads them from their files as it
+// goes, so a damaged one shows only when some of it was made. Then it is made
+// again, from files checked whole; those that fail are for checking anew.
+int relationAnswer(Options options, const Request &request, const std::string &input, const fs::path &workingFolder, Index &index, Model &model,
+                   std::ostream &out, std::ostream &error) {
+    for (bool again = false;; again = true) {
+        std::ostringstream text, notes;
+        std::exception_ptr failure;
+        int status = 2;
+        try {
+            status = answer(options, request, input, workingFolder, index, model, text, notes);
+        } catch (const DamagedIndex &) {
+            if (again) throw;
+            model.readWhole();
+            continue;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (!again && model.damaged()) {
+            model.readWhole();
+            continue;
+        }
+        out << text.str(), error << notes.str();
+        if (failure) std::rethrow_exception(failure);
+        return status;
+    }
+}
+} // namespace
+
 bool servable(const std::vector<std::string> &arguments, const fs::path &workingFolder, Selection &selection) {
     try {
         const auto options = readOptions(arguments);
@@ -493,13 +526,15 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
             resident->index = std::make_unique<Index>(selection, options.load.cache);
             resident->model = std::make_unique<Model>(*resident->index);
             resident->identity = identity;
+            if (resident != &own) resident->model->readWhole();
         }
         auto &index = *resident->index;
         index.timings = timings ? &error : nullptr;
         index.refresh();
         index.view(options.load.references, workingFolder);
         try {
-            outcome.status = answer(options, request, input, workingFolder, index, *resident->model, out, error);
+            const bool relation = request.relation != Relation::None || request.check || request.list == "links";
+            outcome.status = (relation ? relationAnswer : answer)(options, request, input, workingFolder, index, *resident->model, out, error);
             index.phase("answer");
         } catch (const std::exception &e) {
             error << "duckq: " << e.what() << '\n';

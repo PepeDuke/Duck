@@ -2,7 +2,9 @@
 // What every name in a checked module refers to, and how it is used there:
 // the compiler's own answers, read off its analysis afterwards.
 #include "Pipeline.h"
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -59,6 +61,10 @@ const char *word(SymbolKind kind);
 // Whether it is one a name in other functions can mean.
 inline bool shared(SymbolKind kind) { return kind != SymbolKind::Builtin && kind != SymbolKind::Parameter && kind != SymbolKind::Local; }
 
+// The part of a name after its last dot.
+inline std::string_view lastPart(std::string_view name) { return name.substr(name.rfind('.') + 1); }
+
+struct EarlierLinks;
 constexpr std::uint32_t NoFile = UINT32_MAX;
 // Something with a name. The same one, seen from several modules or builds,
 // has the same kind and key, and is declared in the same file.
@@ -85,24 +91,92 @@ template <typename T> struct Row {
     size_t size() const { return count; }
     const T &operator[](size_t i) const { return first[i]; }
 };
-// All of it is one block of memory, the same in a file, so reading one back
-// takes no work for each link.
-struct ModuleLinks {
-    Row<std::uint32_t> files;  // Paths, for text().
-    Row<Symbol> symbols;       // Those declared here, and the ones used here.
-    Row<Link> links;           // By file, line and column.
-    Row<std::uint32_t> failed; // Functions with errors: what follows the first in each is unknown.
+// Where a block that is read piece by piece comes from. `read` fills memory
+// from an offset in the block, or returns false.
+constexpr size_t LinkPage = 16 * 1024;
+std::vector<std::uint64_t> pageChecks(std::string_view block); // A hash of each page.
+struct LinkSource {
+    size_t size = 0;
+    std::vector<std::uint64_t> checks;
+    std::function<bool(size_t offset, char *into, size_t size)> read;
+};
+// The links of one module. All of it is one block, the same in memory and in a
+// file. One read from a file may have only some pages in memory: whatever is
+// asked for here brings in the pages it is on, from any thread.
+class ModuleLinks {
+public:
+    bool known() const { return state != nullptr; } // False when the module could not be checked at all.
+    size_t fileCount() const { return files.size(); }
+    std::string_view path(size_t file) const { return paths + files[file]; }
+    const Row<std::uint32_t> &failures() const { return failed; } // Functions with errors: what follows the first in each is unknown.
 
-    std::string_view text(std::uint32_t at) const { return texts + at; }
-    std::string_view bytes() const { return block; }
-    bool known() const { return !block.empty(); } // False when the module could not be checked at all.
-    // Of a block that bytes() gave, kept alive by its owner. False when it is damaged.
+    size_t symbolCount() const { return symbols.size(); } // Those declared here, and the ones used here.
+    const Symbol &symbol(size_t i) const { return one(symbols, i); }
+    std::string_view text(std::uint32_t at) const;
+    // The symbols with this last part in their name, and maybe a few more, in
+    // order. A constructor is also under its container's name, as it is
+    // written so, and ~Player under Player.
+    std::vector<std::uint32_t> called(std::string_view last) const;
+    // Those right inside a container, and maybe a few more, in order.
+    std::vector<std::uint32_t> inside(std::string_view container) const;
+    std::vector<std::uint32_t> onLine(std::uint32_t file, int line) const; // Those declared there, in order.
+
+    // Links, by file, line and column; of those to a symbol, its
+    // declarations come first.
+    template <class Each> void linksTo(std::uint32_t symbol, Each each) const {
+        if (symbol >= symbols.size()) return;
+        const auto first = one(toStart, symbol), last = std::min(one(toStart, symbol + size_t(1)), std::uint32_t(toLinks.size()));
+        for (auto i = first; i < last; ++i) each(link(one(toLinks, i)));
+    }
+    template <class Each> void declarations(std::uint32_t symbol, Each each) const {
+        for (auto i = one(toStart, symbol); i < std::min(one(toStart, symbol + size_t(1)), std::uint32_t(toLinks.size())); ++i) {
+            const auto &found = link(one(toLinks, i));
+            if (!(found.kinds & bit(LinkKind::Declare))) return;
+            each(found);
+        }
+    }
+    template <class Each> void linksFrom(std::uint32_t symbol, Each each) const {
+        for (auto i = firstRun(symbol); i < runs.size() && one(runs, i).from == symbol; ++i)
+            for (std::uint32_t k = 0; k < one(runs, i).count; ++k) each(link(one(runs, i).first + k));
+    }
+    template <class Each> void linksOnLine(std::uint32_t file, int line, Each each) const {
+        for (auto i = firstLink(file, line, 0); i < links.size() && link(i).file == file && link(i).line == line; ++i) each(link(i));
+    }
+    bool linked(std::uint32_t file, int line, int column) const;
+
+    // Everything, for what reads it all anyway.
+    Row<Symbol> allSymbols() const { return load(symbols.begin(), symbols.end()), load(texts, end), symbols; }
+    Row<Link> allLinks() const { return load(links.begin(), links.end()), links; }
+    std::string_view bytes() const { return known() ? (load(begin, end), std::string_view(begin, size_t(end - begin))) : std::string_view(); }
+
+    // Of a whole block in memory, kept alive by its owner.
     bool view(std::shared_ptr<const void> owner, std::string_view bytes);
+    // Of a block elsewhere. False when its start is damaged; later damage
+    // reads as zeros and shows in damaged().
+    bool open(LinkSource source);
+    bool damaged() const;
 
 private:
-    std::shared_ptr<const void> memory;
-    std::string_view block;
-    const char *texts = "";
+    struct Run { std::uint32_t from, first, count; }; // Links in a row from the same symbol, by that.
+    struct Name { std::uint32_t hash, symbol; };      // By hash.
+    struct State;
+    friend ModuleLinks collectLinks(const duck::Program &, const duck::Program &, const duck::CheckedModule &, const duck::MacroTable &, const EarlierLinks &);
+
+    std::shared_ptr<State> state;
+    const char *begin = nullptr, *end = nullptr, *paths = "", *texts = "";
+    Row<std::uint32_t> files, failed, places, toStart, toLinks; // places: the symbols declared in a file, by where.
+    Row<Symbol> symbols;
+    Row<Name> names;
+    Row<Run> runs;
+    Row<Link> links;
+
+    void load(const void *from, const void *to) const;
+    template <typename T> const T &one(const Row<T> &row, size_t i) const { return load(row.first + i, row.first + i + 1), row[i]; }
+    const Link &link(size_t i) const { return one(links, i < links.size() ? i : 0); }
+    std::vector<std::uint32_t> hashed(std::uint32_t hash) const;
+    size_t firstRun(std::uint32_t from) const;
+    size_t firstLink(std::uint32_t file, int line, int column) const;
+    bool divide(const char *memory, size_t size);
 };
 // What an earlier check of the same module found, when every declaration in it
 // still means the same: the links in its settled files are taken over, and

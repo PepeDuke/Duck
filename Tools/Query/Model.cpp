@@ -4,6 +4,12 @@
 #include "Interfaces.h"
 #include "Workers.h"
 #include <algorithm>
+#include <cstdio>
+#ifdef _WIN32
+#include <share.h>
+#endif
+#include <cstring>
+#include <mutex>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -38,11 +44,14 @@ std::uint64_t meaning(const std::vector<std::vector<duck::Token>> &files) {
     }
     return hash.result();
 }
-// A module's result in a file: this, then its values, then its links.
+// A module's result in a file: this, its values, a check of each page of its
+// links, the links, and last what only another check needs. A question reads
+// the first three, and of the links just the pages it asks about.
 struct FileHead {
-    std::uint64_t magic, checker, key, values, links, check;
+    std::uint64_t magic, checker, key, values, pages, links, rest;
+    std::uint64_t firstCheck, restCheck; // Of the values and page checks; of the rest.
 };
-constexpr std::uint64_t Magic = 0x3251435144ull; // "DQCQ2"
+constexpr std::uint64_t Magic = 0x3351435144ull; // "DQCQ3"
 constexpr size_t padded(size_t size) { return (size + 7) / 8 * 8; }
 
 std::string valuesOf(const CheckedBuild &build) {
@@ -51,28 +60,74 @@ std::string valuesOf(const CheckedBuild &build) {
     for (const auto &p : build.problems) out.text(p.path), out.number(std::uint64_t(p.line)), out.number(std::uint64_t(p.column)), out.text(p.message), out.text(p.text);
     out.number(std::uint64_t(build.broken) | std::uint64_t(build.unsure) << 1 | std::uint64_t(build.nameless) << 2);
     out.number(build.declares), out.number(build.surroundings);
-    out.number(build.settled.size());
-    for (const auto file : build.settled) out.number(file);
-    out.text(build.interface);
     out.bytes.resize(padded(out.bytes.size()));
     return std::move(out.bytes);
 }
-// The last result kept for a module, also when it is of older sources.
-std::shared_ptr<CheckedBuild> readBuild(const fs::path &path) {
+std::string restOf(const CheckedBuild &build) {
+    ByteWriter out;
+    out.number(build.settled.size());
+    for (const auto file : build.settled) out.number(file);
+    out.text(build.interface);
+    return std::move(out.bytes);
+}
+// Read in pages or whole, so without a buffer of its own.
+class PageFile {
+public:
+    explicit PageFile(const fs::path &path) {
+#ifdef _WIN32
+        file = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+#else
+        file = std::fopen(path.c_str(), "rb");
+#endif
+        if (file) std::setvbuf(file, nullptr, _IONBF, 0);
+    }
+    ~PageFile() {
+        if (file) std::fclose(file);
+    }
+    PageFile(const PageFile &) = delete;
+    PageFile &operator=(const PageFile &) = delete;
+    // From any thread.
+    bool read(std::uint64_t offset, char *into, size_t size) {
+        std::lock_guard<std::mutex> guard(reading);
+#ifdef _WIN32
+        const bool there = file && _fseeki64(file, std::int64_t(offset), SEEK_SET) == 0;
+#else
+        const bool there = file && fseeko(file, off_t(offset), SEEK_SET) == 0;
+#endif
+        return there && std::fread(into, 1, size, file) == size;
+    }
+
+private:
+    std::FILE *file = nullptr;
+    std::mutex reading;
+};
+// The last result kept for a module, also when it is of older sources. With
+// `whole`, all of it is read and checked now.
+std::shared_ptr<CheckedBuild> readBuild(const fs::path &path, bool whole) {
     std::error_code error;
-    const auto size = size_t(fs::file_size(path, error));
+    const auto size = std::uint64_t(fs::file_size(path, error));
     FileHead head;
     if (error || size < sizeof head) return nullptr;
-    std::ifstream in(path, std::ios::binary);
-    if (!in.read(reinterpret_cast<char *>(&head), sizeof head) || head.magic != Magic || head.checker != DUCKQ_CHECKER_ID ||
-        head.values > size || head.links > size || sizeof head + head.values + head.links != size) return nullptr;
-    const auto rest = size - sizeof head;
-    std::shared_ptr<std::uint64_t[]> memory(new std::uint64_t[padded(rest) / 8]);
-    const auto *data = reinterpret_cast<const char *>(memory.get());
-    if (!in.read(reinterpret_cast<char *>(memory.get()), std::streamsize(rest)) || hashText({data, rest}) != head.check) return nullptr;
+    const auto in = std::make_shared<PageFile>(path);
+    std::string start(size_t(std::min<std::uint64_t>(size, LinkPage)), '\0');
+    if (!in->read(0, start.data(), start.size())) return nullptr;
+    std::memcpy(&head, start.data(), sizeof head);
+    if (head.magic != Magic || head.checker != DUCKQ_CHECKER_ID) return nullptr;
+    for (const auto part : {head.values, head.pages, head.links, head.rest})
+        if (part > size) return nullptr;
+    const auto first = size_t(head.values + head.pages * 8), blockAt = sizeof head + first;
+    if (blockAt + head.links + head.rest != size) return nullptr;
+    if (const auto had = start.size(); had < blockAt) {
+        start.resize(blockAt);
+        if (!in->read(had, start.data() + had, blockAt - had)) return nullptr;
+    }
+    const std::string_view checked(start.data() + sizeof head, first);
+    if (hashText(checked) != head.firstCheck) return nullptr;
+
     auto build = std::make_shared<CheckedBuild>();
+    build->key = head.key;
     try {
-        ByteReader values({data, size_t(head.values)});
+        ByteReader values(checked.substr(0, size_t(head.values)));
         for (auto n = values.number(); n; --n) {
             Problem p;
             p.path = values.text(), p.line = int(values.number()), p.column = int(values.number()), p.message = values.text(), p.text = values.text();
@@ -81,24 +136,58 @@ std::shared_ptr<CheckedBuild> readBuild(const fs::path &path) {
         const auto flags = values.number();
         build->broken = flags & 1, build->unsure = flags & 2, build->nameless = flags & 4;
         build->declares = values.number(), build->surroundings = values.number();
-        for (auto n = values.number(); n; --n) build->settled.push_back(values.number());
-        build->interface = values.text();
     } catch (const std::exception &) {
         return nullptr;
     }
-    if (head.links && !build->links.view(memory, {data + head.values, size_t(head.links)})) return nullptr;
-    build->key = head.key;
+    if (head.links) {
+        LinkSource source;
+        source.size = size_t(head.links);
+        source.checks.resize(size_t(head.pages));
+        std::memcpy(source.checks.data(), checked.data() + head.values, size_t(head.pages) * 8);
+        source.read = [in, blockAt](size_t offset, char *into, size_t count) { return in->read(blockAt + offset, into, count); };
+        if (!build->links.open(std::move(source))) return nullptr;
+    }
+    auto *into = build.get(); // It holds this, so it outlives it.
+    build->complete = [into, in, at = blockAt + head.links, size = size_t(head.rest), check = head.restCheck] {
+        std::string bytes(size, '\0');
+        if (!in->read(at, bytes.data(), size) || hashText(bytes) != check) return false;
+        try {
+            ByteReader rest(bytes);
+            for (auto n = rest.number(); n; --n) into->settled.push_back(rest.number());
+            into->interface = rest.text();
+        } catch (const std::exception &) {
+            return false;
+        }
+        return true;
+    };
+    if (!whole) return build;
+    if (!std::exchange(build->complete, nullptr)()) return nullptr;
+    const std::string_view all = build->links.bytes();
+    if (build->links.damaged()) return nullptr;
+    if (!all.empty()) { // On its own, so that the file is closed.
+        auto memory = std::make_shared<std::string>(all);
+        ModuleLinks links;
+        if (!links.view(memory, *memory)) return nullptr;
+        build->links = std::move(links);
+    }
     return build;
 }
 void writeBuild(const fs::path &path, const CheckedBuild &build) {
-    auto bytes = valuesOf(build);
-    FileHead head{Magic, DUCKQ_CHECKER_ID, build.key, bytes.size(), build.links.bytes().size(), 0};
-    bytes += build.links.bytes();
-    head.check = hashText(bytes);
+    auto first = valuesOf(build);
+    const auto values = first.size();
+    const auto block = build.links.bytes();
+    const auto checks = pageChecks(block);
+    first.append(reinterpret_cast<const char *>(checks.data()), checks.size() * 8);
+    const auto rest = restOf(build);
+    const FileHead head{Magic, DUCKQ_CHECKER_ID, build.key, values, checks.size(), block.size(), rest.size(), hashText(first), hashText(rest)};
     replaceFile(path, [&](std::ostream &out) {
         out.write(reinterpret_cast<const char *>(&head), sizeof head);
-        out.write(bytes.data(), std::streamsize(bytes.size()));
+        for (const std::string_view part : {std::string_view(first), block, std::string_view(rest)}) out.write(part.data(), std::streamsize(part.size()));
     });
+}
+bool completed(CheckedBuild &build) {
+    const auto complete = std::exchange(build.complete, nullptr);
+    return !complete || complete();
 }
 // Of everything the standard libraries declare.
 std::uint64_t librariesId() {
@@ -186,12 +275,17 @@ void Model::check(const std::vector<std::uint32_t> &builds) {
                 auto &job = jobs[k];
                 const auto path = fileOf(job.build);
                 const auto last = latest.find(path);
-                job.earlier = last != latest.end() ? last->second : readBuild(path);
+                job.earlier = last != latest.end() ? last->second : readBuild(path, whole);
                 if (job.earlier && job.earlier->key == job.key) job.result = job.earlier;
             });
             for (const auto &job : jobs)
                 if (job.result) kept[job.key] = job.result;
             jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const Job &job) { return job.result != nullptr; }), jobs.end());
+        }
+        for (auto &job : jobs) { // What a check reads of other results.
+            if (job.earlier && (!completed(*job.earlier) || job.earlier->links.bytes().empty() || job.earlier->links.damaged())) job.earlier = nullptr;
+            for (const auto dependency : plan.builds[job.build].depends)
+                if (!completed(*results.at(dependency))) throw DamagedIndex();
         }
         if (!jobs.empty()) registerPaths();
         std::stable_sort(jobs.begin(), jobs.end(), [&](const Job &a, const Job &b) {
@@ -217,6 +311,14 @@ void Model::check(const std::vector<std::uint32_t> &builds) {
     if (index.cached())
         for (const auto &[i, result] : results) latest.emplace(fileOf(i), result);
     index.phase(("check " + std::to_string(checked) + " module builds").c_str());
+}
+
+void Model::readWhole() {
+    whole = true;
+    known.clear(), results.clear(), latest.clear(), unwritten.clear();
+}
+bool Model::damaged() const {
+    return std::any_of(results.begin(), results.end(), [](const auto &one) { return one.second->links.damaged(); });
 }
 
 fs::path Model::fileOf(std::uint32_t build) const {

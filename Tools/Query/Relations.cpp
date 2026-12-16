@@ -8,15 +8,10 @@
 
 namespace duckq {
 namespace {
-constexpr std::uint32_t None = UINT32_MAX;
 constexpr LinkKinds Calls = bit(LinkKind::Call), Reads = bit(LinkKind::Read), Writes = bit(LinkKind::Write), Constructs = bit(LinkKind::Construct),
                     Overrides = bit(LinkKind::Override), Declares = bit(LinkKind::Declare), Parents = bit(LinkKind::Parent);
 
 std::string counted(size_t n, const std::string &what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
-std::string_view lastPart(std::string_view name) {
-    const auto dot = name.rfind('.');
-    return dot == std::string_view::npos ? name : name.substr(dot + 1);
-}
 // Whether it runs, so that it can be written with () and has callers.
 bool callable(SymbolKind kind) {
     return kind == SymbolKind::Function || kind == SymbolKind::Method || kind == SymbolKind::Constructor || kind == SymbolKind::Destructor ||
@@ -27,12 +22,12 @@ bool callable(SymbolKind kind) {
 struct Unit {
     const CheckedBuild *build;
     std::vector<std::uint32_t> planned; // In Plan::builds.
-    std::vector<size_t> files;          // By ModuleLinks::files; SIZE_MAX for one of no project.
+    std::vector<size_t> files;          // By ModuleLinks::path; SIZE_MAX for one of no project.
     // Which of those are its own sources. Where others declare things is as
     // it was when this was checked: an edit that only moves lines there does
     // not check it again. Only a module's own lines are to be trusted.
     std::vector<char> own;
-    bool declares(const Symbol &s) const { return s.file != NoFile && own[s.file]; }
+    bool declares(const Symbol &s) const { return s.file < own.size() && own[s.file]; }
     const ModuleLinks &links() const { return build->links; }
 };
 // One thing, in every unit that knows it.
@@ -69,8 +64,8 @@ public:
                 units.push_back({build, {}, {}, {}});
                 const auto &sources = plan.sourceSets[plan.builds[i].sources];
                 const std::set<std::uint32_t> own(sources.begin(), sources.end());
-                for (const auto file : build->links.files) {
-                    const auto found = fileAt.find(std::string(build->links.text(file)));
+                for (size_t file = 0; file < build->links.fileCount(); ++file) {
+                    const auto found = fileAt.find(std::string(build->links.path(file)));
                     units.back().files.push_back(found == fileAt.end() ? SIZE_MAX : found->second);
                     units.back().own.push_back(found != fileAt.end() && own.count(std::uint32_t(found->second)) != 0);
                 }
@@ -81,32 +76,38 @@ public:
 
     std::vector<Unit> units;
 
-    size_t fileOf(const Unit &unit, std::uint32_t file) const { return file == NoFile ? SIZE_MAX : unit.files[file]; }
+    size_t fileOf(const Unit &unit, std::uint32_t file) const { return file < unit.files.size() ? unit.files[file] : SIZE_MAX; }
 
     // ---- Symbols ----
-    // Gathers the same symbol from all units. `fits` may be asked for any.
-    template <class Fits> std::vector<Target> targets(Fits fits) const {
+    // Gathers the same symbol from all units, of those `some` gives for each
+    // unit's links, sorted, that fit.
+    template <class Some, class Fits> std::vector<Target> targets(Some some, Fits fits) const {
         std::vector<std::vector<std::uint32_t>> found(units.size());
+        duck::parallelFor(units.size(), [&](size_t u) {
+            for (const auto i : some(units[u].links()))
+                if (fits(units[u], i)) found[u].push_back(i);
+        });
+        return gathered(found);
+    }
+    static std::vector<std::uint32_t> every(const ModuleLinks &links) {
+        std::vector<std::uint32_t> all;
+        for (std::uint32_t i = 1; i < links.allSymbols().size(); ++i) all.push_back(i);
+        return all;
+    }
+    // The same for symbols already found, sorted, by unit.
+    std::vector<Target> gathered(const std::vector<std::vector<std::uint32_t>> &found) const {
         std::vector<std::unordered_map<std::uint32_t, std::set<size_t>>> blocks(units.size()); // Of containers.
         duck::parallelFor(units.size(), [&](size_t u) {
             const auto &links = units[u].links();
-            bool containers = false;
-            for (std::uint32_t i = 1; i < links.symbols.size(); ++i)
-                if (fits(units[u], i)) {
-                    found[u].push_back(i);
-                    containers = containers || links.symbols[i].kind == SymbolKind::Container;
-                }
-            if (!containers) return;
-            for (const auto &link : links.links)
-                if (link.kinds & Declares && std::binary_search(found[u].begin(), found[u].end(), link.to))
-                    blocks[u][link.to].insert(fileOf(units[u], link.file));
+            if (std::none_of(found[u].begin(), found[u].end(), [&](std::uint32_t i) { return links.symbol(i).kind == SymbolKind::Container; })) return;
+            for (const auto i : found[u]) links.declarations(i, [&](const Link &link) { blocks[u][i].insert(fileOf(units[u], link.file)); });
         });
         std::vector<Target> all;
         std::multimap<std::pair<SymbolKind, std::string>, size_t> known;
         for (size_t u = 0; u < units.size(); ++u)
             for (const auto id : found[u]) {
                 const auto &links = units[u].links();
-                const auto &s = links.symbols[id];
+                const auto &s = links.symbol(id);
                 std::set<size_t> declared = blocks[u].count(id) ? blocks[u][id] : std::set<size_t>();
                 const auto file = fileOf(units[u], s.file);
                 if (file != SIZE_MAX) declared.insert(file);
@@ -144,8 +145,8 @@ public:
         const bool wild = name.find('*') != std::string::npos;
         const std::string last(lastPart(name));
         // Player() is its constructor, which its container has the name of.
-        auto all = targets([&](const Unit &unit, std::uint32_t i) {
-            const auto &s = unit.links().symbols[i];
+        auto fits = [&](const Unit &unit, std::uint32_t i) {
+            const auto &s = unit.links().symbol(i);
             if (!shared(s.kind) || s.kind == SymbolKind::AnyMethod || s.kind == SymbolKind::Script || (function && !callable(s.kind)) ||
                 (!function && s.kind == SymbolKind::Constructor)) return false;
             auto written = unit.links().text(s.name);
@@ -153,9 +154,9 @@ public:
                 const std::string container(written.substr(0, written.rfind('.')));
                 return nameMatches(name, container) || nameMatches(name, std::string(written));
             }
-            if (!wild && (written.size() < last.size() || written.compare(written.size() - last.size(), last.size(), last) != 0)) return false;
             return nameMatches(name, std::string(written));
-        });
+        };
+        auto all = wild ? targets(every, fits) : targets([&](const ModuleLinks &links) { return links.called(last); }, fits);
         const auto whole = std::stable_partition(all.begin(), all.end(), [&](const Target &t) { return t.name == name; });
         others = 0;
         if (!wild && whole != all.begin()) {
@@ -173,16 +174,20 @@ public:
         std::vector<Name> names;
         for (size_t u = 0; u < units.size(); ++u) {
             const auto &links = units[u].links();
-            for (std::uint32_t i = 1; i < links.symbols.size(); ++i)
-                if (const auto &s = links.symbols[i]; s.line == place.line && units[u].declares(s) && fileOf(units[u], s.file) == file) names.push_back({s.column, u, i, true});
-            for (const auto &link : links.links)
-                if (link.line == place.line && link.to && fileOf(units[u], link.file) == file) names.push_back({link.column, u, link.to, false});
+            for (std::uint32_t f = 0; f < units[u].files.size(); ++f) {
+                if (units[u].files[f] != file) continue;
+                if (units[u].own[f])
+                    for (const auto i : links.onLine(f, place.line)) names.push_back({links.symbol(i).column, u, i, true});
+                links.linksOnLine(f, place.line, [&](const Link &link) {
+                    if (link.to) names.push_back({link.column, u, link.to, false});
+                });
+            }
         }
         if (names.empty())
             throw std::runtime_error("the compiler knows no name at " + place.written + "; `duckq " + place.written.substr(0, place.written.rfind(".dk") + 3) + ":" +
                                      std::to_string(place.line) + "` shows the code there");
         std::stable_sort(names.begin(), names.end(), [](const Name &a, const Name &b) { return a.column < b.column; });
-        auto textOf = [&](const Name &n) { return units[n.unit].links().text(units[n.unit].links().symbols[n.symbol].name); };
+        auto textOf = [&](const Name &n) { return units[n.unit].links().text(units[n.unit].links().symbol(n.symbol).name); };
         int column = 0;
         if (place.column) {
             for (const auto &n : names)
@@ -194,7 +199,7 @@ public:
             std::set<int> columns, declared;
             for (const auto &n : names) {
                 columns.insert(n.column);
-                if (n.declaration && shared(units[n.unit].links().symbols[n.symbol].kind)) declared.insert(n.column);
+                if (n.declaration && shared(units[n.unit].links().symbol(n.symbol).kind)) declared.insert(n.column);
             }
             if (declared.size() == 1) column = *declared.begin();
             else if (columns.size() == 1) column = *columns.begin();
@@ -205,12 +210,20 @@ public:
             if (n.column == column) wanted.emplace(n.unit, n.symbol);
         // The same ones in the units that do not have this file.
         std::set<std::tuple<SymbolKind, std::string, size_t>> keys;
+        std::set<std::string> called;
         for (const auto &[u, id] : wanted) {
-            const auto &s = units[u].links().symbols[id];
+            const auto &s = units[u].links().symbol(id);
             keys.emplace(s.kind, units[u].links().text(s.key), fileOf(units[u], s.file));
+            called.emplace(lastPart(units[u].links().text(s.name)));
         }
-        return targets([&](const Unit &unit, std::uint32_t i) {
-            const auto &s = unit.links().symbols[i];
+        auto some = [&](const ModuleLinks &links) {
+            std::set<std::uint32_t> ids;
+            for (const auto &name : called)
+                for (const auto i : links.called(name)) ids.insert(i);
+            return ids;
+        };
+        return targets(some, [&](const Unit &unit, std::uint32_t i) {
+            const auto &s = unit.links().symbol(i);
             for (const auto &[kind, key, from] : keys) {
                 if (s.kind != kind || fileOf(unit, s.file) != from) continue;
                 if (unit.links().text(s.key) == key) return true;
@@ -220,25 +233,26 @@ public:
     }
 
     // ---- Links ----
+    void addUse(std::vector<Use> &to, size_t u, const Link &link, size_t target) const {
+        const auto file = fileOf(units[u], link.file);
+        if (file == SIZE_MAX) return;
+        const auto &links = units[u].links();
+        const auto &other = links.symbol(link.from);
+        to.push_back({target, file, link.line, link.column, link.kinds, other.kind, std::string(links.text(other.name)), {u}});
+    }
     // Every place that links to the targets, once.
     std::vector<Use> uses(const std::vector<Target> &targets, LinkKinds kinds) const {
         std::vector<std::vector<Use>> found(units.size());
         duck::parallelFor(units.size(), [&](size_t u) {
             const auto &links = units[u].links();
-            std::vector<std::uint32_t> wanted(links.symbols.size(), None);
-            bool any = false;
+            std::map<std::uint32_t, size_t> wanted;
             for (size_t t = 0; t < targets.size(); ++t)
                 for (const auto &[unit, id] : targets[t].ids)
-                    if (unit == u) wanted[id] = std::uint32_t(t), any = true;
-            if (!any) return;
-            for (const auto &link : links.links) {
-                const auto target = wanted[link.to];
-                if (target == None || !(link.kinds & kinds)) continue;
-                const auto file = fileOf(units[u], link.file);
-                if (file == SIZE_MAX) continue;
-                const auto &other = links.symbols[link.from];
-                found[u].push_back({target, file, link.line, link.column, link.kinds, other.kind, std::string(links.text(other.name)), {u}});
-            }
+                    if (unit == u) wanted[id] = t;
+            for (const auto &[id, target] : wanted)
+                links.linksTo(id, [&, target = target](const Link &link) {
+                    if (link.kinds & kinds) addUse(found[u], u, link, target);
+                });
         });
         std::vector<Use> all;
         for (auto &one : found) all.insert(all.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
@@ -247,24 +261,28 @@ public:
     // What code in the targets links to, with the places, whose target is then
     // a number in `to`.
     std::vector<Use> usedBy(const std::vector<Target> &targets, LinkKinds kinds, std::vector<Target> &to) const {
-        std::vector<std::set<std::uint32_t>> inside(units.size()), reached(units.size());
+        std::vector<std::set<std::uint32_t>> inside(units.size());
         for (const auto &t : targets)
             for (const auto &[u, id] : t.ids) inside[u].insert(id);
-        for (size_t u = 0; u < units.size(); ++u)
-            if (!inside[u].empty())
-                for (const auto &link : units[u].links().links)
-                    if (link.to && link.kinds & kinds && inside[u].count(link.from)) reached[u].insert(link.to);
-        to = this->targets([&](const Unit &unit, std::uint32_t i) { return reached[size_t(&unit - units.data())].count(i) != 0; });
-        auto all = uses(to, kinds);
-        std::set<std::string> names;
-        for (const auto &t : targets) names.insert(t.name);
-        std::set<std::tuple<size_t, int, int>> places;
-        for (size_t u = 0; u < units.size(); ++u)
-            if (!inside[u].empty())
-                for (const auto &link : units[u].links().links)
-                    if (inside[u].count(link.from)) places.emplace(fileOf(units[u], link.file), link.line, link.column);
-        all.erase(std::remove_if(all.begin(), all.end(), [&](const Use &use) { return !places.count({use.file, use.line, use.column}); }), all.end());
-        return all;
+        auto each = [&](size_t u, auto found) {
+            for (const auto from : inside[u])
+                units[u].links().linksFrom(from, [&](const Link &link) {
+                    if (link.to && link.kinds & kinds) found(link);
+                });
+        };
+        std::vector<std::vector<std::uint32_t>> reached(units.size());
+        for (size_t u = 0; u < units.size(); ++u) {
+            std::set<std::uint32_t> ids;
+            each(u, [&](const Link &link) { ids.insert(link.to); });
+            reached[u].assign(ids.begin(), ids.end());
+        }
+        to = gathered(reached);
+        std::map<std::pair<size_t, std::uint32_t>, size_t> targetOf;
+        for (size_t t = 0; t < to.size(); ++t)
+            for (const auto &id : to[t].ids) targetOf.emplace(id, t);
+        std::vector<Use> all;
+        for (size_t u = 0; u < units.size(); ++u) each(u, [&](const Link &link) { addUse(all, u, link, targetOf.at({u, link.to})); });
+        return united(std::move(all));
     }
     static std::vector<Use> united(std::vector<Use> all) {
         std::stable_sort(all.begin(), all.end(), [](const Use &a, const Use &b) { return a.place() < b.place(); });
@@ -282,28 +300,29 @@ public:
     }
     // The methods these override, or with `down` those that override them, all the way.
     std::vector<Target> overrides(const std::vector<Target> &of, bool down) const {
-        std::set<std::pair<size_t, std::uint32_t>> seen;
+        std::vector<std::vector<std::uint32_t>> ids(units.size());
+        bool any = false;
         for (size_t u = 0; u < units.size(); ++u) {
-            const auto &links = units[u].links();
-            std::set<std::uint32_t> reached;
+            std::vector<std::uint32_t> left;
             for (const auto &t : of)
                 for (const auto &[unit, id] : t.ids)
-                    if (unit == u && t.kind == SymbolKind::Method) reached.insert(id);
-            if (reached.empty()) continue;
-            const auto first = reached;
-            std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
-            for (const auto &link : links.links)
-                if (link.kinds & Overrides) pairs.emplace_back(down ? link.to : link.from, down ? link.from : link.to);
-            for (bool grown = true; grown;) {
-                grown = false;
-                for (const auto &[a, b] : pairs)
-                    if (reached.count(a) && reached.insert(b).second) grown = true;
+                    if (unit == u && t.kind == SymbolKind::Method) left.push_back(id);
+            const std::set<std::uint32_t> first(left.begin(), left.end());
+            auto reached = first;
+            while (!left.empty()) {
+                const auto method = left.back();
+                left.pop_back();
+                auto next = [&](const Link &link) {
+                    const auto other = down ? link.from : link.to;
+                    if (link.kinds & Overrides && reached.insert(other).second) left.push_back(other);
+                };
+                if (down) units[u].links().linksTo(method, next);
+                else units[u].links().linksFrom(method, next);
             }
             for (const auto id : reached)
-                if (!first.count(id)) seen.emplace(u, id);
+                if (!first.count(id)) ids[u].push_back(id), any = true;
         }
-        if (seen.empty()) return {};
-        return targets([&](const Unit &unit, std::uint32_t i) { return seen.count({size_t(&unit - units.data()), i}) != 0; });
+        return any ? gathered(ids) : std::vector<Target>();
     }
 
     // ---- What only the name tells ----
@@ -324,11 +343,8 @@ public:
         std::set<std::tuple<size_t, int, int>> declared;
         for (const auto &unit : units) {
             const auto &links = unit.links();
-            for (const auto &s : links.symbols) {
-                const auto own = links.text(s.name);
-                if (own.size() >= name.size() && own.compare(own.size() - name.size(), name.size(), name) == 0 && unit.declares(s))
-                    declared.emplace(fileOf(unit, s.file), s.line, s.column);
-            }
+            for (const auto i : links.called(name))
+                if (const auto &s = links.symbol(i); unit.declares(s)) declared.emplace(fileOf(unit, s.file), s.line, s.column);
         }
         std::vector<std::vector<Use>> found(files.size());
         duck::parallelFor(files.size(), [&](size_t k) {
@@ -344,12 +360,7 @@ public:
                     if (t.origin || !word(t) || t.text != name || declared.count({file, t.line, t.column}) || !seen.emplace(t.line, t.column).second) continue;
                     // T.IsTrue(...): an assertion, whatever else is called that.
                     if (i > 1 && tokens[i - 1].text == duck::Tok::Dot && tokens[i - 2].text.str() == "T") continue;
-                    const bool linked = std::any_of(known.begin(), known.end(), [&](const auto &one) {
-                        const auto &links = one.first->links;
-                        const auto at = std::make_tuple(one.second, t.line, t.column);
-                        const auto found = std::lower_bound(links.begin(), links.end(), at, [](const Link &l, const auto &place) { return std::make_tuple(l.file, l.line, l.column) < place; });
-                        return found != links.end() && std::make_tuple(found->file, found->line, found->column) == at;
-                    });
+                    const bool linked = std::any_of(known.begin(), known.end(), [&](const auto &one) { return one.first->linked(one.second, t.line, t.column); });
                     if (!linked) found[k].push_back({0, file, t.line, t.column, 0, SymbolKind::Builtin, {}, {}, reasonAt(file, t.line, t.column)});
                 }
             std::sort(found[k].begin(), found[k].end(), [](const Use &a, const Use &b) { return a.place() < b.place(); });
@@ -388,7 +399,7 @@ public:
             const auto &links = unit.links();
             if (!links.known() || unit.build->broken || unit.build->unsure)
                 for (const auto i : unit.planned) modules.insert(plan.builds[i].module);
-            for (const auto id : links.failed) failed.emplace(fileOf(unit, links.symbols[id].file), links.symbols[id].line);
+            for (const auto id : links.failures()) failed.emplace(fileOf(unit, links.symbol(id).file), links.symbol(id).line);
         }
         std::string text;
         if (!failed.empty()) text = counted(failed.size(), "function") + (failed.size() == 1 ? " has errors" : " have errors");
@@ -405,8 +416,8 @@ public:
     size_t localsCalled(const std::string &name, std::string &example) const {
         std::set<std::tuple<size_t, int, int>> places;
         for (const auto &unit : units)
-            for (const auto &s : unit.links().symbols)
-                if ((s.kind == SymbolKind::Local || s.kind == SymbolKind::Parameter) && unit.links().text(s.name) == name)
+            for (const auto i : unit.links().called(name))
+                if (const auto &s = unit.links().symbol(i); (s.kind == SymbolKind::Local || s.kind == SymbolKind::Parameter) && unit.links().text(s.name) == name)
                     if (const auto file = fileOf(unit, s.file); file != SIZE_MAX) places.emplace(file, s.line, s.column);
         if (!places.empty()) {
             const auto &[file, line, column] = *places.begin();
@@ -444,8 +455,8 @@ private:
             const auto &links = unit.links();
             if (!links.known() || unit.build->unsure) continue;
             sound = true;
-            for (const auto id : links.failed) {
-                const auto &s = links.symbols[id];
+            for (const auto id : links.failures()) {
+                const auto &s = links.symbol(id);
                 if (d && s.line == d->line && fileOf(unit, s.file) == file) return "in a function with errors";
             }
         }
@@ -630,8 +641,8 @@ std::vector<Use> indirectCalls(const Relations &relations, const std::vector<Tar
         if (targets[t].kind != SymbolKind::Method) continue;
         for (const auto &base : relations.overrides({targets[t]}, false)) add(relations.uses({base}, Calls), t, "a call of " + base.name + ", which it overrides");
         const std::string name(lastPart(targets[t].name));
-        add(relations.uses(relations.targets([&](const Unit &unit, std::uint32_t i) {
-            const auto &s = unit.links().symbols[i];
+        add(relations.uses(relations.targets([&](const ModuleLinks &links) { return links.called(name); }, [&](const Unit &unit, std::uint32_t i) {
+            const auto &s = unit.links().symbol(i);
             return s.kind == SymbolKind::AnyMethod && unit.links().text(s.key) == name;
         }), Calls), t, "a call of any method named " + name);
     }
@@ -859,8 +870,8 @@ size_t answerMembers(Answer &answer, const Asked &one) {
             const auto owner = line[i];
             for (auto &parent : parentsOf(relations, owner))
                 if (std::none_of(line.begin(), line.end(), [&](const Target &t) { return t.name == parent.name && t.file == parent.file; })) line.push_back(std::move(parent));
-            auto members = relations.targets([&](const Unit &unit, std::uint32_t id) {
-                const auto &s = unit.links().symbols[id];
+            auto members = relations.targets([&](const ModuleLinks &links) { return links.inside(owner.name); }, [&](const Unit &unit, std::uint32_t id) {
+                const auto &s = unit.links().symbol(id);
                 if (!shared(s.kind) || s.kind == SymbolKind::AnyMethod || s.kind == SymbolKind::Script || s.kind == SymbolKind::Macro) return false;
                 const auto name = unit.links().text(s.name);
                 if (name.size() <= owner.name.size() || name.compare(0, owner.name.size(), owner.name) != 0 || name[owner.name.size()] != '.' ||
@@ -895,12 +906,14 @@ RelationAnswer relate(const Request &request, const fs::path &workingFolder, Mod
     model.check(builds);
     Relations relations(model, index, builds);
     Answer answer{relations, index, search, output, out, error};
+    index.phase("prepare the links");
     RelationAnswer result;
     const auto relation = request.relation;
     const bool calls = relation == Relation::Calls, callers = relation == Relation::Callers;
     size_t exact = 0, maybe = 0;
     for (const auto &written : request.queries) {
         auto one = ask(written, relation, relations, workingFolder, index);
+        index.phase("find the name");
         if (callers || calls || relation == Relation::Members) {
             auto fits = [&](const Target &t) {
                 if (relation == Relation::Members) return t.kind == SymbolKind::Container || t.kind == SymbolKind::Enum;

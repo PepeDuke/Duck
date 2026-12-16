@@ -1005,6 +1005,33 @@ class KeptLinks(unittest.TestCase):
                 path.write_bytes(damaged)
                 self.assertEqual(builds("uses", "Unit.Health")[1], duckq("--no-cache", "--json", "uses", "Unit.Health", folder=folder).stdout)
 
+    # Only the parts a question needs are read, so damage shows late: while
+    # answering, or when an edit needs what other modules declare.
+    def test_damage_anywhere(self):
+        folder = Path(tempfile.mkdtemp(dir=TEMP.name)).resolve() / "links"
+        shutil.copytree(SOURCE.parent / "QueryLinks", folder, ignore=shutil.ignore_patterns(".duck"))
+        questions = [("uses", "Unit.Health"), ("calls", "*Update()"), ("members", "Unit"), ("what", "Unit.dk:9")]
+        expected = [duckq("--no-cache", *q, folder=folder) for q in questions]
+        duckq("check", folder=folder)
+        unit = folder / UNIT
+        text = unit.read_text(encoding="utf-8")
+        kept = {path: path.read_bytes() for path in (folder / ".duck/index").glob("*.dkqc")}
+        self.assertTrue(kept)
+        for part in range(12):
+            for path, whole in kept.items():
+                at = len(whole) * part // 12
+                path.write_bytes(whole[:at] + bytes(b ^ 255 for b in whole[at:at + 64]) + whole[at + 64:])
+            question = part % len(questions)
+            got = duckq(*questions[question], folder=folder)
+            self.assertEqual((got.returncode, got.stdout, got.stderr), (expected[question].returncode, expected[question].stdout, expected[question].stderr), part)
+            for path, whole in kept.items():
+                at = len(whole) * part // 12
+                path.write_bytes(whole[:at] + bytes(b ^ 255 for b in whole[at:at + 64]) + whole[at + 64:])
+            unit.write_text(text.replace("Hurt(1)", f"Hurt({part + 2})"), encoding="utf-8")
+            got = duckq(*questions[question], folder=folder)
+            self.assertEqual(got.stdout, duckq("--no-cache", *questions[question], folder=folder).stdout, part)
+            unit.write_text(text, encoding="utf-8")
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0], *rest])
