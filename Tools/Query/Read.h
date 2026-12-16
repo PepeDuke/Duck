@@ -20,6 +20,7 @@ struct ReadSummary {
     size_t partly = 0;                // Functions and containers with lines left out.
     size_t named = 0;                 // Those with only their heading.
     size_t dropped = 0;               // Not even that: counted only.
+    bool crowded = false;             // Lines asked for by number took most of the room.
     std::vector<Hit> places;          // All of them, in order, also those left out.
     // Files asked for that did not fit: how far they are shown, and the functions after that.
     struct Cut { size_t file; int shown, lines; std::vector<Hit> functions; };

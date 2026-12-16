@@ -9,7 +9,7 @@ namespace duckq {
 namespace {
 // Characters in all. Claude's Bash tool cuts an answer off at 30,000.
 constexpr size_t Room = 24000;
-// Headings alone get at most this much, so that some code shows among hundreds.
+// Headings alone get at most half of what is free, so that some code shows among hundreds.
 constexpr size_t HeadingRoom = Room / 2;
 constexpr size_t FirstMarks = 3;
 // Lines above and below a match. Past sessions read further down than up.
@@ -212,8 +212,11 @@ ReadSummary read(std::vector<Hit> &hits, const std::vector<ReadPlace> &asked, In
     if (options.full) {
         for (size_t k = 0; k < asked.size(); ++k) readFile(k, SIZE_MAX);
     } else {
+        // Lines asked for always show; the rest shares what they leave.
+        summary.crowded = used > HeadingRoom;
+        const auto headings = used + (Room - std::min(used, Room)) / 2;
         for (auto &item : items)
-            if (item.found) raise(item, Level::Heading, HeadingRoom);
+            if (item.found) raise(item, Level::Heading, headings);
         for (auto &item : items)
             if (item.found) raise(item, Level::Matches, Room);
         for (size_t k = 0; k < asked.size(); ++k) readFile(k, Room);

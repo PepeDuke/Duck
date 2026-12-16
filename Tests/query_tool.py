@@ -431,6 +431,23 @@ class Reading(unittest.TestCase):
         self.assertEqual((len(shown), len(marked)), (3000, 30))
         self.assertNotIn("in part", said)
 
+    # Lines asked for by number leave less room, but what is left is for the rest.
+    def test_room_beside_lines(self):
+        big = (BIG / "Game/Many.dk").read_text(encoding="utf-8").splitlines(True)
+        taken, last = 0, 0
+        while taken < 16000:
+            taken += len(big[last]) + 8
+            last += 1
+        shown, marked, text, said = self.read(f"Game/Many.dk:1-{last}", "or", "Update()")
+        self.assertNotIn("left out", said)
+        self.assertIn("Player.Update", text)
+        self.assertLess(len(text), 25000)
+        while taken < 26000:
+            taken += len(big[last]) + 8
+            last += 1
+        shown, marked, text, said = self.read(f"Game/Many.dk:1-{last}", "or", "Update()")
+        self.assertIn("left out. The lines asked for take most of the answer: search again without them", said)
+
     def test_context(self):
         shown, marked, text, _ = self.read("-C", "2", "Mark(0)")
         self.assertEqual(len(shown), 2 + 5 + 5)  # What it is for and its first line, and both matches.
@@ -1031,6 +1048,68 @@ class KeptLinks(unittest.TestCase):
             got = duckq(*questions[question], folder=folder)
             self.assertEqual(got.stdout, duckq("--no-cache", *questions[question], folder=folder).stdout, part)
             unit.write_text(text, encoding="utf-8")
+
+
+# Names of members that a container only inherits, found in the compiler's order.
+class Inherited(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp(dir=TEMP.name)).resolve() / "inherited"
+        cls.folder.mkdir()
+        (cls.folder / "I.dkp").write_text('version = 1\n[project]\nname = "I"\nentry = "i"\n[modules.i]\nsources = ["I.dk"]\n', encoding="utf-8")
+        (cls.folder / "I.dk").write_text("""Base
+{
+    int Get() { return 1 }
+    int Deep = 1
+    Base() { Deep = 2 }
+}
+Left : Base
+{
+    int Own = 2
+}
+Right : Base
+{
+    int Get() { return 3 }
+}
+Kid : Left, Right
+{
+    int Mine = 1
+}
+Grandkid : Right
+{
+}
+Main()
+{
+    Kid k()
+    Print(k.Get())
+    Print(k.Deep)
+}
+""", encoding="utf-8")
+
+    def ask(self, *args):
+        result = duckq("--json", *args, folder=self.folder)
+        return json.loads(result.stdout), result
+
+    def test_names(self):
+        self.assertEqual(duckq("check", folder=self.folder).returncode, 0)
+        for asked, name, line in (("Kid.Deep", "Base.Deep", 4), ("Kid.Get()", "Base.Get", 3), ("Kid.Own", "Left.Own", 9), ("Grandkid.Get", "Right.Get", 13), ("Grandkid.Dee*", "Base.Deep", 4)):
+            found, result = self.ask("what", asked)
+            self.assertEqual([(f["name"], f["line"]) for f in found], [(name, line)], asked)
+            self.assertIn(f"{asked} is inherited: {name}", result.stderr)
+        found, result = self.ask("uses", "Kid.Deep")
+        self.assertEqual((result.returncode, [f["line"] for f in found]), (0, [5, 26]))
+        self.assertEqual([f["line"] for f in self.ask("callers", "Kid.Get()")[0] if f["certain"]], [25])
+
+    def test_not_inherited(self):
+        for asked in ("Kid.Nope", "Kid.Deep()", "Kid.Base()", "Nobody.Deep", "Right.Own", ".Deep"):
+            result = duckq("uses", asked, folder=self.folder)
+            self.assertEqual(result.returncode, 1, asked)
+            self.assertIn("is not declared", result.stderr, asked)
+
+    def test_members_in_order(self):
+        found, _ = self.ask("members", "Kid")
+        self.assertEqual([(m["name"], m.get("overridden", False)) for m in found],
+                         [("Kid.Mine", False), ("Left.Own", False), ("Base.Get", False), ("Base.Deep", False), ("Right.Get", True)])
 
 
 if __name__ == "__main__":

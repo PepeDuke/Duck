@@ -649,6 +649,76 @@ std::vector<Use> indirectCalls(const Relations &relations, const std::vector<Tar
     return Relations::united(std::move(all));
 }
 
+std::string namesOf(const std::vector<Target> &targets) {
+    std::string text;
+    for (const auto &t : targets) text += (text.empty() ? "" : ", ") + t.name;
+    return text;
+}
+// The parents of a container, as it lists them.
+std::vector<Target> parentsOf(const Relations &relations, const Target &target) {
+    std::vector<Target> to, parents;
+    auto uses = relations.usedBy({target}, Parents, to);
+    std::stable_sort(uses.begin(), uses.end(), [](const Use &a, const Use &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
+    std::set<size_t> listed;
+    for (const auto &use : uses)
+        if (listed.insert(use.target).second) parents.push_back(to[use.target]);
+    return parents;
+}
+// A container and all it inherits from, in the order the compiler looks for a
+// member: itself, then each parent left to right, depth first.
+std::vector<Target> lineage(const Relations &relations, const Target &container) {
+    std::vector<Target> line;
+    std::function<void(const Target &)> add = [&](const Target &one) {
+        if (std::any_of(line.begin(), line.end(), [&](const Target &t) { return t.name == one.name && t.file == one.file; })) return;
+        line.push_back(one);
+        for (const auto &parent : parentsOf(relations, one)) add(parent);
+    };
+    add(container);
+    return line;
+}
+// What a container itself declares, in the order of the code.
+std::vector<Target> membersOf(const Relations &relations, const Target &owner) {
+    auto members = relations.targets([&](const ModuleLinks &links) { return links.inside(owner.name); }, [&](const Unit &unit, std::uint32_t id) {
+        const auto &s = unit.links().symbol(id);
+        if (!shared(s.kind) || s.kind == SymbolKind::AnyMethod || s.kind == SymbolKind::Script || s.kind == SymbolKind::Macro) return false;
+        const auto name = unit.links().text(s.name);
+        if (name.size() <= owner.name.size() || name.compare(0, owner.name.size(), owner.name) != 0 || name[owner.name.size()] != '.' ||
+            name.find('.', owner.name.size() + 1) != std::string_view::npos) return false;
+        const size_t u = size_t(&unit - relations.units.data());
+        return std::any_of(owner.ids.begin(), owner.ids.end(), [&](const auto &own) { return own.first == u; });
+    });
+    std::stable_sort(members.begin(), members.end(), [](const Target &a, const Target &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
+    return members;
+}
+bool inheritable(SymbolKind kind) {
+    return kind != SymbolKind::Constructor && kind != SymbolKind::Destructor && kind != SymbolKind::Test && kind != SymbolKind::Container && kind != SymbolKind::Enum;
+}
+// What a name like Kid.Get means when Kid only inherits it.
+std::vector<Target> inherited(const Relations &relations, std::string name) {
+    const bool function = name.size() > 2 && name.compare(name.size() - 2, 2, "()") == 0;
+    if (function) name.resize(name.size() - 2);
+    const auto dot = name.rfind('.');
+    if (dot == std::string::npos || !dot) return {};
+    const auto last = name.substr(dot + 1);
+    size_t others = 0;
+    std::vector<Target> found;
+    for (const auto &container : relations.named(name.substr(0, dot), others)) {
+        if (container.kind != SymbolKind::Container) continue;
+        std::set<std::string> seen; // The first one of a name hides the rest.
+        for (const auto &owner : lineage(relations, container)) {
+            std::set<std::string> here;
+            for (auto &member : membersOf(relations, owner)) {
+                const std::string own(lastPart(member.name));
+                if (!inheritable(member.kind) || (function && !callable(member.kind)) || seen.count(own) || !nameMatches(last, own)) continue;
+                here.insert(own);
+                if (std::none_of(found.begin(), found.end(), [&](const Target &t) { return t.ids == member.ids; })) found.push_back(std::move(member));
+            }
+            seen.insert(here.begin(), here.end());
+        }
+    }
+    return found;
+}
+
 struct Asked {
     std::string written;
     std::string name;            // Its last part, to look for without the compiler.
@@ -671,6 +741,7 @@ Asked ask(const std::string &written, Relation relation, Relations &relations, c
     one.targets = relations.named(written, others);
     if (others) one.note = counted(others, "other name") + (others == 1 ? " ends" : " end") + " in ." + written + "; write more of one, as Player.Health, to ask about it";
     one.name = lastPart(written.substr(0, open));
+    if (one.targets.empty() && !(one.targets = inherited(relations, written)).empty()) one.note = written + " is inherited: " + namesOf(one.targets);
     return one;
 }
 
@@ -803,17 +874,6 @@ std::vector<std::string> commentAbove(const Target &t, Index &index) {
     }
     return lines;
 }
-std::string namesOf(const std::vector<Target> &targets) {
-    std::string text;
-    for (const auto &t : targets) text += (text.empty() ? "" : ", ") + t.name;
-    return text;
-}
-std::vector<Target> parentsOf(const Relations &relations, const Target &target) {
-    std::vector<Target> to;
-    relations.usedBy({target}, Parents, to);
-    return to;
-}
-
 size_t answerWhat(Answer &answer, const Asked &one) {
     auto &relations = answer.relations;
     if (one.targets.empty()) {
@@ -864,28 +924,16 @@ size_t answerMembers(Answer &answer, const Asked &one) {
     }
     size_t count = 0;
     for (const auto &asked : one.targets) {
-        std::vector<Target> line{asked}; // It, then its parents, nearest first.
+        const auto line = lineage(relations, asked);
         std::set<std::string> seen;
         for (size_t i = 0; i < line.size(); ++i) {
-            const auto owner = line[i];
-            for (auto &parent : parentsOf(relations, owner))
-                if (std::none_of(line.begin(), line.end(), [&](const Target &t) { return t.name == parent.name && t.file == parent.file; })) line.push_back(std::move(parent));
-            auto members = relations.targets([&](const ModuleLinks &links) { return links.inside(owner.name); }, [&](const Unit &unit, std::uint32_t id) {
-                const auto &s = unit.links().symbol(id);
-                if (!shared(s.kind) || s.kind == SymbolKind::AnyMethod || s.kind == SymbolKind::Script || s.kind == SymbolKind::Macro) return false;
-                const auto name = unit.links().text(s.name);
-                if (name.size() <= owner.name.size() || name.compare(0, owner.name.size(), owner.name) != 0 || name[owner.name.size()] != '.' ||
-                    name.find('.', owner.name.size() + 1) != std::string_view::npos) return false;
-                const size_t u = size_t(&unit - relations.units.data());
-                return std::any_of(owner.ids.begin(), owner.ids.end(), [&](const auto &own) { return own.first == u; });
-            });
-            std::stable_sort(members.begin(), members.end(), [](const Target &a, const Target &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
+            const auto &owner = line[i];
+            const auto members = membersOf(relations, owner);
             const bool inherited = i != 0;
             if (!answer.output.json && !answer.output.count) answer.heading(owner, {}, inherited ? "  (inherited by " + asked.name + ")" : "");
             for (const auto &member : members) {
                 // Constructors and tests are not passed on.
-                if (inherited && (member.kind == SymbolKind::Constructor || member.kind == SymbolKind::Destructor || member.kind == SymbolKind::Test ||
-                                  member.kind == SymbolKind::Container || member.kind == SymbolKind::Enum)) continue;
+                if (inherited && !inheritable(member.kind)) continue;
                 const std::string name(lastPart(member.name));
                 const bool hidden = inherited && seen.count(name) != 0;
                 if (member.kind != SymbolKind::Constructor) seen.insert(name);

@@ -266,7 +266,8 @@ void describe(std::ostream &error, const ReadSummary &summary) {
     if (summary.partly) error << "; " << summary.partly << " shown in part";
     if (summary.named) error << "; " << summary.named << " by name only";
     if (summary.dropped) error << "; " << summary.dropped << " left out";
-    if (summary.named || summary.dropped) error << ". Narrow the search with `in`, or use --full";
+    if (summary.named || summary.dropped) error << (summary.crowded ? ". The lines asked for take most of the answer: search again without them, or use --full"
+                                                                  : ". Narrow the search with `in`, or use --full");
     error << '\n';
 }
 

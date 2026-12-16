@@ -216,6 +216,10 @@ exactly that name, only it is meant, and a note counts the rest. `()` asks for a
 function, so `Player` is the container and `Player()` its constructors. A name can have
 wildcards.
 
+A member can be named through a container that only inherits it: `Boss.Health` is
+`Unit.Health` when Boss gets it from there, and a note says so. With several parents it
+is the one the compiler takes: each parent left to right, with all it inherits.
+
 A place names anything, also locals and parameters, which have no name of their own:
 `duckq uses Game/Player.dk:88:14` is about the name at line 88, column 14. The column
 can be left out when the line declares something or has only one name.
