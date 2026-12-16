@@ -12,7 +12,7 @@ reject, or worse, to run differently. The Duck API is described in the
 | `DB.dk` | The Duck API: `DB.Open`, `DbConnection`, `DbStatement`, `DbRows`, `DbError`. |
 | `DB.cpp`, `DB.h` | The native runtime: connections, parameters, cursors, transactions, both drivers. |
 | `Sql.cpp`, `Sql.h` | The translator. |
-| `vendor/sqlite` | SQLite 3.55.0, the amalgamation, public domain. |
+| `vendor/sqlite` | SQLite 3.55.0, the amalgamation, public domain. Not in git: CMake downloads it ([Vendor.cmake](../../Vendor.cmake)). |
 
 duckc checks `SQL"..."` literals with the same translator while it compiles,
 for every database, without a connection: everything on this page except the

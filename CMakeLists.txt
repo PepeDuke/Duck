@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(Duck VERSION 0.1.0 LANGUAGES C CXX)
+include(Vendor.cmake)
 
 set(DUCK_COMPILER_SOURCES
   Lexer.cpp Preprocessor.cpp Parser.cpp Frontend.cpp Symbols.cpp
@@ -131,6 +132,18 @@ if(BUILD_TESTING)
       target_link_libraries(duck_db_check PRIVATE m ${CMAKE_DL_LIBS} Threads::Threads)
     endif()
   endif()
+  # The cryptography under HTTP/3.
+  if(TARGET duck_quic)
+    add_executable(duck_quic_check Tests/Quic/primitives.cpp)
+    target_link_libraries(duck_quic_check PRIVATE duck_quic)
+    if(WIN32)
+      set_property(TARGET duck_quic_check PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+      target_compile_definitions(duck_quic_check PRIVATE _CRT_SECURE_NO_WARNINGS)
+      target_link_libraries(duck_quic_check PRIVATE ws2_32 bcrypt ncrypt crypt32)
+    else()
+      target_link_libraries(duck_quic_check PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    endif()
+  endif()
   add_executable(duck_math_eval Tests/DeterministicMathEval.cpp)
   target_include_directories(duck_math_eval PRIVATE Compiler/Private)
   target_link_libraries(duck_math_eval PRIVATE duck_compiler)
@@ -203,6 +216,25 @@ if(BUILD_TESTING)
         add_test(NAME compiler.http_server COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/Tests/http_server.py --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG}
           --openssl ${DUCK_OPENSSL})
+        # HTTP/3 is tested with a client written by others: aioquic.
+        set(DUCK_AIOQUIC_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "A Python with aioquic, for the HTTP/3 tests")
+        add_test(NAME compiler.http3_server COMMAND ${DUCK_AIOQUIC_PYTHON}
+          ${CMAKE_CURRENT_SOURCE_DIR}/Tests/http3_server.py --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG}
+          --openssl ${DUCK_OPENSSL})
+        add_test(NAME compiler.http3_client COMMAND ${DUCK_AIOQUIC_PYTHON}
+          ${CMAKE_CURRENT_SOURCE_DIR}/Tests/http3_client.py --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG}
+          --openssl ${DUCK_OPENSSL})
+        add_test(NAME quic.primitives COMMAND ${DUCK_AIOQUIC_PYTHON}
+          ${CMAKE_CURRENT_SOURCE_DIR}/Tests/Quic/primitives.py $<TARGET_FILE:duck_quic_check>)
+        set_tests_properties(compiler.http3_server quic.primitives PROPERTIES SKIP_RETURN_CODE 77)
+        # With the Emscripten SDK and a browser, the client also runs there.
+        set(webtransport_web)
+        if(DEFINED ENV{EMSDK} AND DUCK_EMCC AND DUCK_BROWSER)
+          set(webtransport_web --builder $<TARGET_FILE:duck> --emcc ${DUCK_EMCC} ${duck_test_browser})
+        endif()
+        add_test(NAME compiler.webtransport COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/Tests/webtransport.py --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG}
+          --openssl ${DUCK_OPENSSL} ${webtransport_web})
       else()
         add_test(NAME compiler.http_server COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/Tests/http_server.py --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG})

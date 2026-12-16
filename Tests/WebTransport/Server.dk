@@ -1,0 +1,224 @@
+// The server of webtransport.py: one HttpServer that takes WebTransport
+// sessions. What a session does depends on the path it asked for.
+Line
+{
+    WebTransportStream* Stream :: null
+    byte [] Waiting           // read, and not written back yet
+    bool Ended
+    bool Finished
+
+    // Echoes what arrives. False when there is nothing left to do.
+    bool Pump()
+    {
+        byte [4096] room
+        byte [] chunk
+        for b : room
+            chunk += b
+        while !Ended && Waiting.Len < 65536
+        {
+            int n = Stream.Read(chunk)
+            if n == -2
+                break
+            if n == -1
+                return false
+            if n == 0
+                Ended = true
+            for i : 0; i < n; i++
+                Waiting += chunk[i]
+        }
+        byte [] data
+        for b : Waiting
+            data += b
+        int sent = 0
+        while sent < data.Len
+        {
+            int n = Stream.WriteAt(data, sent)
+            if n == -1
+                return false
+            if n < 0
+                break
+            sent += n
+        }
+        Waiting = {}
+        for i : sent; i < data.Len; i++
+            Waiting += data[i]
+        if Waiting.Len > 0
+            return true
+        if Ended && !Finished
+            Finished = Stream.FinishWrite()
+        return !Finished
+    }
+}
+
+Peer
+{
+    WebTransportSession* Session :: null
+    name Path
+    Line [] Lines
+
+    // Writes `count` bytes 0, 1, 2 ... to a new stream of the session, and ends it.
+    SendStream(int count)
+    {
+        stream :: Session.OpenStream()
+        byte [] data
+        for i : 0; i < count; i++
+            data += (byte)(i & 255)
+        int sent = 0
+        while sent < count && stream.Status() == 1
+        {
+            int n = stream.WriteAt(data, sent)
+            if n > 0
+                sent += n
+            else
+                Sleep(0.001)
+        }
+        stream.FinishWrite()
+        // Give it the time to arrive before its owner goes.
+        byte [] end = {0}
+        for i : 1...2000
+        {
+            if stream.Read(end) != -2
+                break
+            Sleep(0.001)
+        }
+    }
+
+    // False once the session is over.
+    bool Pump()
+    {
+        if Session.Status() == -1
+            return false
+        byte [] packet
+        for i : 1...1500
+            packet += (byte)0
+        int n = Session.ReceiveDatagram(packet)
+        while n >= 0
+        {
+            if Path == "/close"
+                return false
+            byte [] reply
+            for i : 0; i < n; i++
+                reply += packet[i]
+            if Path == "/flood"
+                for i : 0...199
+                {
+                    byte [] one = {(byte)i}
+                    Session.SendDatagram(one)
+                }
+            else
+                Session.SendDatagram(reply)
+            n = Session.ReceiveDatagram(packet)
+        }
+        bool more = true
+        while more
+        {
+            stream :: Session.NextStream()
+            more = stream != null
+            if more
+            {
+                Line line
+                line.Stream :: stream
+                Lines += ::line
+            }
+        }
+        for line : Lines
+            if !line.Pump()
+                Lines -= line
+        return true
+    }
+}
+
+State
+#{
+    int Accepted
+    int Ended
+    bool Running = true
+}
+
+Host
+{
+    HttpServer* Server :: null
+
+    Answer(Peer []& peers)
+    {
+        request :: Server.Next()
+        if !request
+            return
+        path : request.Path()
+        if !request.IsWebTransport()
+        {
+            if path == "/hash"
+                request.Reply(200, Server.CertificateHash(), "text/plain")
+            else if path == "/accepted"
+            {
+                // A session number that is no session's.
+                none :: Net.AcceptWebTransport(request.Session())
+                request.Reply(200, none == null && State.Accepted == State.Ended ? "all ended" | "some are open", "text/plain")
+            }
+            else if path == "/quit"
+            {
+                request.Reply(200, "bye", "text/plain")
+                State.Running = false
+            }
+            else
+                request.Reply(200, "a page", "text/plain")
+            return
+        }
+        if request.Protocol() != "HTTP/3" || request.Method() != "CONNECT"
+        {
+            request.Reply(500, "", "")
+            return
+        }
+        if path == "/refuse"
+        {
+            request.Reply(403, "not you", "text/plain")
+            return
+        }
+        if path == "/drop"
+            return
+        if path != "/echo" && path != "/push" && path != "/flood" && path != "/close"
+        {
+            request.Reply(404, "", "")
+            return
+        }
+        session :: Net.AcceptWebTransport(request.Session())
+        if !session
+            return
+        again :: Net.AcceptWebTransport(request.Session())
+        if again != null || !request.Replied()
+            Print("accepted twice")
+        State.Accepted++
+        Peer peer
+        peer.Path = path
+        peer.Session :: session
+        if path == "/push"
+            peer.SendStream(100000)
+        peers += ::peer
+    }
+}
+
+Main(string [] args)
+{
+    Host host
+    host.Server :: Http.ServeHttps((name)args[2], 0, (name)args[0], (name)args[1])
+    if !host.Server.IsListening() || !host.Server.ServesHttp3()
+    {
+        Print("no HTTP/3: " + host.Server.Error())
+        return
+    }
+    Print(host.Server.Port())
+    Print(host.Server.CertificateHash())
+    Print(null)
+    Peer [] peers
+    while State.Running
+    {
+        if host.Server.Wait(1)
+            host.Answer(peers)
+        for peer : peers
+            if !peer.Pump()
+            {
+                State.Ended++
+                peers -= peer
+            }
+    }
+}

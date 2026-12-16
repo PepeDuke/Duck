@@ -1,0 +1,390 @@
+// The client of webtransport.py: the same source for Windows, Linux and, with
+// JSPI, a browser.
+#define WEB false
+
+#if WEB
+{
+    // Sleep keeps a page busy; this lets it work.
+    extern "C" void emscripten_sleep(uint milliseconds)
+    Nap(double seconds) { emscripten_sleep((uint)(seconds * 1000.0)) }
+}
+#else
+{
+    Nap(double seconds) { Sleep(seconds) }
+}
+
+Checks
+#{
+    int Passed
+    int Failed
+
+    Expect(bool ok, name label)
+    {
+        if ok
+            Passed++
+        else
+        {
+            Failed++
+            Print("FAILED: " + label)
+        }
+    }
+}
+
+// What callbacks saw. They run beside Main on Windows and Linux.
+Seen
+#{
+    int Opened
+    int Refused
+    int Datagrams
+    int DatagramEnd
+    int Bytes
+    int Sum
+    int StreamEnd
+    int Wrong
+}
+
+byte [] Numbers(int count)
+{
+    byte [] data
+    for i : 0; i < count; i++
+        data += (byte)(i % 251)
+    return data
+}
+
+Link
+{
+    WebTransportSession* Session :: null
+
+    bool Opens()
+    {
+        for i : 1...5000
+        {
+            if Session.Status() != 0
+                break
+            Nap(0.001)
+        }
+        return Session.Status() == 1
+    }
+}
+
+Wire
+{
+    WebTransportStream* Stream :: null
+
+    // Sends `count` bytes on the stream, ends it, and reads them back.
+    bool Echoes(int count)
+    {
+        data : Numbers(count)
+        back : Numbers(4096)
+        int sent = 0
+        int got = 0
+        bool right = true
+        bool finished = false
+        bool ended = false
+        for spins : 1...30000
+        {
+            bool idle = true
+            if sent < count
+            {
+                int n = Stream.WriteAt(data, sent)
+                if n == -1
+                    return false
+                if n > 0
+                {
+                    sent += n
+                    idle = false
+                }
+            }
+            else if !finished && Stream.Status() == 1
+                finished = Stream.FinishWrite()
+            int n = Stream.Read(back)
+            if n == -1
+                return false
+            if n == 0
+            {
+                ended = true
+                break
+            }
+            for i : 0; i < n; i++
+            {
+                right = right && back[i] == (byte)((got + i) % 251)
+                idle = false
+            }
+            if n > 0
+                got += n
+            if idle
+                Nap(0.001)
+        }
+        return ended && right && got == count
+    }
+}
+
+Polling(string url, string hash)
+{
+    Link session
+    session.Session :: Net.ConnectWebTransportPinned(url + "/echo", hash)
+    Checks.Expect(session.Session != null, "session made")
+    Wire early
+    early.Stream :: session.Session.OpenStream()
+    Checks.Expect(early.Stream != null, "a stream before the session is open")
+    Checks.Expect(session.Opens(), "session opens")
+    Checks.Expect(early.Echoes(10), "early stream")
+
+    Wire one
+    one.Stream :: session.Session.OpenStream()
+    Checks.Expect(one.Echoes(300000), "a long stream")
+    Wire empty
+    empty.Stream :: session.Session.OpenStream()
+    Checks.Expect(empty.Echoes(0), "an empty stream")
+    Checks.Expect(!empty.Stream.FinishWrite(), "finished once")
+    byte [] more = {1}
+    Checks.Expect(empty.Stream.Write(more) == -1, "no writing after the end")
+
+    // Datagrams, each with its number. Some may be lost, none may change.
+    limit : session.Session.MaxDatagramSize()
+    Checks.Expect(limit > 1000 && limit < 65536, "datagram limit")
+    byte [] large
+    for i : 0; i <= limit; i++
+        large += (byte)7
+    Checks.Expect(session.Session.SendDatagram(large) == -3, "a datagram too large")
+    bool [100] arrived
+    int count = 0
+    back : Numbers(2000)
+    for i : 0...99
+    {
+        byte [] packet = {(byte)i, 42, 43}
+        for tries : 1...1000
+        {
+            if session.Session.SendDatagram(packet) != -2
+                break
+            Nap(0.001)
+        }
+    }
+    for spins : 1...2000
+    {
+        if count == 100
+            break
+        int n = session.Session.ReceiveDatagram(back)
+        if n == -2
+            Nap(0.001)
+        else if n == 3 && back[1] == 42 && back[2] == 43 && !arrived[(int)back[0]]
+        {
+            arrived[(int)back[0]] = true
+            count++
+        }
+        else
+            Checks.Expect(false, "a datagram changed")
+    }
+    Checks.Expect(count > 80, "datagrams come back")
+    byte [] small = {1}
+    byte [] packet = {1, 2, 3}
+    session.Session.SendDatagram(packet)
+    int n = -2
+    for spins : 1...2000
+    {
+        n = session.Session.ReceiveDatagram(small)
+        if n != -2
+            break
+        Nap(0.001)
+    }
+    Checks.Expect(n == -3 && small[0] == 1, "a buffer too small")
+
+    // Many streams at once.
+    Wire first
+    first.Stream :: session.Session.OpenStream()
+    Wire second
+    second.Stream :: session.Session.OpenStream()
+    Checks.Expect(second.Echoes(5000) && first.Echoes(5000), "two streams")
+    bool all = true
+    for i : 1...150
+    {
+        Wire next
+        next.Stream :: session.Session.OpenStream()
+        all = all && next.Stream && next.Echoes(20)
+    }
+    Checks.Expect(all, "150 streams, one after another")
+
+    nothing :: session.Session.NextStream()
+    Checks.Expect(nothing == null, "no stream from the server")
+    session.Session.Close()
+    Checks.Expect(session.Session.Status() == -1 && first.Stream.Status() == -1, "closed")
+    late :: session.Session.OpenStream()
+    Checks.Expect(late == null && session.Session.SendDatagram(packet) == -1, "nothing after closing")
+}
+
+FromServer(string url, string hash)
+{
+    Link session
+    session.Session :: Net.ConnectWebTransportPinned(url + "/push", hash)
+    Checks.Expect(session.Opens(), "push session")
+    stream :: session.Session.NextStream()
+    for spins : 1...5000
+    {
+        if stream
+            break
+        Nap(0.001)
+        stream :: session.Session.NextStream()
+    }
+    Checks.Expect(stream != null, "the server's stream")
+    if stream
+    {
+        back : Numbers(4096)
+        int got = 0
+        int n = -2
+        bool right = true
+        for spins : 1...20000
+        {
+            n = stream.Read(back)
+            if n == 0 || n == -1
+                break
+            for i : 0; i < n; i++
+                right = right && back[i] == (byte)((got + i) & 255)
+            if n > 0
+                got += n
+            else
+                Nap(0.001)
+        }
+        Checks.Expect(n == 0 && got == 100000 && right, "what the server sent")
+        Checks.Expect(stream.FinishWrite(), "its other half")
+    }
+
+    // More datagrams in a row than one a frame.
+    Link flood
+    flood.Session :: Net.ConnectWebTransportPinned(url + "/flood", hash)
+    Checks.Expect(flood.Opens(), "flood session")
+    // Asked for, as a browser drops what arrives before its session is ready.
+    byte [] ask = {1}
+    flood.Session.SendDatagram(ask)
+    Nap(0.3)
+    back : Numbers(100)
+    int count = 0
+    while flood.Session.ReceiveDatagram(back) >= 0
+        count++
+    Checks.Expect(count > 100, "many datagrams without a wait")
+
+    // The server ends a session.Session.
+    Link ended
+    ended.Session :: Net.ConnectWebTransportPinned(url + "/close", hash)
+    Checks.Expect(ended.Opens(), "close session")
+    line :: ended.Session.OpenStream()
+    byte [] packet = {1}
+    for spins : 1...5000
+    {
+        if ended.Session.Status() == -1
+            break
+        ended.Session.SendDatagram(packet)
+        Nap(0.001)
+    }
+    Checks.Expect(ended.Session.Status() == -1 && line.Status() == -1, "the server closes")
+    Checks.Expect(ended.Session.ReceiveDatagram(packet) == -1, "no datagrams after the end")
+}
+
+Refusals(string url, string hash)
+{
+    string [] paths = {"/refuse", "/drop", "/missing"}
+    for path : paths
+    {
+        Link session
+        session.Session :: Net.ConnectWebTransportPinned(url + path, hash)
+        Checks.Expect(!session.Opens() && session.Session.Status() == -1, "refused: " + (name)path)
+    }
+    string wrong = "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"
+    Link other
+    other.Session :: Net.ConnectWebTransportPinned(url + "/echo", wrong)
+    Checks.Expect(!other.Opens(), "another certificate")
+    Link untrusted
+    untrusted.Session :: Net.ConnectWebTransport(url + "/echo")
+    Checks.Expect(!untrusted.Opens(), "a certificate nobody trusts")
+    Link bad
+    bad.Session :: Net.ConnectWebTransport("http://localhost/")
+    Checks.Expect(!bad.Session || !bad.Opens(), "only https")
+    none :: Net.ConnectWebTransportPinned(url + "/echo", "12")
+    Checks.Expect(none == null, "not a hash")
+    accepted :: Net.AcceptWebTransport(12345)
+    Checks.Expect(accepted == null, "nothing to accept")
+}
+
+Wait(int count)
+{
+    for spins : 1...5000
+    {
+        if Seen.StreamEnd >= count
+            return
+        Nap(0.001)
+    }
+}
+
+Callbacks(string url, string hash)
+{
+    Link session
+    session.Session :: Net.ConnectWebTransportPinned(url + "/echo", hash)
+    Checks.Expect(session.Session.OnConnect(@ (int status) { Seen.Opened += status }), "session callback")
+    Checks.Expect(!session.Session.OnConnect(@ (int status) { Seen.Wrong += 1 }), "only one")
+    Checks.Expect(session.Session.OnDatagram(@ (NetReceiveEvent& packet) {
+        if packet.Status == 2 && packet.Data[0] == 5 && packet.Data[1] == 6
+            Seen.Datagrams += 1
+        else if packet.Status == -1
+            Seen.DatagramEnd += 1
+        else
+            Seen.Wrong += 1
+    }), "datagram callback")
+    stream :: session.Session.OpenStream()
+    stream.OnReceive(@ (NetReceiveEvent& chunk) {
+        if chunk.Status > 0
+            Seen.Bytes += (int)chunk.Data.Len
+        else if chunk.Status == 0
+            Seen.StreamEnd += 1
+        else
+            Seen.Wrong += 1
+    })
+    Checks.Expect(session.Opens(), "callback session")
+    byte [] packet = {5, 6}
+    Checks.Expect(session.Session.ReceiveDatagram(packet) == -1, "the callback owns reading")
+    for i : 1...20
+        session.Session.SendDatagram(packet)
+    data : Numbers(20000)
+    int sent = 0
+    while sent < data.Len && stream.Status() >= 0
+    {
+        int n = stream.WriteAt(data, sent)
+        if n > 0
+            sent += n
+        else
+            Nap(0.001)
+    }
+    stream.FinishWrite()
+    Wait(1)
+    Nap(0.1)
+    Checks.Expect(Seen.Opened == 1, "opened once")
+    Checks.Expect(Seen.Bytes == 20000 && Seen.StreamEnd == 1, "stream through callbacks")
+    Checks.Expect(Seen.Datagrams > 10, "datagrams through callbacks")
+    late : session.Session.OnConnect(@ (int status) { Seen.Wrong += 1 })
+    Checks.Expect(!late, "the first was it")
+
+    Link refused
+    refused.Session :: Net.ConnectWebTransportPinned(url + "/refuse", hash)
+    refused.Session.OnConnect(@ (int status) { Seen.Refused += status })
+    for spins : 1...5000
+    {
+        if Seen.Refused != 0
+            break
+        Nap(0.001)
+    }
+    Checks.Expect(Seen.Refused == -1, "refusal through a callback")
+
+    session.Session.Close()
+    Nap(0.05)
+    Checks.Expect(Seen.DatagramEnd == 0 && Seen.Wrong == 0, "no callback after closing")
+}
+
+Main(string [] args)
+{
+    Polling(args[0], args[1])
+    FromServer(args[0], args[1])
+    Refusals(args[0], args[1])
+    Callbacks(args[0], args[1])
+    Print("passed")
+    Print(Checks.Passed)
+    Print("failed")
+    Print(Checks.Failed)
+}

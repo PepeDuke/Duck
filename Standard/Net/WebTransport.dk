@@ -1,7 +1,14 @@
+// WebTransport sessions, for every target: in a browser WebTransport.js makes
+// them of its own, on Windows and Linux Standard/Quic does. Both know the
+// duck_wt_ functions below.
+//
 // The owning handle unregisters callbacks on destruction. Registration copies
 // the Duck closures; a callback may safely close the stream that dispatched it.
 DuckWebNative #{
     extern "C" int Connect(string url) = "duck_wt_connect"
+    extern "C" int ConnectPinned(string url, string certificateHash) = "duck_wt_connect_pinned"
+    extern "C" int Accept(int session) = "duck_wt_accept"
+    extern "C" int Next(int session) = "duck_wt_next"
     extern "C" int Open(int session) = "duck_wt_open"
     extern "C" int Status(int id) = "duck_wt_status"
     extern "C" void Close(int id) = "duck_wt_close"
@@ -11,11 +18,6 @@ DuckWebNative #{
     extern "C" int Watch(int id, int kind, DuckWebHandler* source, void* store, void* dispatch, void* drop) = "duck_wt_watch"
     extern "C" DuckWebPacket* Scratch(int bytes) = "duck_wt_scratch"
     extern "C" void Release(DuckWebPacket* packet) = "duck_wt_release"
-}
-
-NetReceiveEvent {
-    byte [] Data
-    int Status
 }
 
 DuckWebPacket { byte [65535] Bytes }
@@ -127,11 +129,40 @@ WebTransportSession {
         WebTransportStream* stream(id)
         return ::stream
     }
+    // The oldest stream the other side opened that was not given yet; null
+    // when there is none. One it opened to send only cannot be written to.
+    WebTransportStream* NextStream() {
+        int id = DuckWebNative.Next(Handle.Id)
+        if id == 0 { return null }
+        WebTransportStream* stream(id)
+        return ::stream
+    }
 }
 
 Net #{
     WebTransportSession* ConnectWebTransport(string url) {
         int id = DuckWebNative.Connect(url)
+        if id == 0 { return null }
+        WebTransportSession* session(id)
+        return ::session
+    }
+
+    // Connects only to a server with exactly the certificate that has this
+    // SHA-256 (HttpServer.CertificateHash), which then needs no authority: for
+    // development and private servers. Browsers take only ECDSA certificates
+    // that are valid for 14 days at most.
+    WebTransportSession* ConnectWebTransportPinned(string url, string certificateHash) {
+        int id = DuckWebNative.ConnectPinned(url, certificateHash)
+        if id == 0 { return null }
+        WebTransportSession* session(id)
+        return ::session
+    }
+
+    // Takes the session a HttpServer's request asks for (its Session()); it
+    // is open from then on. Null when the client is gone, or the request was
+    // answered already. Never in a browser.
+    WebTransportSession* AcceptWebTransport(int requested) {
+        int id = DuckWebNative.Accept(requested)
         if id == 0 { return null }
         WebTransportSession* session(id)
         return ::session

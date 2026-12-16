@@ -1,6 +1,11 @@
 # Writes OUTPUT, a header with the interface file INPUT as text and a hash of
-# the library built with it. NAME starts the names of both.
+# the library built with it. NAME starts the names of both. QUIC is the engine
+# that library links, if it does.
 file(SHA256 "${LIBRARY}" HASH)
+if(QUIC)
+  file(SHA256 "${QUIC}" quic)
+  string(SHA256 HASH "${HASH}${quic}")
+endif()
 file(READ "${INPUT}" remaining)
 # MSVC limits a single string literal to 16 KiB.
 set(INTERFACE "")

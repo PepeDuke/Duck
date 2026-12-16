@@ -1,0 +1,6 @@
+// What a callback gets, as wasm64 has it. Net.dk's also says who sent a UDP
+// datagram, and when.
+NetReceiveEvent {
+    byte [] Data
+    int Status
+}

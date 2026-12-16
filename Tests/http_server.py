@@ -105,6 +105,7 @@ Main(string [] args)
 }
 '''
 
+HOST = "127.0.0.1"
 PORT = 0
 TLS = None  # an ssl context while the TLS phase runs
 PHASE = ""
@@ -119,7 +120,7 @@ def check(ok, label, detail=""):
 
 
 def connect(alpn=("http/1.1",)):
-    s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+    s = socket.create_connection((HOST, PORT), timeout=10)
     s.settimeout(10)
     if TLS:
         context = ssl.create_default_context(cafile=TLS)
@@ -316,7 +317,7 @@ def http1_tests():
     # A burst of connections that send nothing does not stop service.
     idle = []
     for _ in range(50):
-        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        s = socket.create_connection((HOST, PORT), timeout=10)
         idle.append(s)
     status, _, _ = exchange(b"GET /echo HTTP/1.1\r\nHost: t\r\n\r\n")
     check(status == 200, "service beside idle connections", status)
@@ -547,7 +548,7 @@ class H2:
 
 
 def h2_connect(settings=b""):
-    return H2(connect(("h2",)) if TLS else socket.create_connection(("127.0.0.1", PORT), timeout=10), settings)
+    return H2(connect(("h2",)) if TLS else socket.create_connection((HOST, PORT), timeout=10), settings)
 
 
 def h2_tests():
@@ -693,9 +694,9 @@ def curl_tests(ca):
     return True
 
 
-def run(*command, cwd=None):
+def run(*command, cwd=None, timeout=300):
     result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=300)
+                            timeout=timeout)
     if result.returncode != 0:
         raise RuntimeError(f"{command}: {result.stdout}{result.stderr}")
     return result
@@ -738,7 +739,7 @@ def phase(directory, name, arguments):
             status, _, _ = exchange(b"GET /echo HTTP/1.1\r\nHost: t\r\n\r\n")
             check(status == 200, "serving after reloads", status)
             # A plain-HTTP client on the HTTPS port is turned away.
-            with socket.create_connection(("127.0.0.1", PORT), timeout=10) as s:
+            with socket.create_connection((HOST, PORT), timeout=10) as s:
                 s.sendall(b"GET /echo HTTP/1.1\r\nHost: t\r\n\r\n")
                 check(closes(s), "plain http to https port")
         if server.poll() is not None:

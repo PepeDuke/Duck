@@ -15,8 +15,10 @@ implementation and its internal headers live in `Private/`.
 ## Build and run on Windows
 
 Prerequisites: CMake 3.20+, a C++17 compiler (the commands below use Visual
-Studio 2022 with its C++ tools and Windows SDK), and LLVM/Clang on PATH or
-installed at `C:\Program Files\LLVM`.
+Studio 2022 with its C++ tools and Windows SDK), LLVM/Clang on PATH or
+installed at `C:\Program Files\LLVM`, and Git. The first configure downloads
+the libraries named in [Vendor.cmake](../Vendor.cmake), which
+takes a connection; without one, put them there yourself.
 
 From the repository root in PowerShell:
 

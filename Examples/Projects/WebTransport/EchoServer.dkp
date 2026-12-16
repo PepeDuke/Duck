@@ -1,0 +1,6 @@
+version = 1
+[project]
+name = "EchoServer"
+entry = "server"
+[modules.server]
+sources = ["Server.dk"]

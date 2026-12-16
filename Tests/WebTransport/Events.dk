@@ -1,4 +1,4 @@
-// Regression fixture for the local HTTP/3 echo server in webtransport.py.
+// Callbacks and their lifetimes in a browser, without JSPI; run by webtransport.py.
 Handles {
     WebTransportSession* Session :: null
     WebTransportStream* First :: null
@@ -49,9 +49,9 @@ Probe #{
             Done()
         }
     }
-    Start(string url) {
+    Start(string url, string hash) {
         @start Run
-        State.Session :: Net.ConnectWebTransport(url)
+        State.Session :: Net.ConnectWebTransportPinned(url + "/echo", hash)
         State.First :: State.Session.OpenStream()
         State.Second :: State.Session.OpenStream()
         State.First.OnReceive(@ (NetReceiveEvent& event) { FirstData(event) })
@@ -65,7 +65,7 @@ Probe #{
         discarded : State.Session.OpenStream()
         discarded.OnConnect(@ (int status) { Print("callback after local close") })
         discarded.Close()
-        State.Rejected :: Net.ConnectWebTransport(url + "/missing")
+        State.Rejected :: Net.ConnectWebTransportPinned(url + "/missing", hash)
         State.Rejected.OnConnect(@ (int status) {
             if status != -1 { Print("wrong rejection status") }
             State.Rejected = null
@@ -73,4 +73,4 @@ Probe #{
         })
     }
 }
-Main(string [] args) { Probe.Start(args[0]) }
+Main(string [] args) { Probe.Start(args[0], args[1]) }

@@ -2,5 +2,7 @@ version = 1
 [project]
 name = "Echo"
 entry = "client"
+[defines]
+WEB = true
 [modules.client]
 sources = ["Client.dk"]

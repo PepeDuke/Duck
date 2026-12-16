@@ -1,4 +1,9 @@
-// The endpoint echoes a stream after FIN and echoes each datagram.
+// Opens a session to Server.dk, which echoes a stream after its end and each
+// datagram. Arguments: the URL, and the certificate's hash when no authority
+// signed it.
+//
+// It is built for a browser. For Windows or Linux, build Echo.dkp with
+// --define WEB=false: there the program ends with Main, so Main waits.
 Client {
     WebTransportSession* Session :: null
     WebTransportStream* Stream :: null
@@ -10,20 +15,24 @@ Client {
 App #{
     [@Network]
     Client State
+    bool Over
 
     Stop() {
         if State.StreamDone && State.DatagramDone {
             Print("echo complete")
             @end Network
+            Over = true
         }
     }
     Failed(string reason) {
         Print(reason)
         @end Network
+        Over = true
     }
-    Start(string url) {
+    Start(string url, string certificateHash) {
         @start Network
-        State.Session :: Net.ConnectWebTransport(url)
+        if certificateHash == "" { State.Session :: Net.ConnectWebTransport(url) }
+        else { State.Session :: Net.ConnectWebTransportPinned(url, certificateHash) }
         if !State.Session {
             Failed("session setup failed")
             return
@@ -82,6 +91,13 @@ App #{
 }
 
 Main(string [] args) {
-    if args.Len == 1 { App.Start(args[0]) }
-    else { App.Start("https://localhost:4433/echo") }
+    string url = "https://localhost:4433/echo"
+    string certificateHash = ""
+    if args.Len > 0 { url = args[0] }
+    if args.Len > 1 { certificateHash = args[1] }
+    App.Start(url, certificateHash)
+    #if !WEB
+    {
+        while !App.Over { Sleep(0.01) }
+    }
 }

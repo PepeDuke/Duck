@@ -9,6 +9,11 @@
 //            DUCK_LIBCURL environment variable names another file), so a
 //            program that never makes a request does not need it.
 //
+// HTTP/3 is Duck's own on both (Standard/Quic). A request uses it when the
+// server offered it (Alt-Svc) and a connection for it was made, which is
+// tried beside the requests, so a network that blocks UDP delays nothing.
+// Programs with a proxy stay with the system's client.
+//
 // Certificates are always checked. Trust(file) makes a request accept only
 // the certificate authorities in that PEM file instead of the system's: for
 // a development server or a private service. Such a request does not follow
@@ -21,7 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <new>
+#include "../Quic/Http3.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -44,32 +49,10 @@ enum Error { None = 0, BadUrl, Connect, Tls, Timeout, TooLarge, Canceled, Unavai
 
 constexpr int MaxWorkers = 16;
 
-// ---------------------------------------------------------------- buffer --
-
-struct Buffer {
-  char *data = nullptr;
-  size_t size = 0, capacity = 0;
-};
-
-bool append(Buffer &b, const void *bytes, size_t n) {
-  if (b.size + n + 1 > b.capacity) {
-    size_t grown = b.capacity ? b.capacity * 2 : 4096;
-    while (grown < b.size + n + 1) grown *= 2;
-    char *moved = static_cast<char *>(realloc(b.data, grown));
-    if (!moved) return false;
-    b.data = moved;
-    b.capacity = grown;
-  }
-  if (n) memcpy(b.data + b.size, bytes, n);
-  b.size += n;
-  b.data[b.size] = 0;
-  return true;
-}
-
-void freeBuffer(Buffer &b) {
-  free(b.data);
-  b = Buffer();
-}
+using duck_quic::append;
+using duck_quic::appendText;
+using duck_quic::Buffer;
+using duck_quic::freeBuffer;
 
 char *copyText(const char *text, int64_t size) {
   char *copy = static_cast<char *>(malloc(size_t(size) + 1));
@@ -88,6 +71,7 @@ struct Request {
   char *method = nullptr, *url = nullptr, *trust = nullptr;
   Buffer headers;  // "Name: value\r\n" lines
   Buffer body;
+  bool requireHttp3 = false;
   int timeout = 30000;                    // milliseconds, for the whole request
   int64_t maxSize = 64ll * 1024 * 1024;   // response body bytes
   // Shared, under the pool's lock.
@@ -95,6 +79,7 @@ struct Request {
   State state = New;
   bool canceled = false;
   Request *next = nullptr;
+  duck_quic::Http3Call *call = nullptr;  // while it runs over HTTP/3
 #ifdef _WIN32
   HINTERNET handle = nullptr;  // while WinHTTP runs it, so Cancel can close it
 #endif
@@ -170,6 +155,8 @@ void drop(Request *r) {
 }
 
 void perform(Request *r);
+// The response to `url` (after redirects) is here: does its server offer HTTP/3?
+void learnHttp3(Request *r, const char *url);
 
 void runWorker() {
   enter();
@@ -378,7 +365,7 @@ bool trusted(Request *r, HINTERNET request) {
   return ok;
 }
 
-void perform(Request *r) {
+void performSystem(Request *r) {
   enter();
   if (!session) {
     session = WinHttpOpen(L"Duck", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -499,6 +486,14 @@ void perform(Request *r) {
       ok = false;
     }
   }
+  if (ok && secure) {
+    wchar_t final[2048];
+    DWORD size = sizeof final;
+    Buffer narrow;
+    if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, final, &size)) appendNarrow(narrow, final, int(wcslen(final)));
+    if (narrow.data) learnHttp3(r, narrow.data);
+    freeBuffer(narrow);
+  }
   free(headers);
   enter();
   // Cancel may have closed it already, to interrupt a call above.
@@ -508,12 +503,24 @@ void perform(Request *r) {
   WinHttpCloseHandle(connection);
 }
 
-void interrupt(Request *r) {
+void interruptSystem(Request *r) {
   if (r->handle) {
     WinHttpCloseHandle(r->handle);
     r->handle = nullptr;
   }
 }
+
+// Whether the system's client goes through a proxy.
+bool hasProxy() {
+  WINHTTP_PROXY_INFO info = {};
+  if (!WinHttpGetDefaultProxyConfiguration(&info)) return false;
+  const bool named = info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+  if (info.lpszProxy) GlobalFree(info.lpszProxy);
+  if (info.lpszProxyBypass) GlobalFree(info.lpszProxyBypass);
+  return named;
+}
+
+constexpr bool FollowsToPlain = false;  // WinHTTP does not follow a redirect from https to http
 
 #else
 // ---------------------------------------------------------------- libcurl --
@@ -530,7 +537,7 @@ enum : int {
   OPT_MAXREDIRS = 68, OPT_HEADERFUNCTION = 20079, OPT_CAPATH = 10097, OPT_NOSIGNAL = 99,
   OPT_ACCEPT_ENCODING = 10102, OPT_POSTFIELDSIZE_LARGE = 30120, OPT_TIMEOUT_MS = 155, OPT_CONNECTTIMEOUT_MS = 156,
   OPT_XFERINFOFUNCTION = 20219, OPT_PROTOCOLS_STR = 10318, OPT_REDIR_PROTOCOLS_STR = 10319,
-  INFO_RESPONSE_CODE = 0x200002, GLOBAL_DEFAULT = 3,
+  INFO_RESPONSE_CODE = 0x200002, INFO_EFFECTIVE_URL = 0x100001, GLOBAL_DEFAULT = 3,
   E_OK = 0, E_UNSUPPORTED_PROTOCOL = 1, E_URL_MALFORMAT = 3, E_COULDNT_RESOLVE_PROXY = 5,
   E_COULDNT_RESOLVE_HOST = 6, E_COULDNT_CONNECT = 7, E_WRITE_ERROR = 23, E_OPERATION_TIMEDOUT = 28,
   E_SSL_CONNECT_ERROR = 35, E_ABORTED_BY_CALLBACK = 42, E_TOO_MANY_REDIRECTS = 47, E_GOT_NOTHING = 52,
@@ -621,7 +628,7 @@ int onProgress(void *user, int64_t, int64_t, int64_t, int64_t) {
   return canceled ? 1 : 0;
 }
 
-void perform(Request *r) {
+void performSystem(Request *r) {
   enter();
   const bool loaded = loadCurl();
   leave();
@@ -700,13 +707,378 @@ void perform(Request *r) {
     fail(r, error, "%s", errors[0] ? errors : curl.strerror(result));
   } else {
     r->status = int(status);
+    const char *final = nullptr;
+    if (curl.getinfo(c, INFO_EFFECTIVE_URL, &final) == E_OK && final) learnHttp3(r, final);
   }
   curl.cleanup(c);
   curl.slistFree(list);
 }
 
-void interrupt(Request *) {}  // the progress callback sees the flag
+void interruptSystem(Request *) {}  // the progress callback sees the flag
+
+bool hasProxy() {
+  static const char *const names[] = {"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"};
+  for (const char *name : names) {
+    const char *value = getenv(name);
+    if (value && *value) return true;
+  }
+  return false;
+}
+
+constexpr bool FollowsToPlain = true;
 #endif
+
+// ----------------------------------------------------------------- HTTP/3 --
+
+constexpr int MaxOrigins = 64;
+constexpr int MaxRedirects = 10;
+constexpr int ConnectMs = 2500;                    // for a connection that was lost since it last worked
+constexpr uint64_t TryMs = 10 * 1000;              // for a first connection, beside the requests
+constexpr uint64_t TryAgainMs = 5 * 60 * 1000;     // after HTTP/3 did not work
+
+// A server that offered HTTP/3: "for this host and port, use that UDP port".
+struct Origin {
+  char host[256];
+  int port, udp;
+  uint64_t until;      // when the offer ends; 0 for a free place
+  uint64_t tried;      // when a connection was last started
+  bool works, trying;  // `trying` since `tried`, with nothing known yet
+} origins[MaxOrigins];  // under the lock
+
+// Under the lock.
+Origin *originOf(const char *host, int port) {
+  const uint64_t time = nowMs();
+  for (Origin &o : origins)
+    if (o.until > time && o.port == port && !strcmp(o.host, host)) return &o;
+  return nullptr;
+}
+
+void lowerCase(char *text) {
+  for (; *text; ++text)
+    if (*text >= 'A' && *text <= 'Z') *text = char(*text + 32);
+}
+
+// Reads Alt-Svc: h3=":443"; ma=86400, h2="...". Only the same host counts.
+// Gives the UDP port, 0 without an offer, or -1 for "clear".
+int readOffer(const char *p, const char *end, const char *host, uint64_t &seconds) {
+  seconds = 24 * 60 * 60;
+  if (end - p == 5 && !memcmp(p, "clear", 5)) return -1;
+  while (p < end) {
+    while (p < end && (*p == ' ' || *p == ',' || *p == '\t')) ++p;
+    const bool ours = end - p > 4 && !memcmp(p, "h3=\"", 4);
+    int port = 0;
+    if (ours) {
+      p += 4;
+      const char *close = static_cast<const char *>(memchr(p, '"', size_t(end - p)));
+      if (!close) return 0;
+      const char *colon = close;
+      while (colon > p && *colon != ':') --colon;
+      const size_t size = size_t(colon - p);
+      bool same = *colon == ':' && (!size || size == strlen(host));
+      for (size_t i = 0; i < size && same; ++i) same = (p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]) == host[i];
+      for (const char *d = colon + 1; same && d < close; ++d) {
+        if (*d < '0' || *d > '9') same = false;
+        else if ((port = port * 10 + (*d - '0')) > 65535) same = false;
+      }
+      if (!same) port = 0;
+      p = close + 1;
+    }
+    // The rest of this offer: its parameters.
+    bool quoted = false;
+    for (; p < end && (quoted || *p != ','); ++p) {
+      if (*p == '"') quoted = !quoted;
+      if (!quoted && port && end - p > 3 && !memcmp(p, "ma=", 3)) {
+        seconds = 0;
+        for (const char *d = p + 3; d < end && *d >= '0' && *d <= '9' && seconds < 1000000000; ++d) seconds = seconds * 10 + uint64_t(*d - '0');
+      }
+    }
+    if (port) return port;
+  }
+  return 0;
+}
+
+void learnHttp3(Request *r, const char *url) {
+  size_t size = 0;
+  const char *offer = findHeader(r->responseHeaders, "alt-svc", 7, size);
+  if (!offer) return;
+  duck_quic::Http3Url at;
+  if (duck_quic::http3Url(url, at)) {
+    lowerCase(at.host);
+    uint64_t seconds = 0;
+    const int port = readOffer(offer, offer + size, at.host, seconds);
+    const bool proxy = hasProxy();
+    bool fresh = false;
+    enter();
+    Origin *o = originOf(at.host, at.port);
+    if (port > 0 && seconds) {
+      fresh = !o || o->udp != port;
+      if (!o) {  // the place whose offer ends first
+        o = &origins[0];
+        for (Origin &other : origins)
+          if (other.until < o->until) o = &other;
+        memcpy(o->host, at.host, sizeof o->host);
+        o->port = at.port;
+      }
+      if (fresh) {
+        o->udp = port;
+        o->works = false;
+        o->trying = !proxy;
+        o->tried = nowMs();
+      }
+      o->until = nowMs() + seconds * 1000;
+    } else if (port < 0 && o) {
+      o->until = 0;
+    }
+    leave();
+    if (fresh && !proxy) duck_quic::http3Prepare(at.host, port, r->trust);
+  }
+  freeBuffer(at.path);
+}
+
+// Whether the request may use HTTP/3 now, and over which UDP port.
+bool mayUseHttp3(const Request *r, const duck_quic::Http3Url &at, int &port) {
+  if (r->requireHttp3 || hasProxy()) return r->requireHttp3;
+  enter();
+  Origin *o = originOf(at.host, at.port);
+  const bool works = o && o->works;
+  bool ask = false;
+  if (o) {
+    port = o->udp;
+    const uint64_t since = nowMs() - o->tried;
+    if (!works && since > TryAgainMs) {
+      o->trying = true;
+      o->tried = nowMs();
+    } else if (since > TryMs) {
+      o->trying = false;
+    }
+    ask = !works && o->trying;
+  }
+  leave();
+  return works || (ask && duck_quic::http3Prepare(at.host, port, r->trust));
+}
+
+void remember(const duck_quic::Http3Url &at, bool works) {
+  enter();
+  if (Origin *o = originOf(at.host, at.port)) {
+    o->works = works;
+    o->trying = false;
+    if (!works) o->tried = nowMs();
+  }
+  leave();
+}
+
+bool sameHeader(const char *line, const char *name) {
+  for (; *name; ++name, ++line)
+    if ((*line >= 'A' && *line <= 'Z' ? *line + 32 : *line) != *name) return false;
+  return *line == ':';
+}
+
+// Takes the lines `drop` says out of the request's headers.
+template <class Drop> void dropHeaders(Request *r, Drop drop) {
+  Buffer kept;
+  for (const char *p = r->headers.data, *end = p + r->headers.size; p && p < end;) {
+    const char *e = strstr(p, "\r\n") + 2;
+    if (!drop(p)) append(kept, p, size_t(e - p));
+    p = e;
+  }
+  freeBuffer(r->headers);
+  r->headers = kept;
+}
+
+// What a redirect's Location means for the URL it came from.
+char *resolve(const duck_quic::Http3Url &at, const char *to, size_t size) {
+  Buffer url;
+  const char *hash = static_cast<const char *>(memchr(to, '#', size));
+  if (hash) size = size_t(hash - to);
+  const size_t schemeSize = strspn(to, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.");
+  if (schemeSize < size && schemeSize && to[schemeSize] == ':') {
+    append(url, to, size);
+    for (size_t i = 0; i < schemeSize; ++i)
+      if (url.data[i] >= 'A' && url.data[i] <= 'Z') url.data[i] = char(url.data[i] + 32);
+    return url.data;
+  }
+  appendText(url, "https:");
+  if (size >= 2 && to[0] == '/' && to[1] == '/') {
+    append(url, to, size);
+    return url.data;
+  }
+  appendText(url, "//");
+  appendText(url, at.authority);
+  const size_t query = strcspn(at.path.data, "?");
+  if (size && to[0] == '/') {
+  } else if (size && to[0] == '?') {
+    append(url, at.path.data, query);
+  } else if (!size) {
+    appendText(url, at.path.data);
+  } else {  // beside the last part of the path
+    size_t folder = query;
+    while (folder && at.path.data[folder - 1] != '/') --folder;
+    append(url, at.path.data, folder);
+    // "../" and "./" at its start, as servers write them.
+    const size_t root = strlen("https://") + strlen(at.authority) + 1;
+    while (size >= 2 && to[0] == '.' && (to[1] == '/' || (size >= 3 && to[1] == '.' && to[2] == '/'))) {
+      const size_t skip = to[1] == '/' ? 2 : 3;
+      if (skip == 3 && url.size > root) {
+        url.size--;
+        while (url.size > root && url.data[url.size - 1] != '/') url.size--;
+        url.data[url.size] = 0;
+      }
+      to += skip;
+      size -= skip;
+    }
+  }
+  append(url, to, size);
+  return url.data;
+}
+
+// Turns the request into the one its redirect asks for. False when it is not
+// to be followed: the response is the answer then.
+bool follow(Request *r, duck_quic::Http3Url &at) {
+  const int status = r->status;
+  if (r->trust || (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)) return false;
+  size_t size = 0;
+  const char *to = findHeader(r->responseHeaders, "location", 8, size);
+  char *url = to ? resolve(at, to, size) : nullptr;
+  const bool secure = url && !strncmp(url, "https://", 8);
+  if (!secure && !(url && FollowsToPlain && !strncmp(url, "http://", 7))) {
+    free(url);
+    return false;
+  }
+  if ((status == 303 && strcmp(r->method, "HEAD")) || ((status == 301 || status == 302) && !strcmp(r->method, "POST"))) {
+    char *get = copyText("GET", 3);
+    if (!get) {
+      free(url);
+      return false;
+    }
+    free(r->method);
+    r->method = get;
+    r->body.size = 0;
+    dropHeaders(r, [](const char *line) { return sameHeader(line, "content-type") || sameHeader(line, "content-length"); });
+  }
+  // What was meant for one server only stays with it.
+  duck_quic::Http3Url next;
+  const bool same = duck_quic::http3Url(url, next) && (lowerCase(next.host), !strcmp(next.host, at.host)) && next.port == at.port;
+  freeBuffer(next.path);
+  if (!same)
+    dropHeaders(r, [](const char *line) { return sameHeader(line, "authorization") || sameHeader(line, "cookie") || sameHeader(line, "host"); });
+  free(r->url);
+  r->url = url;
+  r->status = 0;
+  r->response.size = r->responseHeaders.size = 0;
+  return true;
+}
+
+enum class Outcome { Over, Redirect, UseSystem };
+
+Outcome performHttp3(Request *r, duck_quic::Http3Url &at, int port, int remaining) {
+  duck_quic::Http3Call call;
+  call.host = at.host;
+  call.port = port;
+  call.authority = at.authority;
+  call.method = r->method;
+  call.path = at.path.data;
+  call.trust = r->trust;
+  call.timeoutMs = remaining;
+  call.connectMs = r->requireHttp3 ? remaining : remaining / 2 < ConnectMs ? remaining / 2 : ConnectMs;
+  call.maxSize = r->maxSize;
+  bool agent = false;
+  char authority[300];
+  for (const char *p = r->headers.data, *end = p + r->headers.size; p && p < end;) {
+    const char *e = strstr(p, "\r\n") + 2;
+    if (sameHeader(p, "host")) {
+      snprintf(authority, sizeof authority, "%.*s", int(e - p - 2 - 6), p + 6);
+      call.authority = authority;
+    } else if (!sameHeader(p, "accept-encoding")) {  // the system's client decodes; this one gets it plain
+      append(call.headers, p, size_t(e - p));
+    }
+    agent = agent || sameHeader(p, "user-agent");
+    p = e;
+  }
+  if (!agent) appendText(call.headers, "User-Agent: Duck\r\n");
+  call.body = r->body;  // lent
+
+  enter();
+  const bool canceled = r->canceled;
+  if (!canceled) r->call = &call;
+  leave();
+  if (canceled) {
+    fail(r, Canceled, "the request was canceled");
+  } else {
+    duck_quic::http3Fetch(call);
+    enter();
+    r->call = nullptr;
+    leave();
+  }
+  Outcome outcome = Outcome::Over;
+  using Why = duck_quic::Http3Error;
+  if (canceled) {
+  } else if (call.error == Why::None) {
+    remember(at, true);
+    char line[32];
+    snprintf(line, sizeof line, "HTTP/3 %d\r\n", call.status);
+    r->status = call.status;
+    appendText(r->responseHeaders, line);
+    append(r->responseHeaders, call.responseHeaders.data, call.responseHeaders.size);
+    freeBuffer(r->response);
+    r->response = call.response;
+    call.response = Buffer();
+    if (follow(r, at)) outcome = Outcome::Redirect;
+    else learnHttp3(r, r->url);
+  } else {
+    // Another way is safe when the server cannot have acted on the request,
+    // or may act on it twice.
+    const bool again = call.unsent || (call.error == Why::Connect && (!strcmp(r->method, "GET") || !strcmp(r->method, "HEAD")));
+    const bool broken = call.error == Why::Connect || call.error == Why::Certificate || (call.error == Why::Timeout && call.unsent);
+    if (broken) remember(at, false);
+    if (broken && again && !r->requireHttp3) {
+      outcome = Outcome::UseSystem;
+    } else {
+      const int error = call.error == Why::Connect       ? Connect
+                        : call.error == Why::Certificate ? Tls
+                        : call.error == Why::Timeout     ? Timeout
+                        : call.error == Why::TooLarge    ? TooLarge
+                        : call.error == Why::Canceled    ? Canceled
+                                                         : Other;
+      fail(r, error, "%s", call.message);
+    }
+  }
+  freeBuffer(call.headers);
+  duck_quic::http3FreeCall(call);
+  return outcome;
+}
+
+void perform(Request *r) {
+  const uint64_t until = nowMs() + uint64_t(r->timeout);
+  for (int hops = 0;; ++hops) {
+    const uint64_t time = nowMs();
+    if (hops > MaxRedirects) return fail(r, Other, "more than 10 redirects");
+    if (time >= until) return fail(r, Timeout, "the request took longer than its timeout");
+    const int remaining = int(until - time);
+    duck_quic::Http3Url at;
+    const bool fits = duck_quic::http3Url(r->url, at);
+    lowerCase(at.host);
+    int port = at.port;
+    Outcome outcome = Outcome::UseSystem;
+    if (!fits && r->requireHttp3) {
+      fail(r, BadUrl, "HTTP/3 needs an https:// URL: %s", r->url);
+      outcome = Outcome::Over;
+    } else if (fits && mayUseHttp3(r, at, port)) {
+      outcome = performHttp3(r, at, port, remaining);
+    }
+    freeBuffer(at.path);
+    if (outcome == Outcome::Over) return;
+    if (outcome == Outcome::Redirect) continue;
+    const uint64_t after = nowMs();
+    r->timeout = after < until ? int(until - after) : 1;
+    return performSystem(r);
+  }
+}
+
+// Under the lock, when the request is canceled while it runs.
+void interrupt(Request *r) {
+  if (r->call) duck_quic::http3Cancel(*r->call);
+  interruptSystem(r);
+}
 
 bool unstarted(Request *r) {
   enter();
@@ -779,6 +1151,13 @@ int duck_http_set_trust(void *handle, const char *path, int64_t size) {
   free(r->trust);
   r->trust = copyText(path, size);
   return r->trust ? 1 : 0;
+}
+
+int duck_http_set_http3(void *handle) {
+  Request *r = static_cast<Request *>(handle);
+  if (!r || !unstarted(r)) return 0;
+  r->requireHttp3 = true;
+  return 1;
 }
 
 int duck_http_start(void *handle) {
@@ -884,6 +1263,15 @@ int duck_http_status(void *handle) {
 int duck_http_error(void *handle) {
   Request *r = finishedRequest(handle);
   return r ? r->error : None;
+}
+
+// From the status line, such as "HTTP/1.1 200 OK".
+const char *duck_http_protocol(void *handle, int64_t *size) {
+  Request *r = finishedRequest(handle);
+  const char *line = r && r->responseHeaders.data && r->error == None ? r->responseHeaders.data : "";
+  *size = int64_t(strcspn(line, " \r\n"));
+  if (*size == 8 && !memcmp(line, "HTTP/2.0", 8)) *size = 6;
+  return line;
 }
 
 const char *duck_http_message(void *handle, int64_t *size) {

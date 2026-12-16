@@ -105,6 +105,7 @@ struct BuildTarget {
     std::string triple, sysroot;
     // The target's standard libraries, for duckc --runtime; empty where there is none.
     std::array<std::string, duck::standard::LibraryCount> runtimes;
+    std::string quic; // The engine beside those that link it.
     fs::path folder;           // Under the build directory; empty for native.
 
     std::string duckcTarget() const { return wasm64 ? "wasm64" : isLinux ? "linux" : ""; }
@@ -126,6 +127,7 @@ struct BuildTarget {
         Strings parts{name, triple, sysroot};
         for (const auto& runtime : runtimes)
             if (!runtime.empty()) append(parts, toolIdentity(runtime));
+        if (!quic.empty()) append(parts, toolIdentity(quic));
         return parts;
     }
 };
@@ -161,6 +163,7 @@ static BuildTarget buildTarget(const std::string& name, const std::string& sysro
         const auto file = runtimes / (std::string("libduck_") + info.key + ".a");
         if (fs::is_regular_file(file)) target.runtimes[static_cast<size_t>(info.id)] = file.u8string();
     }
+    if (const auto quic = runtimes / duck::standard::quicFile(false); fs::is_regular_file(quic)) target.quic = quic.u8string();
     if (!target.cross) return target;
     const std::string key = cpu == "aarch64" ? "linux_arm64_sysroot" : "linux_sysroot";
     const std::string variable = cpu == "aarch64" ? "DUCK_LINUX_ARM64_SYSROOT" : "DUCK_LINUX_SYSROOT";

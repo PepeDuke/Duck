@@ -46,8 +46,9 @@ and native text arguments; see the
 |---|---|---|---|
 | Parallel execution | Automatic tasks and explicit `P` branches can use workers. | The same, on pthreads. | One thread runs the branches. The compiler still checks conflicting accesses and preserves joins. |
 | Built-in `file` API | Opens, reads, and writes local files. | The same, with UTF-8 paths. | The same calls, on the page's in-memory file system. |
-| TCP and UDP sockets | Connect or listen on TCP, bind UDP, and receive socket callbacks. | The same `Net` API, on POSIX sockets. | Browser pages cannot bind a listening port or open raw TCP/UDP sockets. Duck exposes WebTransport sessions, streams, and datagrams through `Net.ConnectWebTransport`. |
-| Standard libraries | `Net`, `Crypto`, `DB`, `Http` and `Json`. | The same. | `Crypto`, `Json` and `Http` requests (no `HttpServer`); `Net` is WebTransport; no `DB`. |
+| TCP and UDP sockets | Connect or listen on TCP, bind UDP, and receive socket callbacks. | The same `Net` API, on POSIX sockets. | Browser pages cannot bind a listening port or open raw TCP/UDP sockets. |
+| WebTransport | Connect with `Net.ConnectWebTransport`, or accept sessions through `HttpServer`. | The same. | Connect with the same calls. A page cannot accept sessions. |
+| Standard libraries | `Net`, `Crypto`, `DB`, `Http` and `Json`. | The same. | `Crypto`, `Json` and `Http` requests (no `HttpServer`); `Net` has only WebTransport; no `DB`. |
 | Stop requests | `P.Stopping` on Ctrl+C, Ctrl+Break, console close, logoff, shutdown. | `P.Stopping` on SIGTERM, SIGINT, SIGHUP. | Not applicable. |
 | Platform interop | Link x64 Windows libraries and call Win32 APIs. | Link ELF libraries and call the C library and POSIX APIs. `string` arrives as UTF-16 (`char16_t*`). | External functions need a wasm64 implementation or a JavaScript binding. Windowing and other OS-specific calls require browser equivalents. |
 | Running Duck unit tests | `duck test` and `duckc --test` build native test runners. | The same. | The Duck test runner is unavailable. Browser integration fixtures build and execute applications in Chromium. |
@@ -2006,13 +2007,17 @@ are separate programs. Build each with [Ping.dk](Examples/Networking/Ping.dk),
 start the server, and pass its printed port to the client. Both use two-byte
 TCP receive chunks to assemble the four-byte messages across callbacks.
 
-## Browser WebTransport
+## WebTransport
 
-On `wasm64`, `Net.ConnectWebTransport(string url)` opens a session to an HTTPS
-WebTransport server that supports unreliable datagrams. `session.OpenStream()`
+WebTransport carries reliable streams and unreliable datagrams over one
+encrypted HTTP/3 connection. It is how a game in a browser reaches its server,
+and the same client code runs on Windows, Linux and `wasm64`.
+
+`Net.ConnectWebTransport(string url)` opens a session to an `https://`
+address. `session.OpenStream()`
 opens a reliable bidirectional stream. Both return owning handles immediately,
 or null on setup failure. A stream can be requested while its session connects.
-Keep the owners alive across browser event-loop turns. The
+In a browser, keep the owners alive across event-loop turns. The
 [echo client](Examples/Projects/WebTransport/Client.dk) uses a named scope to
 keep its session and stream alive after `Main` returns.
 
@@ -2023,10 +2028,13 @@ keep its session and stream alive after `Main` returns.
 | `stream.OnReceive(handler)` | Calls a `func (NetReceiveEvent&)` for each chunk, in order. Positive `Status` counts bytes in `Data`. A final 0 means the peer finished writing, and -1 means receive failure. A chunk can contain part of a message or several messages. |
 | `session.OnDatagram(handler)` | The same handler signature delivers one whole datagram. Zero means an empty datagram. A final -1 ends delivery. |
 | `stream.Read(buffer)`, `stream.Write(buffer)` | Transfer up to 4096 bytes per call. `ReadAt(buffer, offset)` and `WriteAt(buffer, offset)` resume at a byte offset. Return the count, -2 to retry on a later turn, or -1 on error. A zero-byte read means end of stream. |
+| `session.NextStream()` | The oldest stream the other side opened that was not given yet, as an owning handle, or null. One opened for sending only cannot be written to. |
 | `stream.FinishWrite()` | Queue FIN after accepted writes. Returns true once. The peer can still send a reply. |
 | `session.SendDatagram(data)`, `session.ReceiveDatagram(buffer)` | Return the whole datagram size, -2 to retry, -1 on error, or -3 for an oversized datagram. An undersized receive buffer discards that packet and leaves the buffer unchanged. `MaxDatagramSize()` gives the send limit when ready. |
 
-Handlers run on the browser event loop. Registration returns false for a null
+Handlers run on the browser's event loop, and on Windows and Linux one at a
+time on a networking thread, where `Close()` waits for a running handler unless
+the handler itself called it. Registration returns false for a null
 or duplicate handler or a locally closed handle. An installed receive handler
 owns reads on its stream, or datagram reads on its session. Polling that same
 operation then returns -1. Each handle allows one outstanding write and copies
@@ -2037,12 +2045,58 @@ acceptance. Datagram delivery can be lost or reordered.
 may close or release its own handle. Closing a session also closes its streams.
 Callback data is valid during the call.
 
+### Accepting sessions
+
+Any [HTTPS server](#serving-http) takes WebTransport sessions, on Windows and
+Linux. One arrives as a request, so the path, a token or the page's origin is
+checked as for any other, and it is accepted or answered with an error:
+
+```c++
+request :: server.Next()
+if request.IsWebTransport()
+{
+    if request.Path() == "/play" && request.Header("origin") == "https://game.example"
+        session :: Net.AcceptWebTransport(request.Session())
+    else
+        request.Reply(403, "", "")
+}
+```
+
+Check `origin` when the session is trusted because of who the player is: any
+web page can make a visitor's browser connect. The accepted session is a
+`WebTransportSession` as a client has, and open at once.
+`AcceptWebTransport` gives null when the client has already gone.
+Wait for something from the client before sending it datagrams: a browser drops
+those that arrive before its side of the session is ready.
+
+### Certificates while developing
+
+Browsers refuse HTTP/3 to a certificate signed by an authority that was added
+on the computer, so a development server's is named by its hash instead:
+
+```c++
+Print(server.CertificateHash())                                    // server
+session :: Net.ConnectWebTransportPinned(url, "3a:5f:...")         // client
+```
+
+A pinned session accepts exactly that certificate and no other. Browsers take
+only ECDSA certificates valid for 14 days or less:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 13 \
+    -keyout key.pem -out certificate.pem -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"
+```
+
+The [echo server](Examples/Projects/WebTransport/Server.dk) and its client
+show all of it. WebTransport is still a draft standard: the server speaks the
+version of current Chrome and the later drafts.
+
 ## Cryptography
 
 The `Crypto` namespace provides what networked games
 need to protect their traffic: random keys, key exchange, encrypted packets,
 signed tokens and hashes. It is built on [Monocypher](https://monocypher.org)
-4.0.3 (CC0 or 2-clause BSD, vendored in `Standard/Crypto/vendor`), which is
+4.0.3 (CC0 or 2-clause BSD; CMake clones it into `Standard/Crypto/vendor`), which is
 audited and runs in constant time on secrets. As with `Net`, the compiler links
 the Crypto runtime automatically into programs that use it; keep
 `duck_crypto.lib` (Windows) or `libduck_crypto.a` (Linux) beside duckc when
@@ -2229,6 +2283,7 @@ put.Header("Authorization", "Bearer " + token)
 put.Text(json, "application/json")  // or Bytes(data, size, contentType)
 put.Timeout(5000)                   // the whole request, in ms; 30000 unless set
 put.MaxSize(1048576)                // the largest response body; 64 MB unless set
+put.RequireHttp3()                  // HTTP/3 or an error; see below
 put.Start()
 ```
 
@@ -2239,6 +2294,7 @@ put.Start()
 | `LastError()`, `Error()` | Why there is no response, as an `HttpError` (`None`, `BadUrl`, `Connect`, `Tls`, `Timeout`, `TooLarge`, `Canceled`, `Unavailable`, `Other`), and the system's explanation. |
 | `Response()`, `Length()`, `CopyResponse(data, size)` | The body as text, its size, or its bytes copied out. |
 | `ResponseHeader(key)` | A header's value, ignoring case; `""` when missing. |
+| `Protocol()` | What carried it: `"HTTP/1.1"`, `"HTTP/2"` or `"HTTP/3"`; `""` without a response. |
 | `Cancel()` | Stops it, with `Canceled`. Dropping a running request does too. |
 
 Certificates are always checked against the system's authorities.
@@ -2252,6 +2308,17 @@ first request runs (`apt install libcurl4`; `DUCK_LIBCURL` names another
 file), so a program that never makes a request does not need it; without it a
 request fails with `Unavailable`. At most 16 requests run at once, and more
 wait their turn.
+
+**HTTP/3** is used by itself, on Windows and Linux. A server offers it with an
+`Alt-Svc` header, as `Http.ServeHttps` does. The first request to a server
+goes the usual way, and once an HTTP/3 connection stands, later ones use that.
+A network that blocks UDP therefore costs no time. When HTTP/3 fails, requests
+go back to the usual way for five minutes. One that may have reached the
+server is sent again only when it is a `GET` or `HEAD`; another fails with
+`Connect`. `RequireHttp3()` uses HTTP/3 from the first request and never
+anything else, for a server known to have it. With a proxy set
+(`netsh winhttp`, or `https_proxy` on Linux), only such requests use HTTP/3.
+Responses over HTTP/3 are asked for uncompressed.
 
 ### Http in a browser
 
@@ -2267,6 +2334,9 @@ build. The browser makes some of the choices native code makes:
   `ResponseHeader` reads only the headers the server exposes
   (`Access-Control-Expose-Headers`), besides the usual ones such as
   `Content-Type`.
+- It chooses HTTP/3 itself: `RequireHttp3()` returns false. `Protocol()` is
+  `""` where the browser hides it, as for other origins without
+  `Timing-Allow-Origin`.
 - The browser chooses some headers itself, and drops some you add, such as
   `Host` and `Cookie`.
 - `Done()` works in every build, so poll it each frame. `Wait()` and
@@ -2281,8 +2351,8 @@ a page cannot accept connections. `Error()` says why.
 ### Serving HTTP
 
 `Http.ServeHttps(address, port, certificate, key)` starts an HTTPS server, and
-`Http.Serve(address, port)` a plain HTTP one. Both speak HTTP/1.1 and HTTP/2.
-A thread of its own accepts connections and reads requests, so the program
+`Http.Serve(address, port)` a plain HTTP one. Both speak HTTP/1.1 and HTTP/2, and
+the HTTPS one HTTP/3 too. Threads of its own accept connections and read requests, so the program
 takes whole requests when it is ready, and a game or service loop never blocks
 on a slow client:
 
@@ -2303,7 +2373,8 @@ while server.Wait(1000)                     // or server.Waiting() each frame
 | Request | |
 | --- | --- |
 | `Method()`, `Path()`, `Target()` | `"POST"`; the path, %-decoded; path and query as sent. |
-| `Protocol()` | `"HTTP/1.1"`, `"HTTP/1.0"` or `"HTTP/2"`. |
+| `Protocol()` | `"HTTP/1.1"`, `"HTTP/1.0"`, `"HTTP/2"` or `"HTTP/3"`. |
+| `IsWebTransport()`, `Session()` | Whether it asks for a [WebTransport session](#accepting-sessions), and what `Net.AcceptWebTransport` takes. |
 | `Query(key)`, `HasQuery(key)` | A query value, %-decoded (`+` is a space); `""` when missing. |
 | `Header(key)` | A request header, ignoring case. |
 | `Body()`, `Length()`, `CopyBody(data, size)` | The body as text, its size, or its bytes. Chunked bodies arrive whole. |
@@ -2313,7 +2384,7 @@ while server.Wait(1000)                     // or server.Waiting() each frame
 A request can be answered later: keep it in an owning field and `Reply` once
 the database answers. One dropped without a reply gets a 500, so no client
 waits forever. HTTP/1.1 answers the requests on one connection in order;
-HTTP/2 answers each as soon as it is replied to.
+HTTP/2 and HTTP/3 answer each as soon as it is replied to.
 
 The server is strict, because it faces the internet. It refuses malformed
 requests (400), bodies over `MaxBody(bytes)` (413, 1 MiB at first), headers
@@ -2321,8 +2392,8 @@ over 16 KiB (431), a `Content-Length` together with chunked encoding, and
 requests that take longer than the request timeout to arrive (408).
 `Timeouts(request, idle)` sets that timeout and how long an idle keep-alive
 connection stays open, in milliseconds (30000 and 60000 at first). It holds at
-most 1024 connections, and more wait to be accepted. An HTTP/2 connection
-takes at most 100 requests at once, and one that floods the server with
+most 1024 connections, and more wait to be accepted. An HTTP/2 or HTTP/3
+connection takes at most 100 requests at once, and one that floods the server with
 resets or control frames is closed.
 
 **HTTPS.** The certificate file is a PEM chain with the server's own
@@ -2342,8 +2413,18 @@ certificate is (`apt install libssl3`; `DUCK_LIBSSL` names another file): TLS
 1.2 and 1.3. TLS 1.0 and 1.1 are refused.
 
 A plain server takes HTTP/2 from a client that starts with it (prior
-knowledge), as a proxy such as Caddy can be told to use. HTTP/3 (QUIC) is not
-offered yet; to give clients HTTP/3, put Caddy in front.
+knowledge), as a proxy such as Caddy can be told to use.
+
+**HTTP/3** comes with `ServeHttps`, on the same port number over UDP: open
+that port in the firewall for UDP as well as TCP. Replies over HTTP/1.1 and
+HTTP/2 tell clients about it (`Alt-Svc`). When the UDP port is taken the
+server runs without it, and `ServesHttp3()` is false. It is Duck's own, built
+on [ngtcp2](https://github.com/ngtcp2/ngtcp2) and
+[picotls](https://github.com/h2o/picotls) (both MIT;
+[CMake gets them](Standard/Quic/README.md)). Its TLS 1.3 works on every Windows Duck supports,
+also where SChannel has none. Early data (0-RTT) is refused, as an attacker
+could repeat it. `CertificateHash()` gives the certificate's SHA-256, for
+clients that [pin it](#certificates-while-developing).
 
 `Stop()`, or dropping the server, finishes writing replies already given (for
 up to two seconds) and closes every connection.

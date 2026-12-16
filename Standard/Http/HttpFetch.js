@@ -82,6 +82,7 @@ addToLibrary({
         DuckHttp.fail(r, DuckHttp.BadUrl, 'only http and https URLs can be requested: ' + r.url);
         return;
       }
+      r.target = target.href;
       r.controller = new AbortController();
       r.timer = setTimeout(() => { r.timedOut = true; r.controller.abort(); }, r.timeout);
       const init = {method: r.method, headers: r.headers, signal: r.controller.signal, redirect: 'follow'};
@@ -123,6 +124,21 @@ addToLibrary({
         else DuckHttp.fail(r, DuckHttp.Connect, 'the request failed: the server could not be reached, or it does not allow this page to read it (CORS)');
       }
     },
+  },
+
+  // The browser decides how it connects.
+  duck_http_set_http3__sig: 'ip',
+  duck_http_set_http3: (handle) => 0,
+
+  // What its resource timing says: nothing for a server of another origin
+  // without a Timing-Allow-Origin header.
+  duck_http_protocol__deps: ['$DuckHttp'],
+  duck_http_protocol__sig: 'ppp',
+  duck_http_protocol: (handle, size) => {
+    const r = DuckHttp.finished(handle);
+    const entry = r?.target && globalThis.performance?.getEntriesByName?.(r.target, 'resource').at(-1);
+    const names = {h3: 'HTTP/3', h2: 'HTTP/2', 'http/1.1': 'HTTP/1.1', 'http/1.0': 'HTTP/1.0'};
+    return DuckHttp.give(r, names[entry?.nextHopProtocol] ?? '', size);
   },
 
   duck_http_create__deps: ['$DuckHttp'],
@@ -344,6 +360,13 @@ addToLibrary({
   duck_http_server_max_body: (handle, bytes) => {},
   duck_http_server_timeouts__sig: 'vpii',
   duck_http_server_timeouts: (handle, request, idle) => {},
+  duck_http_server_http3__sig: 'ip',
+  duck_http_server_http3: (handle) => 0,
+  duck_http_server_certificate_hash__deps: ['$DuckHttp'],
+  duck_http_server_certificate_hash__sig: 'ppp',
+  duck_http_server_certificate_hash: (handle, size) => DuckHttp.give(null, '', size),
+  duck_http_request_session__sig: 'ip',
+  duck_http_request_session: (handle) => 0,
   duck_http_server_wait__sig: 'ipi',
   duck_http_server_wait: (handle, milliseconds) => 0,
   duck_http_server_next__sig: 'pp',

@@ -4,8 +4,9 @@ The build tool owns `.dkp` project files, source discovery, module selection,
 dependency ordering, object compilation, and linking. The compiler does not
 read project files. The tool is a C++17 executable named `duck`, built alongside
 `duckc` by CMake. Building Duck projects requires `duckc` and Clang. Commands run
-as argument arrays without a shell. TOML parsing uses vendored toml++ v3.4.0
-(`vendor/tomlplusplus`, MIT license); configuring and building needs no downloads.
+as argument arrays without a shell. TOML parsing uses toml++ v3.4.0 (MIT
+license). The first configure downloads it and the other libraries named in
+[Vendor.cmake](../Vendor.cmake).
 
 From the repository root on Windows:
 
@@ -114,31 +115,25 @@ runner currently require the native target. External C functions need implementa
 for the Emscripten wasm64 ABI.
 
 The [WebTransport echo example](../Examples/Projects/WebTransport/Client.dk)
-uses a bidirectional stream and a datagram on the same session. To exercise
-both against a local HTTP/3 server, activate the SDK and run the browser
-integration test with a Python environment containing `aioquic`:
+uses a bidirectional stream and a datagram on the same session, and its
+[server](../Examples/Projects/WebTransport/Server.dk) is a native Duck program.
+To test WebTransport between a native Duck server and clients, native and in
+Chromium, run:
 
 ```powershell
-python Tests/WebTransport/browser.py --builder build/Debug/duck.exe --compiler build/Debug/duckc.exe --browser "C:/Program Files/Google/Chrome/Application/chrome.exe"
+python Tests/webtransport.py --help
 ```
 
-The test starts its own loopback server, creates a short-lived certificate for
-that endpoint, and runs Chromium in a temporary profile.
+It needs `openssl`, and for the browser part an installed SDK (`--emcc`) and
+Chrome or Chromium (`--browser`). It starts its own server, makes a short-lived
+certificate, and runs the browser in a temporary profile. `ctest` runs it as
+`compiler.webtransport`, with the browser when CMake was configured with the
+SDK active and `-DDUCK_BROWSER=PATH`. The HTTP/3 tests use [aioquic](https://github.com/aiortc/aioquic) as an
+independent client and server; name a Python that has it with
+`-DDUCK_AIOQUIC_PYTHON=PATH`, or they are skipped.
 
-To test a **Windows x64 Duck server** against the wasm64 client, run the
-cross-target fixture with x64 CPython, its matching development import library
-(`libs/pythonXY.lib`), and `aioquic` installed in that Python environment:
-
-```powershell
-python Tests/WebTransport/windows_peer.py --builder build/Debug/duck.exe --compiler build/Debug/duckc.exe --browser "C:/Program Files/Google/Chrome/Application/chrome.exe"
-```
-
-The fixture builds both targets in release mode and launches the native
-[Windows server](../Tests/WebTransport/WindowsServer.dk). Duck owns the UDP
-socket, computes the stream reply after FIN, and handles the datagram.
-Embedded aioquic supplies TLS and HTTP/3 framing inside the server process.
-The test requires both the browser result and a clean server exit with the
-expected request counts.
+Native programs that use `Net` or `Http` also link `duck_quic`, the archive
+beside those two libraries. Keep it with them when moving the toolchain.
 
 ## Project format
 

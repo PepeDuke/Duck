@@ -35,3 +35,9 @@
 /build/
 .duck/
 __pycache__/
+
+# Filled by Vendor.cmake
+/BuildTool/vendor/
+/Standard/Crypto/vendor/
+/Standard/DB/vendor/
+/Standard/Quic/vendor/

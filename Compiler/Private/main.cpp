@@ -403,12 +403,25 @@ void linkLibraries(std::string &ir, standard::LibrarySet used, const Options &op
 
     const auto &embedded = standard::embedded[static_cast<size_t>(info.id)];
     const auto [library, hash] = runtimeLibrary(info.name, options.runtimes[static_cast<size_t>(info.id)], embedded.file, embedded.hash);
-    ir += std::string("\n; Duck ") + info.name + " runtime " + hash + "\n";
+    std::vector<std::string> archives{library};
+    ir += std::string("\n; Duck ") + info.name + " runtime " + hash;
+
+    if (info.quic) {
+      const auto engine = fs::u8path(library).parent_path() / standard::quicFile(windows);
+
+      if (!fs::is_regular_file(engine)) throw std::runtime_error(std::string(info.name) + " needs " + engine.u8string());
+
+      archives.push_back(engine.generic_u8string());
+      ir += " " + std::to_string(fs::file_size(engine));
+    }
+
+    ir += "\n";
 
     // COFF carries these dependencies through separately compiled Duck
     // modules; ELF carries them as dependent libraries, which lld reads.
-    if (windows) duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + library + "\"");
-    else duck::addDependentLibrary(ir, library);
+    for (const auto &archive : archives)
+      if (windows) duck::addLinkerOption(ir, "/DEFAULTLIB:\"" + archive + "\"");
+      else duck::addDependentLibrary(ir, archive);
 
     for (const char *system : windows ? info.windowsLibraries : info.linuxLibraries) {
       if (!system) break;

@@ -1,4 +1,4 @@
-// Native side of Duck's HttpServer: HTTP/1.1 and HTTP/2, over TLS or not.
+// Native side of Duck's HttpServer: HTTP/1.1, HTTP/2 and HTTP/3.
 //
 // One thread per server accepts connections and reads requests with
 // non-blocking sockets and poll. A complete request waits in a queue until
@@ -10,6 +10,11 @@
 // and ALPN picks HTTP/2 or HTTP/1.1. Without one, connections are plain
 // HTTP/1.1, or HTTP/2 when the client starts with HTTP/2's preface (prior
 // knowledge, as a proxy such as Caddy can be told to use).
+//
+// A server with a certificate also answers HTTP/3 and WebTransport, on the
+// same port number over UDP: Standard/Quic, on a thread of its own, which
+// puts requests in the same queue. Replies over TCP tell clients about it
+// (Alt-Svc). Where UDP cannot be had, the server goes on without.
 //
 // It is strict, since it faces the internet:
 //   - request line and headers at most MaxHeader bytes (431 otherwise);
@@ -25,6 +30,7 @@
 //
 // Like the other standard runtimes this needs only the C library: no C++
 // runtime, exceptions or RTTI.
+#include "../Quic/Http3.h"
 #include "ServerParts.h"
 
 #include <stdio.h>
@@ -60,7 +66,6 @@ using namespace duck_http_server;
 
 namespace {
 
-constexpr size_t MaxHeader = 16 * 1024;
 constexpr int64_t DefaultMaxBody = 1024 * 1024;
 constexpr uint64_t RequestTimeout = 30000, IdleTimeout = 60000;  // milliseconds
 constexpr int MaxConnections = 1024;
@@ -168,10 +173,6 @@ const char *findHeader(const char *block, size_t blockSize, const char *key, siz
   return nullptr;
 }
 
-bool tokenByte(unsigned char c) {
-  return c > 0x20 && c < 0x7F && !strchr("\"(),/:;<=>?@[\\]{}", c);
-}
-
 const char *reason(int status) {
   switch (status) {
   case 100: return "Continue";
@@ -228,6 +229,10 @@ struct Request {
   char protocol[12] = "";
   size_t targetStart = 0, targetSize = 0;  // in head
   int64_t declaredLength = -1;             // HTTP/2's content-length, checked against the body
+  // HTTP/3: whom to answer, and the WebTransport session asked for.
+  bool http3 = false;
+  int http3Connection = 0, session = 0;
+  int64_t http3Stream = 0;
 };
 
 // A response from Duck code, for the server thread to write.
@@ -310,6 +315,9 @@ struct Server {
   int64_t maxBody = DefaultMaxBody;
   uint64_t requestTimeout = RequestTimeout, idleTimeout = IdleTimeout;
   TlsConfig *tls = nullptr;
+  Http3Server *http3 = nullptr;
+  char certificateHash[65] = "";
+  char altSvc[64] = "";  // the header that offers HTTP/3
   Socket listener = NoSocket, wake = NoSocket;
   sockaddr_storage wakeAddress;
   int wakeAddressSize = 0;
@@ -347,15 +355,14 @@ void wakeServer(Server *s) {
   sendto(s->wake, &byte, 1, 0, reinterpret_cast<const sockaddr *>(&s->wakeAddress), s->wakeAddressSize);
 }
 
-Request *newRequest(Server *s, Connection &c) {
+Request *newRequest(Server *s, const char *address) {
   Request *r = make<Request>();
   if (!r) return nullptr;
   r->server = s;
   s->lock.enter();
   s->refs++;
   s->lock.leave();
-  r->generation = c.generation;
-  snprintf(r->address, sizeof r->address, "%s", c.address);
+  snprintf(r->address, sizeof r->address, "%s", address);
   return r;
 }
 
@@ -467,7 +474,7 @@ void refuse(Connection &c, int status) {
 // Reads the request line and headers once they are all in `in`. Returns
 // false after refusing the request.
 bool readHead(Server *s, Connection &c, size_t headSize) {
-  Request *r = newRequest(s, c);
+  Request *r = newRequest(s, c.address);
   if (!r) return refuse(c, 503), false;
   c.request = r;
   append(r->head, c.in.data, headSize);
@@ -872,75 +879,34 @@ void refuseStream(Connection &c, Stream *st, int status) {
   freeBuffer(body);
 }
 
-// What a header block decodes into, checked as it goes.
-struct Fields {
-  Buffer method, scheme, path, authority, lines, cookies;
-  bool regular = false, malformed = false;
-  size_t total = 0;
-  int64_t length = -1;
-};
-
-void collectField(void *context, const char *name, size_t nameSize, const char *value, size_t valueSize) {
-  Fields &f = *static_cast<Fields *>(context);
-  f.total += nameSize + valueSize + 32;
-  if (f.total > MaxHeader) return;  // too large: answered 431 below
-  for (size_t i = 0; i < valueSize; ++i)
-    if (value[i] == 0 || value[i] == '\r' || value[i] == '\n') f.malformed = true;
-  if (!nameSize) {
-    f.malformed = true;
-    return;
+// A request from an HTTP/2 or HTTP/3 message, whose method fits.
+void fillRequest(Request *r, const Fields &f, const char *protocol) {
+  memcpy(r->method, f.method.data, f.method.size);
+  r->isHead = !strcmp(r->method, "HEAD");
+  snprintf(r->protocol, sizeof r->protocol, "%s", protocol);
+  // The request in HTTP/1's shape, so reading it is the same.
+  append(r->head, f.method.data, f.method.size);
+  append(r->head, " ", 1);
+  r->targetStart = r->head.size;
+  r->targetSize = f.path.size;
+  append(r->head, f.path.data, f.path.size);
+  append(r->head, " ", 1);
+  appendText(r->head, protocol);
+  appendText(r->head, "\r\n");
+  const bool hasHost = f.lines.data && (!strncmp(f.lines.data, "host: ", 6) || strstr(f.lines.data, "\r\nhost: "));
+  if (f.authority.size && !hasHost) {
+    appendText(r->head, "host: ");
+    append(r->head, f.authority.data, f.authority.size);
+    appendText(r->head, "\r\n");
   }
-  if (name[0] == ':') {
-    Buffer *slot = nameSize == 7 && !memcmp(name, ":method", 7)      ? &f.method
-                   : nameSize == 7 && !memcmp(name, ":scheme", 7)    ? &f.scheme
-                   : nameSize == 5 && !memcmp(name, ":path", 5)      ? &f.path
-                   : nameSize == 10 && !memcmp(name, ":authority", 10) ? &f.authority
-                                                                       : nullptr;
-    if (!slot || f.regular || slot->data) {
-      f.malformed = true;  // unknown, after a regular header, or twice
-      return;
-    }
-    append(*slot, value, valueSize);
-    return;
+  if (f.lines.size) append(r->head, f.lines.data, f.lines.size);
+  if (f.cookies.size) {
+    appendText(r->head, "cookie: ");
+    append(r->head, f.cookies.data, f.cookies.size);
+    appendText(r->head, "\r\n");
   }
-  f.regular = true;
-  for (size_t i = 0; i < nameSize; ++i)
-    if (!tokenByte(static_cast<unsigned char>(name[i])) || (name[i] >= 'A' && name[i] <= 'Z')) f.malformed = true;
-  auto is = [&](const char *text) { return nameSize == strlen(text) && !memcmp(name, text, nameSize); };
-  if (is("connection") || is("keep-alive") || is("proxy-connection") || is("transfer-encoding") || is("upgrade")) {
-    f.malformed = true;
-    return;
-  }
-  if (is("te") && !(valueSize == 8 && !memcmp(value, "trailers", 8))) f.malformed = true;
-  if (is("cookie")) {
-    // HTTP/2 may split cookies; HTTP/1 has one header.
-    if (f.cookies.size) append(f.cookies, "; ", 2);
-    append(f.cookies, value, valueSize);
-    return;
-  }
-  if (is("content-length")) {
-    int64_t n = 0;
-    if (!valueSize) f.malformed = true;
-    for (size_t i = 0; i < valueSize; ++i) {
-      if (value[i] < '0' || value[i] > '9') f.malformed = true;
-      else if (n < 1000000000000000) n = n * 10 + (value[i] - '0');  // larger is refused by MaxBody anyway
-    }
-    if (f.length >= 0 && f.length != n) f.malformed = true;
-    f.length = n;
-  }
-  append(f.lines, name, nameSize);
-  append(f.lines, ": ", 2);
-  append(f.lines, value, valueSize);
-  append(f.lines, "\r\n", 2);
-}
-
-void freeFields(Fields &f) {
-  freeBuffer(f.method);
-  freeBuffer(f.scheme);
-  freeBuffer(f.path);
-  freeBuffer(f.authority);
-  freeBuffer(f.lines);
-  freeBuffer(f.cookies);
+  appendText(r->head, "\r\n");
+  r->declaredLength = f.length;
 }
 
 void finishStream(Server *s, Connection &c, Stream *st, uint32_t slot) {
@@ -1018,36 +984,13 @@ bool headerBlock(Server *s, Connection &c, uint32_t id, uint8_t flags, uint32_t 
     freeFields(f);
     return true;
   }
-  Request *r = newRequest(s, c);
+  Request *r = newRequest(s, c.address);
   if (!r) {
     resetStream(c, st, InternalError);
     freeFields(f);
     return true;
   }
-  memcpy(r->method, f.method.data, f.method.size);
-  r->isHead = !strcmp(r->method, "HEAD");
-  memcpy(r->protocol, "HTTP/2", 7);
-  // The request in HTTP/1's shape, so reading it is the same.
-  append(r->head, f.method.data, f.method.size);
-  append(r->head, " ", 1);
-  r->targetStart = r->head.size;
-  r->targetSize = f.path.size;
-  append(r->head, f.path.data, f.path.size);
-  appendText(r->head, " HTTP/2\r\n");
-  const bool hasHost = f.lines.data && (!strncmp(f.lines.data, "host: ", 6) || strstr(f.lines.data, "\r\nhost: "));
-  if (f.authority.size && !hasHost) {
-    appendText(r->head, "host: ");
-    append(r->head, f.authority.data, f.authority.size);
-    appendText(r->head, "\r\n");
-  }
-  if (f.lines.size) append(r->head, f.lines.data, f.lines.size);
-  if (f.cookies.size) {
-    appendText(r->head, "cookie: ");
-    append(r->head, f.cookies.data, f.cookies.size);
-    appendText(r->head, "\r\n");
-  }
-  appendText(r->head, "\r\n");
-  r->declaredLength = f.length;
+  fillRequest(r, f, "HTTP/2");
   freeFields(f);
   st->request = r;
   st->receiving = true;
@@ -1600,6 +1543,44 @@ void *serverMain(void *server) {
 }
 #endif
 
+// ---------------------------------------------------------------- HTTP/3 --
+// What Http3.cpp asks, on its own thread.
+
+void *http3Begin(void *context, int, int64_t, const char *address, const Fields &f, int session, int *status) {
+  Server *s = static_cast<Server *>(context);
+  if (f.method.size >= sizeof(Request::method)) return nullptr;
+  if (f.length > maxBodyOf(s)) {
+    *status = 413;
+    return nullptr;
+  }
+  Request *r = newRequest(s, address);
+  if (!r) {
+    *status = 503;
+    return nullptr;
+  }
+  fillRequest(r, f, "HTTP/3");
+  r->http3 = true;
+  r->session = session;
+  return r;
+}
+
+int http3Body(void *request, const void *data, size_t size) {
+  Request *r = static_cast<Request *>(request);
+  if (int64_t(r->body.size + size) > maxBodyOf(r->server)) return 413;
+  return append(r->body, data, size) ? 0 : 503;
+}
+
+bool http3Complete(void *request, int connection, int64_t stream) {
+  Request *r = static_cast<Request *>(request);
+  if (r->declaredLength >= 0 && r->declaredLength != int64_t(r->body.size)) return false;
+  r->http3Connection = connection;
+  r->http3Stream = stream;
+  queueRequest(r->server, r);
+  return true;
+}
+
+void http3Abandon(void *request) { releaseRequest(static_cast<Request *>(request)); }
+
 // ------------------------------------------------------------ lifetimes --
 
 void freeServer(Server *s) {
@@ -1639,9 +1620,18 @@ void dropServer(Server *s) {
 // Queues the response for the server thread; under no lock.
 bool sendReply(Request *r, int status, const void *body, int64_t size, const char *type, int64_t typeSize) {
   Server *s = r->server;
+  if (status < 100 || status > 999) status = 500;
+  if (r->http3) {
+    Buffer kind, content;
+    if (typeSize > 0) append(kind, type, size_t(typeSize));
+    if (size > 0) append(content, body, size_t(size));
+    http3Reply(r->http3Connection, r->http3Stream, status, r->extra, kind, content, r->isHead);
+    freeBuffer(kind);
+    freeBuffer(content);
+    return true;
+  }
   Reply *reply = make<Reply>();
   if (!reply) return false;
-  if (status < 100 || status > 999) status = 500;
   reply->status = status;
   reply->close = r->close;
   reply->isHead = r->isHead;
@@ -1650,6 +1640,7 @@ bool sendReply(Request *r, int status, const void *body, int64_t size, const cha
   reply->stream = r->stream;
   reply->headers = r->extra;
   r->extra = Buffer();
+  appendText(reply->headers, s->altSvc);
   if (typeSize > 0) append(reply->type, type, size_t(typeSize));
   if (size > 0) append(reply->body, body, size_t(size));
   s->lock.enter();
@@ -1659,6 +1650,9 @@ bool sendReply(Request *r, int status, const void *body, int64_t size, const cha
   s->lock.leave();
   return true;
 }
+
+// By Reply, or by taking the session it asks for.
+bool answered(const Request *r) { return r->replied || (r->session && !sessionPending(r->session)); }
 
 bool clean(const char *text, int64_t size, bool name) {
   for (int64_t i = 0; i < size; ++i) {
@@ -1672,7 +1666,17 @@ void copyText(char *to, size_t toSize, const char *text, int64_t size) {
   snprintf(to, toSize, "%.*s", int(size < int64_t(toSize) - 1 ? size : int64_t(toSize) - 1), text);
 }
 
-Server *startServer(const char *address, int64_t addressSize, int port, TlsConfig *tls, const char *problem) {
+// The PEM files of a TLS server.
+struct CertificateFiles {
+  char certificate[1024], key[1024];
+  CertificateFiles(const char *certificateText, int64_t certificateSize, const char *keyText, int64_t keySize) {
+    copyText(certificate, sizeof certificate, certificateText, certificateSize);
+    copyText(key, sizeof key, keyText, keySize);
+  }
+};
+
+Server *startServer(const char *address, int64_t addressSize, int port, TlsConfig *tls, const CertificateFiles *files,
+                    const char *problem) {
   Server *s = make<Server>();
   if (!s) {
     if (tls) tlsRelease(tls);
@@ -1685,7 +1689,7 @@ Server *startServer(const char *address, int64_t addressSize, int port, TlsConfi
   if (problem) return failed(problem);
   s->tls = tls;
   s->secure = tls != nullptr;
-  hpackPrepare();
+  headerCodingPrepare();
   if (!startSockets()) return failed("the system's sockets did not start");
   s->connections = static_cast<Connection *>(calloc(MaxConnections, sizeof(Connection)));
   if (!s->connections) return failed("out of memory");
@@ -1750,15 +1754,13 @@ Server *startServer(const char *address, int64_t addressSize, int port, TlsConfi
   s->threadStarted = true;
 #endif
   s->listening = true;
+  if (files) {
+    const Http3Hooks hooks = {s, http3Begin, http3Body, http3Complete, http3Abandon};
+    char why[300];
+    s->http3 = http3Start(&local, int(localSize), files->certificate, files->key, hooks, why, sizeof why);
+    if (s->http3) snprintf(s->altSvc, sizeof s->altSvc, "Alt-Svc: h3=\":%d\"; ma=86400\r\n", s->port);
+  }
   return s;
-}
-
-TlsConfig *loadCertificate(const char *certificate, int64_t certificateSize, const char *key, int64_t keySize,
-                           char *message, size_t messageSize) {
-  char certificatePath[1024], keyPath[1024];
-  copyText(certificatePath, sizeof certificatePath, certificate, certificateSize);
-  copyText(keyPath, sizeof keyPath, key, keySize);
-  return tlsLoad(certificatePath, keyPath, message, messageSize);
 }
 
 } // namespace
@@ -1768,15 +1770,16 @@ extern "C" {
 // Listens on `address` (such as "127.0.0.1", "0.0.0.0" or "::") and `port`
 // (0 for any free one). Always gives a server: check duck_http_server_listening.
 void *duck_http_server_start(const char *address, int64_t addressSize, int port) {
-  return startServer(address, addressSize, port, nullptr, nullptr);
+  return startServer(address, addressSize, port, nullptr, nullptr, nullptr);
 }
 
 // The same, with TLS from PEM files: the certificate chain and its key.
 void *duck_http_server_start_tls(const char *address, int64_t addressSize, int port, const char *certificate,
                                  int64_t certificateSize, const char *key, int64_t keySize) {
   char message[300] = "";
-  TlsConfig *tls = loadCertificate(certificate, certificateSize, key, keySize, message, sizeof message);
-  return startServer(address, addressSize, port, tls, tls ? nullptr : message);
+  const CertificateFiles files(certificate, certificateSize, key, keySize);
+  TlsConfig *tls = tlsLoad(files.certificate, files.key, message, sizeof message);
+  return startServer(address, addressSize, port, tls, &files, tls ? nullptr : message);
 }
 
 // Replaces a TLS server's certificate, for connections from now on: after a
@@ -1792,7 +1795,12 @@ int duck_http_server_certificate(void *handle, const char *certificate, int64_t 
     s->lock.leave();
     return 0;
   }
-  TlsConfig *tls = loadCertificate(certificate, certificateSize, key, keySize, message, sizeof message);
+  const CertificateFiles files(certificate, certificateSize, key, keySize);
+  TlsConfig *tls = tlsLoad(files.certificate, files.key, message, sizeof message);
+  if (tls && s->http3 && !http3Certificate(s->http3, files.certificate, files.key, message, sizeof message)) {
+    tlsRelease(tls);
+    tls = nullptr;
+  }
   s->lock.enter();
   TlsConfig *old = nullptr;
   if (tls) {
@@ -1816,11 +1824,11 @@ void duck_http_server_stop(void *handle) {
   s->stopping = true;
   const bool running = s->listening;
   s->listening = false;
-  // Queued requests nobody took.
-  Request *queued = s->readyHead;
-  s->readyHead = s->readyTail = nullptr;
+  Http3Server *http3 = s->http3;
+  s->http3 = nullptr;
   s->lock.wakeAll();
   s->lock.leave();
+  if (http3) http3Stop(http3);
   if (running) {
     wakeServer(s);
 #ifdef _WIN32
@@ -1834,6 +1842,9 @@ void duck_http_server_stop(void *handle) {
   if (s->listener != NoSocket) closeSocket(s->listener);
   if (s->wake != NoSocket) closeSocket(s->wake);
   s->listener = s->wake = NoSocket;
+  // Requests nobody took.
+  Request *queued = s->readyHead;
+  s->readyHead = s->readyTail = nullptr;
   Reply *replies = s->replies;
   s->replies = nullptr;
   s->lock.leave();
@@ -1894,7 +1905,25 @@ void duck_http_server_timeouts(void *handle, int request, int idle) {
   s->lock.enter();
   if (request > 0) s->requestTimeout = uint64_t(request);
   if (idle > 0) s->idleTimeout = uint64_t(idle);
+  const uint64_t requestTimeout = s->requestTimeout, idleTimeout = s->idleTimeout;
   s->lock.leave();
+  if (s->http3) http3Timeouts(s->http3, requestTimeout, idleTimeout);
+}
+
+// Whether clients can use HTTP/3 and WebTransport.
+int duck_http_server_http3(void *handle) {
+  const Server *s = static_cast<Server *>(handle);
+  return s && s->http3 ? 1 : 0;
+}
+
+// The certificate's SHA-256 in hexadecimal, as a client pins it.
+const char *duck_http_server_certificate_hash(void *handle, int64_t *size) {
+  Server *s = static_cast<Server *>(handle);
+  *size = 0;
+  if (!s || !s->http3) return "";
+  http3CertificateHash(s->http3, s->certificateHash);
+  *size = 64;
+  return s->certificateHash;
 }
 
 // Waits up to `milliseconds` (forever when negative) for a request; 1 when
@@ -1938,7 +1967,7 @@ void *duck_http_server_next(void *handle) {
 void duck_http_request_release(void *handle) {
   Request *r = static_cast<Request *>(handle);
   if (!r) return;
-  if (!r->replied) {
+  if (!answered(r)) {
     r->replied = true;
     static const char text[] = "the server did not answer this request\n";
     sendReply(r, 500, text, sizeof text - 1, "text/plain", 10);
@@ -2051,9 +2080,15 @@ const char *duck_http_request_query(void *handle, const char *key, int64_t keySi
   return "";
 }
 
+// The WebTransport session the request asks for; 0 when it is no such request.
+int duck_http_request_session(void *handle) {
+  const Request *r = static_cast<Request *>(handle);
+  return r ? r->session : 0;
+}
+
 int duck_http_request_replied(void *handle) {
   Request *r = static_cast<Request *>(handle);
-  return !r || r->replied ? 1 : 0;
+  return !r || answered(r) ? 1 : 0;
 }
 
 // A response header, before Reply. Content-Length and Connection are the
@@ -2074,7 +2109,7 @@ int duck_http_request_add_header(void *handle, const char *key, int64_t keySize,
 // Answers the request, once. `type` is the body's Content-Type.
 int duck_http_request_reply(void *handle, int status, const void *body, int64_t size, const char *type, int64_t typeSize) {
   Request *r = static_cast<Request *>(handle);
-  if (!r || r->replied || size < 0) return 0;
+  if (!r || answered(r) || size < 0) return 0;
   if (typeSize > 0 && !clean(type, typeSize, false)) return 0;
   r->replied = true;
   return sendReply(r, status, body, size, type, typeSize) ? 1 : 0;

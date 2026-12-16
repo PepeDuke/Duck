@@ -1,4 +1,7 @@
-// Emscripten JS library. A record holds one pending write and one input chunk.
+// Emscripten JS library: WebTransport.dk's functions over the browser's own
+// WebTransport. A stream's record holds one pending write and one input chunk.
+// A session's holds a short queue of datagrams each way, so a game that runs
+// once a frame can move many at a time.
 // Duck owns the public handles. Promise continuations check local close before
 // accessing registrations, which may have been destroyed inside a callback.
 addToLibrary({
@@ -6,10 +9,14 @@ addToLibrary({
   $DuckWT__postset: 'DuckWT.records = new Map();',
   $DuckWT: {
     next: 1,
+    MaxDatagrams: 256, // that arrived; then the oldest go
+    MaxSending: 64,
+    MaxArrived: 16,    // streams waiting for NextStream
     record(parent) {
       if (DuckWT.next > 0x7fffffff) return null;
       const r = {id: DuckWT.next++, parent, state: 0, children: new Set(),
-                 watch: [], registered: [], offset: 0, input: null, terminal: null, openResult: 0};
+                 watch: [], registered: [], offset: 0, input: null, terminal: null, openResult: 0,
+                 datagrams: [], sending: 0, arrived: []};
       DuckWT.records.set(r.id, r);
       if (parent) parent.children.add(r);
       return r;
@@ -35,10 +42,15 @@ addToLibrary({
       }
     },
 
+    // The chunk or datagram to read next, or null.
+    front(r) {
+      return r.parent ? r.input : r.datagrams[0] ?? null;
+    },
+
     notify(r) {
       if (r.closed || r.scheduled) return;
       const connected = r.watch[0] && r.openResult !== 0;
-      const readable = r.watch[1] && (r.input !== null || r.terminal !== null);
+      const readable = r.watch[1] && (DuckWT.front(r) !== null || r.terminal !== null);
       if (!connected && !readable) return;
       r.scheduled = true;
       safeSetTimeout(() => {
@@ -49,9 +61,10 @@ addToLibrary({
           finally { DuckWT.drop(r, 0); }
         }
         if (r.closed || !r.watch[1]) return;
-        if (r.input !== null) {
-          const count = r.parent ? Math.min(4096, r.input.length - r.offset) : r.input.length;
-          const bytes = r.input.subarray(r.offset, r.offset + count);
+        const input = DuckWT.front(r);
+        if (input !== null) {
+          const count = r.parent ? Math.min(4096, input.length - r.offset) : input.length;
+          const bytes = input.subarray(r.offset, r.offset + count);
           DuckWT.consume(r, count);
           DuckWT.dispatch(r, 1, bytes, count);
           DuckWT.notify(r);
@@ -63,6 +76,10 @@ addToLibrary({
     },
 
     consume(r, count) {
+      if (!r.parent) {
+        r.datagrams.shift();
+        return;
+      }
       r.offset += count;
       if (r.offset === r.input.length) {
         r.input = null;
@@ -83,7 +100,11 @@ addToLibrary({
         else if (!r.parent && value.byteLength > 65535) {
           r.terminal = -1;
           r.reader.cancel().catch(() => {});
-        } else if (r.parent && !value.length) {
+        } else if (!r.parent) {
+          if (r.datagrams.length >= DuckWT.MaxDatagrams) r.datagrams.shift();
+          r.datagrams.push(value);
+          DuckWT.pull(r);
+        } else if (!value.length) {
           DuckWT.pull(r);
         } else {
           r.input = value;
@@ -97,11 +118,30 @@ addToLibrary({
 
     attach(r, readable, writable) {
       r.reader = r.parent ? readable.getReader({mode: 'byob'}) : readable.getReader();
-      r.writer = writable.getWriter();
-      r.writer.closed.catch(() => { r.writeFailed = true; });
+      if (writable) {
+        r.writer = writable.getWriter();
+        r.writer.closed.catch(() => { r.writeFailed = true; });
+      } else {
+        r.writeFailed = true; // the server opened it to send only
+      }
       r.state = r.openResult = 1;
       DuckWT.pull(r);
       DuckWT.notify(r);
+    },
+
+    // Streams the server opens wait until NextStream takes them.
+    async take(r, streams, both) {
+      const reader = streams.getReader();
+      r.takers = [...(r.takers ?? []), reader];
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done || r.closed) return;
+        const child = DuckWT.record(r);
+        if (!child) return;
+        DuckWT.attach(child, both ? value.readable : value, both ? value.writable : null);
+        r.arrived.push(child);
+        while (r.arrived.length >= DuckWT.MaxArrived && !r.closed) await new Promise(resolve => { r.taken = resolve; });
+      }
     },
 
     ended(r) {
@@ -131,33 +171,66 @@ addToLibrary({
       if (r.parent) r.parent.children.delete(r);
       for (const child of r.children) DuckWT.close(child);
       r.input = null;
+      r.datagrams = [];
+      r.taken?.();
       DuckWT.drop(r, 0);
       DuckWT.drop(r, 1);
       if (r.reader) r.reader.cancel().catch(() => {});
       if (r.writer && !r.finishing) r.writer.abort().catch(() => {});
       if (!r.parent) {
+        for (const reader of r.takers ?? []) reader.cancel().catch(() => {});
         r.transport.close();
         DuckWT.releaseSession(r);
       }
+    },
+
+    connect(url, options) {
+      let transport;
+      try { transport = new WebTransport(url, {requireUnreliable: true, ...options}); }
+      catch { return 0; }
+      const r = DuckWT.record(null);
+      if (!r) { transport.closed.catch(() => {}); transport.ready.catch(() => {}); transport.close(); return 0; }
+      r.transport = transport;
+      r.alive = true;
+      {{{ runtimeKeepalivePush() }}}
+      transport.ready.then(() => {
+        if (r.closed || r.state !== 0) return;
+        const datagrams = transport.datagrams;
+        DuckWT.attach(r, datagrams.readable, datagrams.writable ?? datagrams.createWritable());
+        DuckWT.take(r, transport.incomingBidirectionalStreams, true).catch(() => {});
+        DuckWT.take(r, transport.incomingUnidirectionalStreams, false).catch(() => {});
+      }).catch(() => DuckWT.ended(r));
+      transport.closed.then(() => DuckWT.ended(r), () => DuckWT.ended(r));
+      return r.id;
     },
   },
 
   duck_wt_connect__deps: ['$DuckWT'],
   duck_wt_connect__sig: 'ip',
-  duck_wt_connect: (url) => {
-    let transport;
-    try { transport = new WebTransport(UTF16ToString(url), {requireUnreliable: true}); }
-    catch { return 0; }
-    const r = DuckWT.record(null);
-    if (!r) { transport.closed.catch(() => {}); transport.ready.catch(() => {}); transport.close(); return 0; }
-    r.transport = transport;
-    r.alive = true;
-    {{{ runtimeKeepalivePush() }}}
-    transport.ready.then(() => {
-      if (!r.closed && r.state === 0) DuckWT.attach(r, transport.datagrams.readable, transport.datagrams.writable);
-    }).catch(() => DuckWT.ended(r));
-    transport.closed.then(() => DuckWT.ended(r), () => DuckWT.ended(r));
-    return r.id;
+  duck_wt_connect: (url) => DuckWT.connect(UTF16ToString(url), {}),
+
+  // Only to a server whose certificate has this SHA-256, in hexadecimal.
+  duck_wt_connect_pinned__deps: ['$DuckWT'],
+  duck_wt_connect_pinned__sig: 'ipp',
+  duck_wt_connect_pinned: (url, hash) => {
+    const digits = UTF16ToString(hash).replaceAll(':', '');
+    if (!/^[0-9a-fA-F]{64}$/.test(digits)) return 0;
+    const value = Uint8Array.from(digits.match(/../g), pair => parseInt(pair, 16));
+    return DuckWT.connect(UTF16ToString(url), {serverCertificateHashes: [{algorithm: 'sha-256', value}]});
+  },
+
+  // A page is never a server.
+  duck_wt_accept__sig: 'ii',
+  duck_wt_accept: (session) => 0,
+
+  duck_wt_next__deps: ['$DuckWT'],
+  duck_wt_next__sig: 'ii',
+  duck_wt_next: (id) => {
+    const r = DuckWT.records.get(id);
+    const child = r?.arrived.shift();
+    if (!child) return 0;
+    r.taken?.();
+    return child.id;
   },
 
   duck_wt_open__deps: ['$DuckWT'],
@@ -201,21 +274,22 @@ addToLibrary({
     if (!r || size < 0) return -1;
     if (!writing) {
       if (r.registered[1]) return -1;
-      if (r.input === null) return r.terminal ?? -2;
-      const available = r.input.length - r.offset;
+      const input = DuckWT.front(r);
+      if (input === null) return r.terminal ?? -2;
+      const available = input.length - r.offset;
       if (!r.parent && size < available) { DuckWT.consume(r, available); return -3; }
       const count = Math.min(available, size);
-      HEAPU8.set(r.input.subarray(r.offset, r.offset + count), ptr);
+      HEAPU8.set(input.subarray(r.offset, r.offset + count), ptr);
       DuckWT.consume(r, count);
       return count;
     }
     if (r.state < 0 || r.writeFailed || r.finishing) return -1;
-    if (!r.writer || r.writing) return -2;
+    if (!r.writer || r.sending >= (r.parent ? 1 : DuckWT.MaxSending)) return -2;
     if (!r.parent && size > r.transport.datagrams.maxDatagramSize) return -3;
-    r.writing = true;
+    r.sending++;
     r.writer.write(HEAPU8.slice(ptr, ptr + size)).then(
-      () => { r.writing = false; },
-      () => { r.writing = false; r.writeFailed = true; }
+      () => { r.sending--; },
+      () => { r.sending--; r.writeFailed = true; }
     );
     return size;
   },

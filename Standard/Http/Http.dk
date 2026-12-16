@@ -7,6 +7,8 @@ DuckHttpNative
     extern "C" void SetTimeout(void* request, int milliseconds) = "duck_http_set_timeout"
     extern "C" void SetMaxSize(void* request, long bytes) = "duck_http_set_max_size"
     extern "C" int SetTrust(void* request, name path, long size) = "duck_http_set_trust"
+    extern "C" int SetHttp3(void* request) = "duck_http_set_http3"
+    extern "C" void* Protocol(void* request, long& size) = "duck_http_protocol"
     extern "C" int Start(void* request) = "duck_http_start"
     extern "C" int Done(void* request) = "duck_http_done"
     extern "C" int Wait(void* request, int milliseconds) = "duck_http_wait"
@@ -30,6 +32,8 @@ DuckHttpNative
     extern "C" int ServerPort(void* server) = "duck_http_server_port"
     extern "C" void ServerMaxBody(void* server, long bytes) = "duck_http_server_max_body"
     extern "C" void ServerTimeouts(void* server, int request, int idle) = "duck_http_server_timeouts"
+    extern "C" int ServerHttp3(void* server) = "duck_http_server_http3"
+    extern "C" void* ServerCertificateHash(void* server, long& size) = "duck_http_server_certificate_hash"
     extern "C" int ServerWait(void* server, int milliseconds) = "duck_http_server_wait"
     extern "C" void* ServerNext(void* server) = "duck_http_server_next"
     extern "C" void IncomingRelease(void* request) = "duck_http_request_release"
@@ -42,6 +46,7 @@ DuckHttpNative
     extern "C" void* IncomingBody(void* request, long& size) = "duck_http_request_body"
     extern "C" long IncomingCopyBody(void* request, byte* data, long size) = "duck_http_request_copy_body"
     extern "C" void* IncomingAddress(void* request, long& size) = "duck_http_request_address"
+    extern "C" int IncomingSession(void* request) = "duck_http_request_session"
     extern "C" int IncomingReplied(void* request) = "duck_http_request_replied"
     extern "C" int IncomingAddHeader(void* request, name key, long keySize, name value, long valueSize) = "duck_http_request_add_header"
     extern "C" int IncomingReply(void* request, int status, byte* data, long size, name type, long typeSize) = "duck_http_request_reply"
@@ -120,6 +125,15 @@ HttpRequest
         return DuckHttpNative.SetTrust(Handle, certificateFile, Length(certificateFile)) != 0
     }
 
+    // Use HTTP/3 or nothing, even for the first request to a server. Without
+    // this, requests to a server that offers HTTP/3 change to it by
+    // themselves, and go back when it does not work. False in a browser,
+    // which decides by itself.
+    bool RequireHttp3()
+    {
+        return DuckHttpNative.SetHttp3(Handle) != 0
+    }
+
     // Sends it. Later changes to the request are ignored.
     Start()
     {
@@ -164,6 +178,15 @@ HttpRequest
     int Status()
     {
         return DuckHttpNative.Status(Handle)
+    }
+
+    // How the response came: "HTTP/1.1", "HTTP/2" or "HTTP/3". "" without a
+    // response, and in a browser that does not say.
+    name Protocol()
+    {
+        long size = 0
+        text : DuckHttpNative.Protocol(Handle, size)
+        return NameFromBytes(text, size)
     }
 
     // Why there is no response; None when there is one or it is not done.
@@ -235,7 +258,7 @@ HttpServerRequest
         return NameFromBytes(text, size)
     }
 
-    // "HTTP/1.1", "HTTP/1.0" or "HTTP/2".
+    // "HTTP/1.1", "HTTP/1.0", "HTTP/2" or "HTTP/3".
     name Protocol()
     {
         long size = 0
@@ -314,6 +337,23 @@ HttpServerRequest
         return NameFromBytes(text, size)
     }
 
+    // True when the client asks for a WebTransport session rather than a
+    // response. Check the request as any other (its path, and the Origin
+    // header a browser sends), then either take the session, or refuse it
+    // with Reply:
+    //   session :: Net.AcceptWebTransport(request.Session())
+    bool IsWebTransport()
+    {
+        return DuckHttpNative.IncomingSession(Handle) != 0
+    }
+
+    // What Net.AcceptWebTransport takes; 0 for an ordinary request.
+    int Session()
+    {
+        return DuckHttpNative.IncomingSession(Handle)
+    }
+
+    // True once it was answered, or its session taken.
     bool Replied()
     {
         return DuckHttpNative.IncomingReplied(Handle) != 0
@@ -340,7 +380,8 @@ HttpServerRequest
     }
 }
 
-// An HTTP server: HTTP/1.1 and HTTP/2, and HTTPS with Http.ServeHttps. A
+// An HTTP server: HTTP/1.1 and HTTP/2, and with Http.ServeHttps also HTTPS,
+// HTTP/3 and WebTransport. A
 // thread of its own accepts connections and reads requests, so the program
 // takes whole requests when it is ready:
 //   server :: Http.Serve("127.0.0.1", 8080)
@@ -389,6 +430,23 @@ HttpServer
     bool Certificate(name certificate, name key)
     {
         return DuckHttpNative.ServerCertificate(Handle, certificate, Length(certificate), key, Length(key)) != 0
+    }
+
+    // True when clients can also use HTTP/3 and WebTransport: on the same
+    // port number, over UDP. Servers with a certificate offer both by
+    // themselves, unless another program has that UDP port.
+    bool ServesHttp3()
+    {
+        return DuckHttpNative.ServerHttp3(Handle) != 0
+    }
+
+    // The SHA-256 of the server's certificate in hexadecimal, for a client
+    // that pins it (Net.ConnectWebTransportPinned); "" without HTTP/3.
+    name CertificateHash()
+    {
+        long size = 0
+        text : DuckHttpNative.ServerCertificateHash(Handle, size)
+        return NameFromBytes(text, size)
     }
 
     // The largest request body it takes; larger ones get 413. 1 MiB at first.
@@ -468,8 +526,8 @@ Http
 
     // A server speaking HTTPS, with a PEM certificate chain (the server's
     // own certificate first) and its PEM private key, such as Let's
-    // Encrypt's fullchain.pem and privkey.pem. HTTP/2 when the client
-    // offers it. Check IsListening: a certificate that cannot be used stops
+    // Encrypt's fullchain.pem and privkey.pem. Clients use HTTP/2 or HTTP/3
+    // where they can; the port must be open for UDP too. Check IsListening: a certificate that cannot be used stops
     // it, and Error says why.
     HttpServer* ServeHttps(name address, int port, name certificate, name key)
     {

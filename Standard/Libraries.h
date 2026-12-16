@@ -17,8 +17,8 @@ inline constexpr std::size_t LibraryCount = static_cast<std::size_t>(Library::Co
 using LibrarySet = std::uint32_t;
 constexpr LibrarySet bit(Library library) { return LibrarySet{1} << static_cast<unsigned>(library); }
 
-using Types = std::array<Tok, 9>;                    // Ends at the first Tok::Literal.
-using SystemLibraries = std::array<const char *, 6>; // Ends at the first null.
+using Types = std::array<Tok, 11>;                   // Ends at the first Tok::Literal.
+using SystemLibraries = std::array<const char *, 7>; // Ends at the first null.
 
 struct LibraryInfo {
   Library id;
@@ -31,29 +31,32 @@ struct LibraryInfo {
   const char *webRefusal;                           // Why wasm64 has none; null when it has.
   // Its web build needs a growing heap: without one a failed malloc ends the page.
   bool webMemoryGrowth;
+  // Its native build links the QUIC engine (Standard/Quic) too, duck_quic.lib
+  // or libduck_quic.a, which lies beside its own library.
+  bool quic;
 };
 
 inline constexpr std::array<LibraryInfo, LibraryCount> libraries{{
     {Library::Net, "Net", "net",
      {Tok::Net, Tok::TcpListener, Tok::TcpConnection, Tok::UdpSocket, Tok::UdpEndpoint, Tok::NetReceiveSettings,
-      Tok::NetReceiveEvent, Tok::NetIncoming},
+      Tok::NetReceiveEvent, Tok::NetIncoming, Tok::WebTransportSession, Tok::WebTransportStream},
      {Tok::Net, Tok::NetReceiveEvent, Tok::WebTransportSession, Tok::WebTransportStream},
-     {"Ws2_32.lib"}, {"pthread"}, nullptr, false},
+     {"Ws2_32.lib", "Bcrypt.lib", "Ncrypt.lib", "Crypt32.lib"}, {"dl", "pthread"}, nullptr, false, true},
     // Bcrypt: BCryptGenRandom. Growth: PasswordHash takes 64 MiB by default.
     {Library::Crypto, "Crypto", "crypto", {Tok::Crypto, Tok::CryptoHash}, {Tok::Crypto, Tok::CryptoHash},
-     {"Bcrypt.lib"}, {}, nullptr, true},
+     {"Bcrypt.lib"}, {}, nullptr, true, false},
     // m: SQLite's math functions. dl: dlopen for libpq, before glibc 2.34.
     {Library::DB, "DB", "db", {Tok::DB, Tok::DbConnection, Tok::DbRows, Tok::DbStatement, Tok::DbError},
      {Tok::DB, Tok::DbConnection, Tok::DbRows, Tok::DbStatement, Tok::DbError},
-     {}, {"m", "dl", "pthread"}, "a browser reaches a database through its server", false},
+     {}, {"m", "dl", "pthread"}, "a browser reaches a database through its server", false, false},
     // Crypt32 checks a Trust file's certificates; Ws2_32 is HttpServer's
     // sockets, and Secur32 and Ncrypt its TLS. dl: dlopen for libcurl.
     {Library::Http, "Http", "http", {Tok::Http, Tok::HttpRequest, Tok::HttpError, Tok::HttpServer, Tok::HttpServerRequest},
      {Tok::Http, Tok::HttpRequest, Tok::HttpError, Tok::HttpServer, Tok::HttpServerRequest},
-     {"Winhttp.lib", "Crypt32.lib", "Ws2_32.lib", "Secur32.lib", "Ncrypt.lib"}, {"dl", "pthread"}, nullptr, false},
+     {"Winhttp.lib", "Crypt32.lib", "Ws2_32.lib", "Secur32.lib", "Ncrypt.lib", "Bcrypt.lib"}, {"dl", "pthread"}, nullptr, false, true},
     {Library::Json, "Json", "json", {Tok::Json, Tok::JsonValue, Tok::JsonDocument, Tok::JsonWriter, Tok::JsonKind},
      {Tok::Json, Tok::JsonValue, Tok::JsonDocument, Tok::JsonWriter, Tok::JsonKind},
-     {}, {"m", "pthread"}, nullptr, false},
+     {}, {"m", "pthread"}, nullptr, false, false},
 }};
 
 constexpr bool inOrder() {
@@ -71,5 +74,8 @@ inline constexpr char webMark[] = "; duck-libraries ";
 // files it is made of, one per line.
 inline constexpr char webFolder[] = "web";
 inline constexpr char webFileList[] = "files.txt";
+
+// The QUIC engine's file in a library's folder.
+constexpr const char *quicFile(bool windows) { return windows ? "duck_quic.lib" : "libduck_quic.a"; }
 
 } // namespace duck::standard
