@@ -1,4 +1,6 @@
-# duckq: search Duck code by writing Duck
+# duckq — search, edit and check Duck code
+
+[Edit files and functions](#edit-files-and-functions) · [Search by shape](#what-a-query-finds) · [Ask the compiler](#ask-the-compiler)
 
 `duckq` finds code in a Duck project by its shape. **A query is Duck with holes**:
 you write the code you are looking for and leave out what doesn't matter.
@@ -30,6 +32,65 @@ newer duckq doesn't use it: stop it and start it again.
 cmake -S . -B build -DDUCKQ_INSTALL_DIR="$HOME\.local\bin"
 cmake --build build --config Release --target duckq
 ```
+
+## Edit files and functions
+
+Start with the same function name or file location you use to read code.
+Preview a change with `--dry-run`, then repeat it without that option to save.
+
+```powershell
+duckq -r -F 'Speed +=' in Player.dk
+duckq replace --dry-run 'Player.Update()' 'Speed += deltaTime' 'Speed -= deltaTime'
+duckq replace 'Player.Update()' 'Speed += deltaTime' 'Speed -= deltaTime'
+duckq check
+```
+
+`-F` searches for literal text anywhere on a line, including comments and broken
+code. It returns one result per matching line. Combine it with `-i`, `-r`, `-C`,
+`-c`, `--json`, `or`, `in` and `not in` as usual.
+
+| Command | Effect |
+|---|---|
+| `duckq write New.dk 'Main() {}'` | Create a file in an existing folder. Overwriting requires `write --force`. |
+| `duckq write Player.dk:8-10 '    float Speed = 3.0'` | Replace lines 8 through 10 with one line. |
+| `duckq write 'Player.Update()' ...` | Replace the declaration and body, including the signature. |
+| `duckq after Player.dk:8 '    int Lives = 3'` | Insert a line after line 8. |
+| `duckq before 'Player.Update()' '    // Once per frame'` | Insert before the declaration. |
+| `duckq append Game/Player.dk '// TODO'` | Add lines to an existing file. |
+| `duckq replace --all Player.dk 'Speed' 'Rate'` | Replace every occurrence, including parts of names, comments and strings. |
+
+Pipe multiline code as the last argument. To insert a test in a file that
+cannot yet parse, select a unique line by a literal substring.
+
+```powershell
+@'
+    StartsAtRest()
+    {
+        Player p(0)
+        T.AreEqual(p.Speed, 0.0)
+    }
+
+'@ | duckq before --match 'StartsWithOneRoom()' Player.dk
+```
+
+- Options go **before the target**. Supply indentation as it should appear.
+  Omit the final argument or use `-` for UTF-8 input. Empty pipes fail.
+  For `replace`, one final line ending from a pipe is stripped. Pass an
+  empty argument to remove the matched text.
+- Edits use **whole lines** for targets. `:8` selects line 8 alone and
+  `:8-` selects through the end. Use a unique function or method with
+  `()`, or specify lines for overloads and declarations sharing a line.
+  Use `-p Game.dkp` before the target when the parser needs a particular project.
+- Whole-file `write` and `append` use the given path. Other edits also resolve
+  unique Duck file suffixes. Explicit paths work for other UTF-8 files,
+  including `.dkp` manifests. Use line numbers only with `.dk` files.
+- Each command edits one file locally, even with a server running.
+  `replace` expects exactly one case-sensitive literal match by default.
+  `--all` stays within the target. Edits preserve an existing UTF-8 BOM
+  and use the file's line endings. A completed temporary file is published
+  after rechecking the original. Creation requires hard link support.
+- A successful edit or preview exits with 0. Invalid targets, ambiguous
+  matches and write failures exit with 2. Run `duckq check` separately.
 
 ## What a query finds
 

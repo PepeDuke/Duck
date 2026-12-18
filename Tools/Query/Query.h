@@ -18,6 +18,7 @@ enum class QueryKind : std::uint8_t {
     Declaration,// int _(Item&, ...), Item* _: declarations of that shape; may also carry a code pattern.
     Code,       // _ :: Item(), Spawn(...): statements and expressions of that shape.
     Text,       // "hello": string literals.
+    Literal,    // -F: anywhere on a line.
     Comment,    // // TODO: comments.
 };
 // Names the compiler never produces, standing in for holes while a pattern parses.

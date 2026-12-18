@@ -13,7 +13,7 @@
 
 namespace duckq {
 namespace {
-const char *const Usage = R"HELP(duckq: search Duck code by writing the code you are looking for
+const char *const Usage = R"HELP(duckq: search, check and edit Duck code
 
 usage: duckq [options] <query> [or <query>]... [in <scope>...] [not in <scope>...]
        duckq [options] <file>.dk[:<line>[-<line>]]... [or <query>...]
@@ -22,6 +22,18 @@ usage: duckq [options] <query> [or <query>]... [in <scope>...] [not in <scope>..
        duckq [options] uses <name> [as <way>...] [in <scope>...]
        duckq [options] callers|calls|what|members <name> [in <scope>...]
        duckq serve [-p <path>] [--stop]
+
+Editing (add --dry-run before the target to preview):
+  duckq write New.dk [text]              create a file (--force to overwrite)
+  duckq write Player.dk:8-10 [text]      replace complete lines, inclusive
+  duckq before|after <target> [text]     insert lines around a target
+  duckq before|after --match <snippet> <file> [text]  at one matching line
+  duckq append Player.dk [text]          add lines at the end
+  duckq replace [--all] <target> <old> [new]  replace one literal match or all
+
+Targets are a file, file:line, file:first-last or a unique function like
+"Player.Update()". For edits :line means just that line. Omit the last text
+argument to pipe it in. Use duckq write --help for examples.
 
 A query is Duck with holes: _ is any one name, type or expression, ... is any
 number of arguments, parameters or statements, and * inside a name is a
@@ -98,6 +110,7 @@ options:
   -r, --read    show the code around each result, as much as fits in one
                 answer: whole functions, or the parts around the matches
   --full        leave nothing out of -r, and don't cut long lines
+  -F, --fixed   find literal text anywhere on a line, even in broken code
   -i            ignore case in names, text and comments
   --exact       leave out what uses, callers and calls are not certain of
   --target <s>  check for native, windows, linux or wasm64 (default: native, and
@@ -117,6 +130,7 @@ struct Options {
     LoadOptions load;
     OutputOptions output;
     SearchOptions search;
+    bool fixed = false;
     bool explain = false, help = false;
     bool read = false; // Show the code around each result.
     bool full = false; // Leave nothing out to keep it short.
@@ -150,6 +164,7 @@ Options readOptions(const std::vector<std::string> &arguments) {
         else if (a == "--full") options.full = true, options.output.cutLines = false;
         else if (a == "--target") options.target = targetOf(value());
         else if (a == "--exact") options.exact = true;
+        else if (a == "-F" || a == "--fixed") options.fixed = true;
         else if (a == "-i") options.search.ignoreCase = true;
         else if (a == "--explain") options.explain = true;
         else if (a == "--every-file") options.search.everyFile = true;
@@ -384,7 +399,13 @@ int answer(Options options, const Request &request, const std::string &input, co
     for (const auto &wanted : request.queries) {
         const auto written = wanted == "-" ? pipedQuery(input) : wanted;
         try {
-            queries.push_back(Query::parse(written, index));
+            if (options.fixed) {
+                if (written.empty() || written.find_first_of("\r\n") != std::string::npos)
+                    throw std::runtime_error("-F needs nonempty text on one line");
+                auto &literal = queries.emplace_back();
+                literal.kind = QueryKind::Literal;
+                literal.written = written;
+            } else queries.push_back(Query::parse(written, index));
         } catch (const std::exception &problem) {
             const auto hint = writtenLikeGrep(written);
             if (hint.empty()) throw;
@@ -392,7 +413,7 @@ int answer(Options options, const Request &request, const std::string &input, co
         }
     }
     if (options.explain) {
-        for (const auto &query : queries) out << explain(query);
+        for (const auto &query : queries) out << (options.fixed ? "literal " + query.written + "\n" : explain(query));
         return 0;
     }
     Found found;
@@ -431,7 +452,7 @@ int answer(Options options, const Request &request, const std::string &input, co
     }
     // For every query without a result, even with -c: a bare 0 is what misleads.
     const bool searched = request.scopes.empty() || !inside.empty();
-    if (!options.output.json && searched)
+    if (!options.fixed && !options.output.json && searched)
         for (size_t i = 0; i < queries.size(); ++i) {
             if (!empty[i]) continue;
             const auto about = queries.size() > 1 ? queries[i].written + ": " : std::string();
@@ -489,7 +510,7 @@ bool servable(const std::vector<std::string> &arguments, const fs::path &working
     try {
         const auto options = readOptions(arguments);
         if (options.help || options.words.empty() || !options.load.cache) return false;
-        selection = Request::parse(options.words, workingFolder).selection(options.load, workingFolder);
+        selection = Request::parse(options.words, workingFolder, options.fixed).selection(options.load, workingFolder);
         return true;
     } catch (const std::exception &) {
         return false;
@@ -499,7 +520,7 @@ bool servable(const std::vector<std::string> &arguments, const fs::path &working
 bool readsInput(const std::vector<std::string> &arguments, const fs::path &workingFolder) {
     try {
         const auto options = readOptions(arguments);
-        return !options.help && !options.words.empty() && Request::parse(options.words, workingFolder).readsInput();
+        return !options.help && !options.words.empty() && Request::parse(options.words, workingFolder, options.fixed).readsInput();
     } catch (const std::exception &) {
         return false;
     }
@@ -521,7 +542,7 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
             outcome.status = 2;
             return outcome;
         }
-        const auto request = Request::parse(options.words, workingFolder);
+        const auto request = Request::parse(options.words, workingFolder, options.fixed);
         const auto selection = request.selection(options.load, workingFolder);
         if (const auto identity = selection.identity(); !resident->index || resident->identity != identity) {
             resident->model.reset();

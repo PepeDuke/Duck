@@ -25,7 +25,7 @@ struct Request {
 
     // `or`, `in` and `not in` count only as words of their own, so quoted code
     // is never read as them. Throws std::runtime_error for a mistake.
-    static Request parse(const std::vector<std::string> &words, const fs::path &workingFolder);
+    static Request parse(const std::vector<std::string> &words, const fs::path &workingFolder, bool fixed = false);
     // Whether it takes a query or a scope from standard input. Only then is it
     // read: a script may leave it open without writing.
     bool readsInput() const;

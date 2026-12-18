@@ -1,5 +1,6 @@
 // duckq: search a Duck project by writing the code you are looking for.
 #include "Server.h"
+#include "Edit.h"
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -26,11 +27,23 @@ bool readInput(std::string &input) {
 #endif
     char buffer[65536];
     for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, stdin)) > 0;) input.append(buffer, n);
+    if (std::ferror(stdin)) return false;
     if (input.compare(0, 3, "\xEF\xBB\xBF") == 0) input.erase(0, 3); // PowerShell may add a byte order mark.
     return true;
 }
 int run(const std::vector<std::string> &arguments) {
     if (arguments.size() > 1 && arguments[1] == "serve") return duckq::serve(arguments);
+    // Edits run only in the invoking process. Never send or replay one over the server.
+    // Keep searches like "write in Game" and "append or remove" working.
+    if (arguments.size() >= 3 && duckq::isEdit(arguments[1]) &&
+        arguments[2] != "in" && arguments[2] != "or" && arguments[2] != "not") {
+        try {
+            return duckq::edit(arguments, readInput);
+        } catch (const std::exception &error) {
+            std::cerr << "duckq: " << error.what() << '\n';
+            return 2;
+        }
+    }
     const auto folder = std::filesystem::current_path();
     std::string input;
     if (duckq::readsInput(arguments, folder) && !readInput(input)) {

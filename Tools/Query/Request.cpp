@@ -29,11 +29,11 @@ LinkKinds kindsOf(const std::vector<std::string> &words) {
 
 const char *relationWord(Relation relation) { return RelationWords[size_t(relation)]; }
 
-Request Request::parse(const std::vector<std::string> &words, const fs::path &workingFolder) {
+Request Request::parse(const std::vector<std::string> &words, const fs::path &workingFolder, bool fixed) {
     Request request;
-    request.places = Place::parseAll(words, workingFolder);
+    if (!fixed) request.places = Place::parseAll(words, workingFolder);
     if (!request.places.empty()) return request;
-    if (words.size() == 1 && words[0] == "check") {
+    if (!fixed && words.size() == 1 && words[0] == "check") {
         request.check = true;
         return request;
     }
@@ -47,11 +47,11 @@ Request Request::parse(const std::vector<std::string> &words, const fs::path &wo
     std::vector<std::string> query, ways;
     size_t start = 0;
     for (size_t i = 1; i < std::size(RelationWords); ++i)
-        if (words[0] == RelationWords[i]) request.relation = Relation(i), start = 1;
+        if (!fixed && words[0] == RelationWords[i]) request.relation = Relation(i), start = 1;
     const bool names = request.relation != Relation::None;
     auto endQuery = [&](const std::string &before) {
         if (query.empty()) throw std::runtime_error("`" + before + "` needs a query before it");
-        if (auto places = names ? std::vector<Place>() : Place::parseAll(query, workingFolder); !places.empty()) request.places.insert(request.places.end(), places.begin(), places.end());
+        if (auto places = names || fixed ? std::vector<Place>() : Place::parseAll(query, workingFolder); !places.empty()) request.places.insert(request.places.end(), places.begin(), places.end());
         else {
             request.queries.emplace_back();
             for (const auto &word : query) request.queries.back() += (request.queries.back().empty() ? "" : " ") + word;
@@ -89,12 +89,12 @@ Request Request::parse(const std::vector<std::string> &words, const fs::path &wo
     if (std::find(words.begin(), words.end(), "as") != words.end() && request.relation == Relation::Uses) request.kinds = kindsOf(ways);
     if (request.queries.empty() && into) throw std::runtime_error("`" + opened + "` narrows a search, and there are only files before it");
 
-    if (!names && request.queries.size() == 1 && request.queries[0].rfind("list ", 0) == 0) {
+    if (!fixed && !names && request.queries.size() == 1 && request.queries[0].rfind("list ", 0) == 0) {
         static const char *const kinds[] = {"containers", "functions", "enums", "statics", "tests", "modules", "files", "links"};
         const auto kind = request.queries[0].substr(5);
         if (std::find(std::begin(kinds), std::end(kinds), kind) != std::end(kinds)) request.list = kind, request.queries.clear();
     }
-    if (!names && request.queries.size() == 1 && request.queries[0] == "check") request.check = true, request.queries.clear();
+    if (!fixed && !names && request.queries.size() == 1 && request.queries[0] == "check") request.check = true, request.queries.clear();
     if (names && std::count(request.queries.begin(), request.queries.end(), "-")) throw std::runtime_error(std::string("`") + words[0] + "` takes names, not a query from a pipe; `in -` narrows it to what is piped in");
     size_t piped = 0;
     for (const auto *list : {&request.queries, &request.scopes, &request.excluded}) piped += size_t(std::count(list->begin(), list->end(), "-"));

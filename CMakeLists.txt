@@ -72,7 +72,7 @@ target_include_directories(duck_facts PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/query)
 
 # duckq searches a project's code by shape: it parses the sources that could
 # match with the compiler front end and reads projects as the build tool does.
-add_executable(duckq Tools/Query/main.cpp Tools/Query/Command.cpp Tools/Query/Server.cpp Tools/Query/Plan.cpp Tools/Query/Index.cpp
+add_executable(duckq Tools/Query/main.cpp Tools/Query/Edit.cpp Tools/Query/Command.cpp Tools/Query/Server.cpp Tools/Query/Plan.cpp Tools/Query/Index.cpp
   Tools/Query/Model.cpp Tools/Query/Links.cpp Tools/Query/Relations.cpp Tools/Query/Check.cpp
   Tools/Query/Query.cpp Tools/Query/Search.cpp Tools/Query/Places.cpp Tools/Query/Request.cpp Tools/Query/Read.cpp Tools/Query/Hints.cpp Tools/Query/Output.cpp)
 target_link_libraries(duckq PRIVATE duck_facts duck_standard_interfaces)

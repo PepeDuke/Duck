@@ -1119,5 +1119,100 @@ Main()
                          [("Kid.Mine", False), ("Left.Own", False), ("Base.Get", False), ("Base.Deep", False), ("Right.Get", True)])
 
 
+class Editing(unittest.TestCase):
+    def setUp(self):
+        self.folder = copy_fixture(self._testMethodName)
+
+    def ask(self, *args, piped=None, status=0):
+        result = duckq(*args, folder=self.folder, piped=piped)
+        self.assertEqual(result.returncode, status, (args, result.stderr, result.stdout))
+        return result.stdout
+
+    def test_create_and_append(self):
+        path = self.folder / "Mardra.dk"
+        source = "// Mardra\nMardra\n{\n}\n"
+        self.ask("write", "--dry-run", path.name, piped=source)
+        self.assertFalse(path.exists())
+        self.ask("write", path.name, piped=source)
+        self.ask("write", path.name, "Oops", status=2)
+        self.ask("append", path.name, piped="T{\n}\n")
+        self.assertEqual(path.read_bytes(), (source + "T{\n}\n").encode())
+        self.ask("write", "--force", path.name, "Main() {}")
+        self.assertEqual(path.read_bytes(), b"Main() {}\n")
+
+    def test_edit_by_name(self):
+        path = self.folder / PLAYER
+        with Server(self.folder):
+            self.ask("-F", "Speed +=", "in", "Player.Update()")
+            original = path.read_bytes()
+            args = ("Player.Update()", "Speed += deltaTime", "Speed -= deltaTime")
+            preview = self.ask("replace", "--dry-run", *args)
+            self.assertIn("-        Speed += deltaTime\n+        Speed -= deltaTime", preview)
+            self.assertEqual(path.read_bytes(), original)
+            self.ask("replace", *args)
+            self.ask("before", "StartsWithOneRoom()", piped="    NewTest()\n    {\n    }\n")
+            self.ask("after", "Player.Update()", "    // done")
+            self.assertIn("    }\n    // done\n}", path.read_text())
+            self.assertIn("    }\n    StartsWithOneRoom()", path.read_text())
+            self.ask("-F", "Speed +=", "in", "Player.dk", status=1)
+            self.assertIn("Speed -= deltaTime", self.ask("-F", "-i", "-r", "SPEED -=", "in", "Player.dk"))
+            self.ask("Player.NewTest()")
+
+    def test_literal_insert_without_project(self):
+        path = self.folder / "Broken.dk"
+        path.write_text("Load(Unknown& x)\nEachFootstepPlaysOneVoice()\nLoad(Unknown& y)\n")
+        self.ask("before", "--match", "Load(", path.name, "oops", status=2)
+        self.ask("before", "--match", "EachFootstepPlaysOneVoice()", path.name, piped="NewTest() {}\n")
+        self.ask("after", "--match", "Load(", "Broken.dk:1-1", "// here")
+        self.assertEqual(path.read_text().splitlines()[1:4], ["// here", "NewTest() {}", "EachFootstepPlaysOneVoice()"])
+
+    def test_function_boundaries(self):
+        path = self.folder / "Compact.dk"
+        source = "Box { Open() {} Close() {} }\n"
+        path.write_text(source)
+        self.ask("write", "-p", path.name, "Box.Open()", "Open() {}", status=2)
+        self.assertEqual(path.read_text(), source)
+        source = "Open() {}\nOpen(int i) {}\n"
+        path.write_text(source)
+        self.ask("write", "-p", path.name, "Open()", "Open() {}", status=2)
+        self.assertEqual(path.read_text(), source)
+        path.write_text("Open() {}\nClose() {}\n")
+        self.ask("write", "-p", path.name, "Open()", piped="Open()\n{\n}\n")
+        self.assertEqual(path.read_text(), "Open()\n{\n}\nClose() {}\n")
+
+    def test_exact_lines(self):
+        path = self.folder / PLAYER
+        path.write_bytes(b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\nfour")
+        self.ask("write", "Player.dk:2-3", piped="a\nb\n")
+        self.ask("before", "Player.dk:1", "// start")
+        self.ask("after", "Player.dk:5", "// end")
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbf// start\r\none\r\na\r\nb\r\nfour\r\n// end\r\n")
+
+    def test_guarded_replacements(self):
+        path = self.folder / "Test.dkp"
+        source = b'  "Source/Mark.dk",\r\n  "Source/Mark.dk",\r\n'
+        path.write_bytes(source)
+        self.ask("replace", path.name, "Missing", "x", status=2)
+        self.ask("replace", path.name, "Mark", "x", status=2)
+        self.assertEqual(path.read_bytes(), source)
+        self.ask("replace", "--all", path.name, "Mark", piped="Mardra\n")
+        self.assertEqual(path.read_bytes(), source.replace(b"Mark", b"Mardra"))
+
+    def test_refuse_bad_targets(self):
+        path = self.folder / PLAYER
+        original = path.read_bytes()
+        for target in ("Player.dk:0", "Player.dk:4:2", "Player.dk:3-999", "Player.dk:12-2", "Missing()"):
+            self.ask("write", target, "oops", status=2)
+        self.ask("write", "Player.dk:4", piped="", status=2)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_literal_search(self):
+        self.assertEqual(self.ask("write", "in", PLAYER, "-c", status=1).strip(), "0")
+        self.ask("append", PLAYER, "// check Player.dk check")
+        for needle in ("check", "Player.dk", "// check", "T.AreEqual(", "Speed +="):
+            self.assertEqual(self.ask("-F", "-c", needle, "in", PLAYER).strip(), "1")
+        self.assertEqual(self.ask("-F", "-c", "Speed +=", "or", "T.AreEqual(", "in", PLAYER).strip(), "2")
+
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0], *rest])

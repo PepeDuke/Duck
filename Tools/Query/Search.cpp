@@ -566,6 +566,20 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
         else searcher.declarations(query, files);
         break;
     }
+    case QueryKind::Literal: {
+        const auto needle = options.ignoreCase ? lower(query.written) : query.written;
+        for (const auto file : searcher.candidates(std::vector<Filter>(1))) {
+            const int count = index.lineCount(file);
+            for (int line = 1; line <= count; ++line) {
+                auto text = index.lineText(file, line);
+                if (options.ignoreCase) text = lower(text);
+                const auto at = text.find(needle);
+                if (at != std::string::npos)
+                    searcher.hits.push_back({HitKind::Text, file, line, int(at + 1), line, line, false, {}});
+            }
+        }
+        break;
+    }
     case QueryKind::Text: searcher.texts(HitKind::Text, query.text); break;
     case QueryKind::Comment: searcher.texts(HitKind::Comment, query.text); break;
     }
@@ -574,7 +588,7 @@ Found search(const Query &query, Index &index, const SearchOptions &options) {
     if (query.kind == QueryKind::Code) found.withoutReceiver = searcher.withoutReceiver(query, codeFiles);
     for (size_t i = 0; i < index.files.size(); ++i) {
         found.candidates += size_t(searcher.looked[i]);
-        if (searcher.looked[i] && (index.files[i].facts.flags() & (LexFailed | ParseFailed | ParsedPartly))) found.unparsed.push_back(i);
+        if (query.kind != QueryKind::Literal && searcher.looked[i] && (index.files[i].facts.flags() & (LexFailed | ParseFailed | ParsedPartly))) found.unparsed.push_back(i);
     }
     found.hits = std::move(searcher.hits);
     return found;
