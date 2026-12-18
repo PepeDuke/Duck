@@ -13,6 +13,14 @@ struct FreeBlock {
 };
 static_assert(sizeof(FreeBlock) <= Grain, "every block can hold the links");
 
+// A worker can retire after using only a few bytes of its last chunk.
+// Keep its tail in the tail itself, ready for another worker of any class.
+struct Tail {
+  Tail *next;
+  char *end;
+};
+static_assert(sizeof(Tail) <= Grain, "the smallest tail can hold its links");
+
 // Blocks move between threads in batches of at most this many, so a process
 // that compiles again and again spreads them over its threads instead of
 // giving all to one, and handing them over never walks a list.
@@ -23,6 +31,7 @@ constexpr std::size_t BatchBlocks = 4096;
 struct Shared {
   std::mutex lock;
   FreeBlock *batches[Classes] = {};
+  Tail *tails = nullptr;
 };
 
 Shared &shared() {
@@ -38,17 +47,20 @@ struct Cache {
   std::size_t freed[Classes] = {}; // Blocks added to `free` since it was last empty or shared.
   char *next = nullptr, *end = nullptr;
 
-  void share(std::size_t c) {
-    auto &pool = shared();
-    std::lock_guard<std::mutex> guard(pool.lock);
+  void share(Shared &pool, std::size_t c) {
     free[c]->nextBatch = pool.batches[c];
     pool.batches[c] = free[c];
     free[c] = nullptr;
     freed[c] = 0;
   }
   ~Cache() {
+    auto &pool = shared();
+    std::lock_guard<std::mutex> guard(pool.lock);
     for (std::size_t c = 0; c < Classes; ++c)
-      if (free[c]) share(c);
+      if (free[c]) share(pool, c);
+
+    if (next && std::size_t(end - next) >= (Classes - 1) * Grain)
+      pool.tails = new (next) Tail{pool.tails, end};
   }
 };
 
@@ -69,9 +81,9 @@ void *allocate(std::size_t bytes) {
 
   const std::size_t size = sizeClass * Grain;
 
-  if (static_cast<std::size_t>(own.end - own.next) < size) {
+  if (!own.next || static_cast<std::size_t>(own.end - own.next) < size) {
     // The chunk is used up: first take what ended threads left of this size,
-    // then start a new chunk. The old chunk's few spare bytes are not used.
+    // then any remaining tail before starting a new chunk.
     {
       auto &pool = shared();
       std::lock_guard<std::mutex> guard(pool.lock);
@@ -80,6 +92,14 @@ void *allocate(std::size_t bytes) {
         pool.batches[sizeClass] = block->nextBatch;
         own.free[sizeClass] = block->next;
         own.freed[sizeClass] = 0;
+        return block;
+      }
+
+      if (auto *tail = pool.tails) {
+        pool.tails = tail->next;
+        own.end = tail->end;
+        auto *block = reinterpret_cast<char *>(tail);
+        own.next = block + size;
         return block;
       }
     }
@@ -105,6 +125,10 @@ void release(void *block, std::size_t bytes) noexcept {
   freed->next = cache.free[sizeClass];
   cache.free[sizeClass] = freed;
 
-  if (++cache.freed[sizeClass] >= BatchBlocks) cache.share(sizeClass);
+  if (++cache.freed[sizeClass] >= BatchBlocks) {
+    auto &pool = shared();
+    std::lock_guard<std::mutex> guard(pool.lock);
+    cache.share(pool, sizeClass);
+  }
 }
 } // namespace duck::nodes

@@ -1,6 +1,8 @@
 #include "Pipeline.h"
 #include "Timing.h"
+#include "Workers.h"
 #include <cmath>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
@@ -193,15 +195,24 @@ bool plainValue(const Type &type) {
 }
 // What a task may reach through a reference: plain values, and containers and
 // arrays built only from them. Reads and writes of it are tracked as resources.
-bool taskData(const Type &type, const Symbols &symbols) {
+using TaskDataCache = std::map<std::string, bool>;
+bool taskData(const Type &type, const Symbols &symbols, TaskDataCache *known = nullptr) {
   if (type == Type::Void || plainValue(type)) return true;
-  if (arrayValue(type)) return taskData(*type.element, symbols);
-  if (!recordValue(type) || symbols.destructible(type.record)) return false;
+  if (arrayValue(type)) return taskData(*type.element, symbols, known);
+  if (!recordValue(type)) return false;
 
+  if (known)
+    if (const auto found = known->find(type.record); found != known->end()) return found->second;
+
+  bool safe = !symbols.destructible(type.record);
   for (const auto &field : symbols.records.at(type.record).fields)
-    if (!field.scope.empty() || !taskData(field.type, symbols)) return false;
+    if (!safe || !field.scope.empty() || !taskData(field.type, symbols, known)) {
+      safe = false;
+      break;
+    }
 
-  return true;
+  if (known) known->emplace(type.record, safe);
+  return safe;
 }
 template <class Visit> void visitExpression(const Expr &e, Visit &visit) {
   visit(e);
@@ -230,13 +241,13 @@ UnsafeCause cause(UnsafeCause::Kind kind, const Token &at, const std::string *na
   return UnsafeCause{kind, &at, name, type};
 }
 // Why a function's signature keeps it off a worker, or null when it does not.
-UnsafeCause signatureCause(const Function &f, const Symbols &symbols) {
+UnsafeCause signatureCause(const Function &f, const Symbols &symbols, TaskDataCache &known) {
   if (!f.nativeSymbol.empty()) return cause(UnsafeCause::NativeFunction, f.name);
   if (f.generated) return cause(UnsafeCause::GeneratedFunction, f.name);
   if (!(plainValue(f.result) || f.result == Type::Void)) return cause(UnsafeCause::SharedResult, f.name, nullptr, &f.result);
 
   for (const auto &p : f.params) {
-    if (p.reference && !taskData(p.type, symbols))
+    if (p.reference && !taskData(p.type, symbols, &known))
       return cause(UnsafeCause::SharedReference, p.name, &p.name.text.str(), &p.type);
     if (!p.reference && !plainValue(p.type)) return cause(UnsafeCause::SharedParameter, p.name, &p.name.text.str(), &p.type);
   }
@@ -276,13 +287,6 @@ class EffectWalker {
   bool library;
   const std::set<std::string> &overridden; // From the module's SchedulingIndex.
   Recording *recording;
-  // Every summary this walk read, so the fixpoint knows whom a change affects.
-  std::set<std::string> *consulted = nullptr;
-  EffectTable::const_iterator consult(const std::string &key) const {
-    if (consulted) consulted->insert(key);
-
-    return table.find(key);
-  }
   std::vector<std::map<std::string, Place>> scopes;
   std::map<std::string, std::pair<Token, Type>> locals; // By unique id.
   std::vector<std::set<std::string> *> activeBlocks;    // Locals declared inside each open `${ }`.
@@ -591,7 +595,7 @@ class EffectWalker {
       if (built == a.constructions.end()) return;
 
       for (const auto &part : built->second) {
-        const auto callee = consult(part.key);
+        const auto callee = table.find(part.key);
 
         if (callee == table.end()) {
           unknown(e.token, UnsafeCause::OpaqueCall, &part.key);
@@ -659,7 +663,7 @@ class EffectWalker {
       return;
     }
 
-    const auto callee = consult(target->second);
+    const auto callee = table.find(target->second);
 
     if (callee == table.end() || !symbols.count(target->second)) {
       unknown(e.token, UnsafeCause::OpaqueCall, &target->second);
@@ -1013,7 +1017,7 @@ class EffectWalker {
       return effects;
     };
     if (const auto target = a.functionValues.find(&e); target != a.functionValues.end()) {
-      const auto found = consult(target->second);
+      const auto found = table.find(target->second);
       if (found != table.end() && found->second.threadSafe) return found->second;
       return blame(found == table.end() ? UnsafeCause::OpaqueCall : UnsafeCause::UnsafeCall, e.token, &target->second);
     }
@@ -1183,7 +1187,6 @@ public:
                bool library, const std::set<std::string> &overridden, Recording *recording)
       : f(f), a(a), symbols(symbols), table(table), library(library), overridden(overridden),
         recording(recording) {}
-  void recordReads(std::set<std::string> *into) { consulted = into; }
   void validateGroups() {
     checkingGroups = true;
     std::set<const Expr *> operands;
@@ -1213,7 +1216,6 @@ public:
       for (const auto &s : lambda->lambda->body) visitStatement(*s, ignore, group);
       if (!needed) continue;
       EffectWalker inner(*lambda->lambda, a, symbols, table, library, overridden, nullptr);
-      inner.consulted = consulted;
       inner.checkingGroups = true;
       inner.branchNames = branchNames;
       inner.otherUses = otherUses;
@@ -1264,7 +1266,7 @@ public:
     if (a.scopeEffects) unknown(f.name, UnsafeCause::NamedScopes);
 
     list(f.body);
-    return current;
+    return std::move(current);
   }
   // Walks a `P{ }` body, whose copied captures are its own locals.
   EffectWalker &forTask(const Expr &start) {
@@ -1275,21 +1277,33 @@ public:
 
 // A rough number of simple operations a call performs, to decide whether a
 // task pays for its thread. It only ever changes how fast a program runs.
+// About what starting a thread costs, in the model's simple operations. A loop
+// with no estimate of its length is assumed to clear it.
+constexpr double TaskThreshold = 1000;
+
 class CostModel {
-  static constexpr double DefaultCount = 1000, HugeCost = 1e6, MaxCost = 1e15;
+  static constexpr double DefaultCount = 1000, HugeCost = 1e6;
   using Sizes = std::map<size_t, double>; // Element counts of array parameters.
   struct Frame {
     const Function &f;
     const FunctionAnalysis &a;
-    const Sizes &sizes;
-    std::map<std::string, Type> locals;
+    Sizes sizes;
+    mutable std::optional<std::map<std::string, Type>> locals;
   };
   const Program &program;
   const std::vector<FunctionAnalysis> &analyses;
   const Symbols &symbols;
   const std::map<std::string, size_t> &index;
-  std::set<std::string> active;
-  std::map<std::string, double> memo;
+  Frame caller;
+  using Target = std::pair<size_t, Sizes>;
+  std::map<Target, double> memo;
+  struct Work {
+    size_t index;
+    double *result;
+    double weight;
+    double cost = 0;
+    std::vector<std::pair<Target, double>> calls;
+  };
 
   Type typeOf(const Expr &e, const Frame &frame) const {
     if (auto found = frame.a.expressionTypes.find(&e); found != frame.a.expressionTypes.end() && arrayValue(found->second))
@@ -1299,7 +1313,19 @@ class CostModel {
       for (const auto &p : frame.f.params)
         if (p.name.text == e.token.text) return p.type;
 
-      if (auto local = frame.locals.find(e.token.text); local != frame.locals.end()) return local->second;
+      // Only needed for a reference argument or loop bound whose array
+      // type was not recorded. Build this at most once per body walk.
+      if (!frame.locals) {
+        auto &locals = frame.locals.emplace();
+        auto noExpr = [](const Expr &) {};
+        auto collect = [&](const Stmt &s) {
+          if (s.kind == StmtKind::Let || s.kind == StmtKind::Own)
+            if (auto type = frame.a.localTypes.find(&s); type != frame.a.localTypes.end()) locals[s.name] = type->second;
+        };
+        for (const auto &s : frame.f.body) visitStatement(*s, noExpr, collect);
+      }
+
+      if (auto local = frame.locals->find(e.token.text); local != frame.locals->end()) return local->second;
 
       MemberPath member;
 
@@ -1370,72 +1396,7 @@ class CostModel {
 
     return count < 0 ? DefaultCount : count;
   }
-  double expression(const Expr &e, const Frame &frame) {
-    double cost = 0;
-
-    if (e.kind == ExprKind::Call) {
-      if (auto target = frame.a.callTargets.find(&e); target != frame.a.callTargets.end()) cost += call(e, target->second, frame);
-    }
-
-    if (e.receiver) cost += expression(*e.receiver, frame);
-    for (const auto &child : e.args) cost += expression(*child, frame);
-
-    return cost;
-  }
-  double body(const Stmts &statements, Frame &frame) {
-    double cost = 0;
-
-    for (const auto &s : statements) cost += statement(*s, frame);
-
-    return cost;
-  }
-  double statement(const Stmt &s, Frame &frame) {
-    double cost = 1;
-
-    if (s.expr) cost += expression(*s.expr, frame);
-    if (s.target) cost += expression(*s.target, frame);
-    if (s.initializer) cost += statement(*s.initializer, frame);
-    if (s.step) cost += statement(*s.step, frame);
-
-    cost += body(s.body, frame) + body(s.alternate, frame);
-    const bool loop = s.kind == StmtKind::For || s.kind == StmtKind::While || s.kind == StmtKind::Do || s.kind == StmtKind::ForEach || s.kind == StmtKind::RangeFor;
-    return loop ? cost * iterations(s, frame) : cost;
-  }
-  double function(const std::string &name, const Sizes &sizes) {
-    const auto found = index.find(name);
-
-    if (found == index.end()) return 1; // Native or imported: unknown, and never scheduled.
-    if (active.count(name)) return HugeCost; // Recursion: assume the work is large.
-
-    if (sizes.empty())
-      if (auto known = memo.find(name); known != memo.end()) return known->second;
-
-    active.insert(name);
-    const auto &f = program[found->second];
-    const auto &a = analyses[found->second];
-    auto frame = frameFor(f, a, sizes);
-    const auto cost = std::min(body(f.body, frame), MaxCost);
-    active.erase(name);
-
-    // Inside a recursion the result depends on who is on the stack.
-    if (sizes.empty() && active.empty()) memo[name] = cost;
-
-    return cost;
-  }
-  // A frame for f with the type of every local its body declares.
-  Frame frameFor(const Function &f, const FunctionAnalysis &a, const Sizes &sizes) const {
-    Frame frame{f, a, sizes, {}};
-    auto noExpr = [](const Expr &) {};
-    auto collect = [&](const Stmt &s) {
-      if (s.kind == StmtKind::Let || s.kind == StmtKind::Own)
-        if (auto type = a.localTypes.find(&s); type != a.localTypes.end()) frame.locals[s.name] = type->second;
-    };
-
-    for (const auto &s : f.body) visitStatement(*s, noExpr, collect);
-
-    return frame;
-  }
-  double call(const Expr &e, const std::string &target, const Frame &frame) {
+  Sizes argumentSizes(const Expr &e, const std::string &target, const Frame &frame) const {
     Sizes sizes;
 
     if (symbols.count(target)) {
@@ -1447,21 +1408,89 @@ class CostModel {
           if (const auto size = sizeOf(*e.args[i], frame); size >= 0) sizes[i + offset] = size;
     }
 
-    return function(target, sizes);
+    return sizes;
+  }
+  void expression(const Expr &e, const Frame &frame, Work &work, double weight) const {
+    if (e.kind == ExprKind::Call) {
+      if (auto target = frame.a.callTargets.find(&e); target != frame.a.callTargets.end()) {
+        const auto found = index.find(target->second);
+        if (found == index.end()) work.cost += weight;
+        else work.calls.emplace_back(Target{found->second, argumentSizes(e, target->second, frame)}, weight);
+      }
+    }
+
+    if (e.receiver) expression(*e.receiver, frame, work, weight);
+    for (const auto &child : e.args) expression(*child, frame, work, weight);
+  }
+  void statement(const Stmt &s, const Frame &frame, Work &work, double weight) const {
+    if (work.cost >= TaskThreshold) return;
+    if (s.kind == StmtKind::For || s.kind == StmtKind::While || s.kind == StmtKind::Do ||
+        s.kind == StmtKind::ForEach || s.kind == StmtKind::RangeFor) {
+      weight = std::min(TaskThreshold, weight * iterations(s, frame));
+      if (!weight) return;
+    }
+
+    work.cost += weight;
+    if (work.cost >= TaskThreshold) return;
+    if (s.expr) expression(*s.expr, frame, work, weight);
+    if (s.target) expression(*s.target, frame, work, weight);
+    if (s.initializer) statement(*s.initializer, frame, work, weight);
+    if (s.step) statement(*s.step, frame, work, weight);
+    for (const auto &child : s.body) statement(*child, frame, work, weight);
+    for (const auto &child : s.alternate) statement(*child, frame, work, weight);
+  }
+  // Keep the call stack off the compiler's native stack. One walk per
+  // (function, array sizes) also bounds diamonds in the call graph. Detect
+  // recursion by function alone: even a recursive call permuting its size
+  // hints is still a back edge.
+  double function(Target target) {
+    std::vector<Work> stack;
+    std::set<size_t> active;
+    auto visit = [&](Target key, double weight) {
+      const auto i = key.first;
+      if (active.count(i)) return TaskThreshold;
+      const auto [it, added] = memo.try_emplace(std::move(key), 0.0);
+      if (!added) return it->second;
+
+      active.insert(i);
+      stack.push_back({i, &it->second, weight, 0, {}});
+      const Frame frame{program[i], analyses[i], it->first.second, {}};
+      for (const auto &s : frame.f.body) statement(*s, frame, stack.back(), 1);
+      return 0.0;
+    };
+
+    const auto cached = visit(std::move(target), 1);
+    if (stack.empty()) return cached;
+
+    for (;;) {
+      auto &work = stack.back();
+      if (work.cost < TaskThreshold && !work.calls.empty()) {
+        auto [child, weight] = std::move(work.calls.back());
+        work.calls.pop_back();
+        const auto cost = visit(std::move(child), weight);
+        // visit may have grown the stack. A new frame returns its cost
+        // when it is popped, a cached one returns it immediately.
+        if (cost) stack.back().cost += cost * weight;
+        continue;
+      }
+      const double cost = *work.result = std::min(work.cost, TaskThreshold);
+      const double weight = work.weight;
+      active.erase(work.index);
+      stack.pop_back();
+      if (stack.empty()) return cost;
+      stack.back().cost += cost * weight;
+    }
   }
 
 public:
   CostModel(const Program &program, const std::vector<FunctionAnalysis> &analyses, const Symbols &symbols,
-            const std::map<std::string, size_t> &index)
-      : program(program), analyses(analyses), symbols(symbols), index(index) {}
-  double estimate(const Expr &e, const std::string &target, const Function &f, const FunctionAnalysis &a) {
-    static const Sizes none;
-    return call(e, target, frameFor(f, a, none));
+            const std::map<std::string, size_t> &index, size_t root)
+      : program(program), analyses(analyses), symbols(symbols), index(index), caller{program[root], analyses[root], {}, {}} {}
+  double estimate(const Expr &e, const std::string &target) {
+    const auto found = index.find(target);
+    return found == index.end() ? 1 : function({found->second, argumentSizes(e, target, caller)});
   }
 };
-// About what starting a thread costs, in the model's simple operations. A loop
-// with no estimate of its length is assumed to clear it.
-constexpr double TaskThreshold = 1000;
 
 class Scheduler {
   const Function &function;
@@ -1514,7 +1543,7 @@ class Scheduler {
     if (summary == table.end() || !summary->second.threadSafe || summary->second.unknown || summary->second.external) return false;
     if (recorded.calls.at(s.expr.get()).unknown) return false;
 
-    return cost.estimate(*s.expr, target->second, function, analysis) >= TaskThreshold;
+    return cost.estimate(*s.expr, target->second) >= TaskThreshold;
   }
   void list(const Stmts &statements) {
     for (const auto &s : statements) nested(*s);
@@ -1538,17 +1567,26 @@ class Scheduler {
 
     if (tasks.empty()) return;
 
-    std::set<const Stmt *> started;
+    // Drop each task at its first join. A later statement can never
+    // conflict with completed work, or with a task not started yet.
+    std::vector<const std::pair<const Stmt *, EffectSet> *> pending;
+    auto next = tasks.begin();
 
     for (const auto &s : statements) {
-      if (barrier(*s)) analysis.taskBarriers.insert(s.get());
+      if (barrier(*s)) {
+        analysis.taskBarriers.insert(s.get());
+        pending.clear();
+      } else if (!pending.empty()) {
+        auto &waits = analysis.taskConflicts[s.get()];
+        const auto &effects = recorded.statements.at(s.get());
+        pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const auto *task) {
+          if (!task->second.conflicts(effects)) return false;
+          waits.insert(task->first);
+          return true;
+        }), pending.end());
+      }
 
-      auto &waits = analysis.taskConflicts[s.get()];
-
-      for (const auto &[task, effects] : tasks)
-        if (started.count(task) && effects.conflicts(recorded.statements.at(s.get()))) waits.insert(task);
-
-      if (analysis.taskSpawns.count(s.get())) started.insert(s.get());
+      if (next != tasks.end() && next->first == s.get()) pending.push_back(&*next++);
     }
   }
   void nested(const Stmt &s) {
@@ -1565,7 +1603,8 @@ public:
   // spawnable that need no effect walk. Every statement is checked, more than
   // list visits, so a function without one has nothing to schedule and no
   // use for the walk's recording.
-  static bool anyCandidate(const Function &function, const FunctionAnalysis &analysis, const EffectTable &table) {
+  static bool anyCandidate(const Function &function, const FunctionAnalysis &analysis, const EffectTable &table,
+                           CostModel &cost) {
     bool found = false;
     auto expr = [](const Expr &) {};
     auto stmt = [&](const Stmt &s) {
@@ -1585,7 +1624,7 @@ public:
 
       if (summary == table.end() || !summary->second.threadSafe || summary->second.unknown || summary->second.external) return;
 
-      found = true;
+      found = cost.estimate(*s.expr, target->second) >= TaskThreshold;
     };
 
     for (const auto &s : function.body) visitStatement(*s, expr, stmt);
@@ -1641,13 +1680,14 @@ SchedulingIndex indexScheduling(const Program &program, const Symbols &symbols) 
 }
 
 EffectTable summarizeEffects(const Program &program, const std::vector<FunctionAnalysis> &analyses,
-                             const Symbols &symbols, bool entry, const SchedulingIndex *shared) {
+                             const Symbols &symbols, bool entry, const SchedulingIndex *shared, size_t workers) {
   std::optional<SchedulingIndex> own;
 
   if (!shared) shared = &own.emplace(indexScheduling(program, symbols));
 
   EffectTable table;
-  std::map<std::string, size_t> index;
+  const auto &index = shared->functions;
+  TaskDataCache known;
 
   for (size_t i = 0; i < program.size(); ++i) {
     const auto &f = program[i];
@@ -1659,23 +1699,25 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
       continue;
     }
 
-    index[f.name.text] = i;
-    auto unsafe = signatureCause(f, symbols);
-    const bool bySignature = bool(unsafe);
+    auto unsafe = signatureCause(f, symbols, known);
+    if (unsafe) {
+      summary.unsafe = unsafe;
+      continue;
+    }
 
     // The maps are keyed by address, so keep whichever cause comes first in the source.
     auto consider = [&](UnsafeCause::Kind kind, const Token &at, const std::string *name, const Type *type) {
-      if (!bySignature && (!unsafe || before(at, *unsafe.where))) unsafe = cause(kind, at, name, type);
+      if (!unsafe || before(at, *unsafe.where)) unsafe = cause(kind, at, name, type);
     };
 
     for (const auto &[expr, type] : analyses[i].expressionTypes) {
       if (expr->kind == ExprKind::DuckCall) consider(UnsafeCause::ScriptCall, expr->token, nullptr, nullptr);
       else if (expr->kind == ExprKind::Invoke) consider(UnsafeCause::InvokeCall, expr->token, nullptr, nullptr);
-      else if (!taskData(type, symbols)) consider(UnsafeCause::SharedValue, expr->token, nullptr, &type);
+      else if (!taskData(type, symbols, &known)) consider(UnsafeCause::SharedValue, expr->token, nullptr, &type);
     }
 
     for (const auto &[stmt, type] : analyses[i].localTypes)
-      if (!taskData(type, symbols)) consider(UnsafeCause::SharedLocal, stmt->token, &stmt->name, &type);
+      if (!taskData(type, symbols, &known)) consider(UnsafeCause::SharedLocal, stmt->token, &stmt->name, &type);
 
     summary.threadSafe = !unsafe;
     summary.unsafe = unsafe;
@@ -1690,6 +1732,8 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
   // functions whose inputs are unchanged; a reader later in the current pass
   // sees the new summary anyway.
   std::vector<size_t> order, rank(program.size()); // Walk position -> function, and back.
+  std::vector<size_t> level(program.size());
+  std::vector<std::vector<size_t>> callers(program.size());
   {
     std::vector<std::vector<size_t>> callees(program.size());
 
@@ -1704,7 +1748,10 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
         for (const auto &part : parts) targets.insert(part.key);
 
       for (const auto &target : targets)
-        if (const auto callee = index.find(target); callee != index.end()) callees[i].push_back(callee->second);
+        if (const auto callee = index.find(target); callee != index.end()) {
+          callees[i].push_back(callee->second);
+          callers[callee->second].push_back(i);
+        }
     }
 
     // Iterative depth-first search from each function in name order; a
@@ -1733,54 +1780,85 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
           continue;
         }
 
-        rank[node] = order.size();
+        for (const auto child : callees[node])
+          if (seen[child] == 2) level[node] = std::max(level[node], level[child] + 1);
+        seen[node] = 2;
         order.push_back(node);
         stack.pop_back();
       }
     }
   }
 
-  std::map<std::string, std::set<std::string>> readers; // Summary -> functions that read it.
+  // Independent subtrees at the same depth can run together. Recursive
+  // edges may join peers, so they read the same immutable snapshot and
+  // publish their results only once the entire batch has finished.
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return level[a] < level[b]; });
   std::set<size_t> pending; // By walk position.
-
-  for (size_t position = 0; position < order.size(); ++position) pending.insert(pending.end(), position);
+  for (size_t position = 0; position < order.size(); ++position) {
+    rank[order[position]] = position;
+    pending.insert(pending.end(), position);
+  }
 
   size_t walks = 0, passes = 0;
+  auto walk = [&](size_t i) {
+    auto effects = EffectWalker(program[i], analyses[i], symbols, table, !entry, shared->overridden, nullptr).run();
+    // Locals sort last and never escape the callee.
+    for (auto *set : {&effects.reads, &effects.writes})
+      set->erase(set->lower_bound(Resource{}), set->end());
+    return effects;
+  };
+  struct Result {
+    std::optional<EffectSet> effects;
+    std::exception_ptr failure;
+  };
+  std::vector<size_t> batch;
+  std::vector<Result> results;
 
   while (!pending.empty()) {
     std::set<size_t> next;
     ++passes;
 
-    for (auto current = pending.begin(); current != pending.end(); ++current) {
-      const auto i = order[*current];
-      const auto &name = program[i].name.text.str();
-      ++walks;
-      std::set<std::string> consulted;
-      EffectWalker walker(program[i], analyses[i], symbols, table, !entry, shared->overridden, nullptr);
-      walker.recordReads(&consulted);
-      auto effects = walker.run();
+    for (auto current = pending.begin(); current != pending.end();) {
+      const auto depth = level[order[*current]];
+      batch.clear();
+      while (current != pending.end() && level[order[*current]] == depth)
+        batch.push_back(order[*current++]);
+      walks += batch.size();
+      results.clear();
+      results.resize(batch.size());
 
-      for (const auto &callee : consulted) readers[callee].insert(name);
+      // Avoid spinning up workers for small groups, notably long chains
+      // that have just one function per level.
+      if (batch.size() < 32 || workers == 1) {
+        for (size_t k = 0; k < batch.size(); ++k) results[k].effects.emplace(walk(batch[k]));
+      } else {
+        parallelFor(batch.size(), [&](size_t k) {
+          try {
+            results[k].effects.emplace(walk(batch[k]));
+          } catch (...) {
+            results[k].failure = std::current_exception();
+          }
+        }, workers ? workers : Workers);
+      }
 
-      for (auto *set : {&effects.reads, &effects.writes})
-        for (auto it = set->begin(); it != set->end();)
-          it = it->kind == Resource::Local ? set->erase(it) : std::next(it);
+      for (size_t k = 0; k < batch.size(); ++k) {
+        if (results[k].failure) std::rethrow_exception(results[k].failure);
+        const auto i = batch[k];
+        auto &effects = *results[k].effects;
+        auto &summary = table.at(program[i].name.text);
 
-      auto &summary = table[name];
+        if (summary.reads.size() == effects.reads.size() && summary.writes.size() == effects.writes.size() &&
+            summary.unknown == effects.unknown && summary.external == effects.external &&
+            summary.locks == effects.locks && summary.exclusive == effects.exclusive &&
+            summary.bareStatics.size() == effects.bareStatics.size() &&
+            summary.unatomicStatics.size() == effects.unatomicStatics.size())
+          continue;
 
-      if (summary.reads.size() == effects.reads.size() && summary.writes.size() == effects.writes.size() &&
-          summary.unknown == effects.unknown && summary.external == effects.external &&
-          summary.locks == effects.locks && summary.exclusive == effects.exclusive &&
-          summary.bareStatics.size() == effects.bareStatics.size() &&
-          summary.unatomicStatics.size() == effects.unatomicStatics.size())
-        continue;
+        static_cast<EffectSet &>(summary) = std::move(effects);
 
-      static_cast<EffectSet &>(summary) = std::move(effects);
-
-      if (const auto affected = readers.find(name); affected != readers.end())
-        for (const auto &reader : affected->second)
-          if (const auto position = rank[index.at(reader)]; position <= *current || !pending.count(position))
-            next.insert(position);
+        for (const auto caller : callers[i])
+          if (level[caller] <= depth || !pending.count(rank[caller])) next.insert(rank[caller]);
+      }
     }
 
     pending = std::move(next);
@@ -1789,33 +1867,26 @@ EffectTable summarizeEffects(const Program &program, const std::vector<FunctionA
   if (timingEnabled())
     std::fprintf(stderr, "duckc:   effects %zu walks of %zu functions in %zu passes\n", walks, index.size(), passes);
 
-  // Greatest fixpoint: one unsafe callee taints everything that reaches it.
-  for (bool changed = true; changed;) {
-    changed = false;
-
-    for (const auto &[name, i] : index) {
-      auto &summary = table[name];
-
-      if (!summary.threadSafe) continue;
-
-      // Calls are keyed by address: blame the first unsafe one in the source.
-      const Expr *first = nullptr;
-
-      for (const auto &[call, target] : analyses[i].callTargets) {
-        const auto callee = table.find(target);
-
-        if ((callee == table.end() || !callee->second.threadSafe) && (!first || before(call->token, first->token)))
-          first = call;
-      }
-
-      if (!first) continue;
-
-      const auto &target = analyses[i].callTargets.at(first);
+  // Propagate an unsafe callee only to its callers. Visit callees first so
+  // only back edges in recursive groups normally need a second visit.
+  auto check = order;
+  for (size_t next = 0; next < check.size(); ++next) {
+    const auto i = check[next];
+    auto &summary = table.at(program[i].name.text);
+    if (!summary.threadSafe) continue;
+    // Calls are keyed by address: blame the first unsafe one in the source.
+    const Expr *first = nullptr;
+    for (const auto &[call, target] : analyses[i].callTargets) {
       const auto callee = table.find(target);
-      summary.threadSafe = false;
-      summary.unsafe = cause(callee == table.end() ? UnsafeCause::OpaqueCall : UnsafeCause::UnsafeCall, first->token, &target);
-      changed = true;
+      if ((callee == table.end() || !callee->second.threadSafe) && (!first || before(call->token, first->token)))
+        first = call;
     }
+    if (!first) continue;
+    const auto &target = analyses[i].callTargets.at(first);
+    summary.threadSafe = false;
+    summary.unsafe = cause(table.count(target) ? UnsafeCause::UnsafeCall : UnsafeCause::OpaqueCall, first->token, &target);
+    for (const auto caller : callers[i])
+      if (next >= order.size() || rank[caller] < rank[i]) check.push_back(caller);
   }
 
   return table;
@@ -1830,8 +1901,8 @@ class ReleaseCheck {
   const FunctionAnalysis &a;
   const Symbols &symbols;
   bool library;
-  const std::set<std::string> &overridden;
-  const std::set<std::string> &releasing; // Functions already known to release.
+  const SchedulingIndex &index;
+  const std::vector<char> &releasing;
 
   // Storage of this type runs cleanup code, possibly a destructor, when it
   // is overwritten or dies.
@@ -1844,9 +1915,9 @@ class ReleaseCheck {
   }
 
 public:
-  ReleaseCheck(const FunctionAnalysis &a, const Symbols &symbols, bool library, const std::set<std::string> &overridden,
-               const std::set<std::string> &releasing)
-      : a(a), symbols(symbols), library(library), overridden(overridden), releasing(releasing) {}
+  ReleaseCheck(const FunctionAnalysis &a, const Symbols &symbols, bool library, const SchedulingIndex &index,
+               const std::vector<char> &releasing)
+      : a(a), symbols(symbols), library(library), index(index), releasing(releasing) {}
   // Whether this call runs only code that releases nothing.
   bool safeCall(const Expr &e) const {
     if (a.mathCalls.count(&e)) return true;
@@ -1854,14 +1925,17 @@ public:
 
     const auto target = a.callTargets.find(&e);
 
-    // Built-in and native calls have no body to check.
-    if (target == a.callTargets.end() || releasing.count(target->second)) return false;
+    // Imported and native calls have no visible body. Their callers must
+    // also keep pins in place, even through several layers of local calls.
+    if (target == a.callTargets.end()) return false;
+    const auto body = index.functions.find(target->second);
+    if (body == index.functions.end() || releasing[body->second]) return false;
 
     // An override has a body of its own, which nothing here has checked.
     const auto &key = target->second;
 
     return !(dispatched(key, true) &&
-             (library || overridden.count(methodKey(key.substr(0, key.rfind('.')), memberName(key)))));
+             (library || index.overridden.count(methodKey(key.substr(0, key.rfind('.')), memberName(key)))));
   }
   bool expression(const Expr &e) const {
     switch (e.kind) {
@@ -1918,6 +1992,9 @@ public:
       const auto local = a.localTypes.find(&s);
 
       if (local == a.localTypes.end() || cleansUp(local->second)) return true;
+      // Even a plain container may run an implicit constructor or a field
+      // initializer that calls arbitrary Duck code.
+      if (!s.expr && recordValue(local->second) && symbols.runtimeDefaults(local->second.record)) return true;
     }
 
     if (s.target) {
@@ -1949,35 +2026,34 @@ public:
 
 void markReleaseFreeCalls(const Program &program, std::vector<FunctionAnalysis> &analyses, const Symbols &symbols,
                           bool entry, const SchedulingIndex &index) {
-  // Greatest fixpoint: assume every function in the program releases
-  // nothing, then mark the ones that do until no more change. Recursion
-  // cannot release by itself, so a recursive group that does nothing else
-  // stays release-free. Functions outside the program (imports) never pass
-  // safeCall, because they are not in `known`.
-  std::set<std::string> known, releasing;
-
-  for (const auto &f : program) known.insert(f.name.text.str());
-
-  for (bool changed = true; changed;) {
-    changed = false;
-
-    for (size_t i = 0; i < program.size(); ++i) {
-      const auto &name = program[i].name.text.str();
-
-      if (releasing.count(name)) continue;
-
-      if (ReleaseCheck(analyses[i], symbols, !entry, index.overridden, releasing).function(program[i])) {
-        releasing.insert(name);
-        changed = true;
-      }
+  // Inspect each body once. A local release taints all callers, whereas a
+  // recursive group with no path to a release stays release-free.
+  std::vector<char> releasing(program.size());
+  std::vector<std::vector<size_t>> callers(program.size());
+  std::vector<size_t> pending;
+  for (size_t i = 0; i < program.size(); ++i) {
+    if (ReleaseCheck(analyses[i], symbols, !entry, index, releasing).function(program[i])) {
+      releasing[i] = 1;
+      pending.push_back(i);
+      continue;
     }
+    for (const auto &[call, target] : analyses[i].callTargets)
+      if (auto body = index.functions.find(target); body != index.functions.end())
+        callers[body->second].push_back(i);
   }
 
+  for (size_t next = 0; next < pending.size(); ++next)
+    for (const auto caller : callers[pending[next]])
+      if (!releasing[caller]) {
+        releasing[caller] = 1;
+        pending.push_back(caller);
+      }
+
   for (auto &analysis : analyses) {
-    const ReleaseCheck check(analysis, symbols, !entry, index.overridden, releasing);
+    const ReleaseCheck check(analysis, symbols, !entry, index, releasing);
 
     for (const auto &[call, target] : analysis.callTargets)
-      if (known.count(target) && check.safeCall(*call)) analysis.releaseFreeCalls.insert(call);
+      if (check.safeCall(*call)) analysis.releaseFreeCalls.insert(call);
   }
 }
 
@@ -2248,13 +2324,14 @@ void scheduleTasks(const Program &program, size_t index, const EffectTable &effe
                    std::vector<FunctionAnalysis> &analyses, bool entry, const SchedulingIndex *shared) {
   const auto &function = program[index];
 
-  if (!function.nativeSymbol.empty() || !Scheduler::anyCandidate(function, analyses[index], effects)) return;
+  if (!function.nativeSymbol.empty() || analyses[index].callTargets.empty()) return;
 
   std::optional<SchedulingIndex> own;
 
   if (!shared) shared = &own.emplace(indexScheduling(program, symbols));
 
-  CostModel cost(program, analyses, symbols, shared->functions);
+  CostModel cost(program, analyses, symbols, shared->functions, index);
+  if (!Scheduler::anyCandidate(function, analyses[index], effects, cost)) return;
   Scheduler(function, effects, analyses[index], cost, symbols, !entry, shared->overridden).run();
 }
 } // namespace duck

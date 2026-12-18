@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <functional>
 #include <mutex>
@@ -30,7 +31,7 @@ const char *const memberLayout = "{ ptr, ptr, ptr, ptr, ptr, i32, i32, ptr, ptr,
 const char *const tagLayout = "{ ptr, i32 }";
 enum MemberField { MemberName, MemberNameBytes, MemberSignature, MemberDeclaring, MemberDeclaringBytes,
                    MemberFlags, MemberTagCount, MemberTags, MemberFunction, MemberOffset, MemberTable };
-std::string irType(Type t) {
+std::string irType(const Type &t) {
   if (funcValue(t)) return "ptr";
   if (fixedArray(t)) return "[" + std::to_string(t.extent) + " x " + irType(*t.element) + "]";
   if (collectionValue(t) || dynamicArray(t) || fileValue(t) || taskValue(t) || channelValue(t)) return "ptr";
@@ -178,6 +179,7 @@ std::string managedZero(const Type &type) {
 // True when any field, nested container, or parent of the record has a
 // default. A managed field always has one.
 bool hasDefaults(const Symbols &symbols, const std::string &record) {
+  if (const auto it = symbols.layouts.find(record); it != symbols.layouts.end()) return it->second.defaults;
   for (const auto &field : symbols.records.at(record).fields)
     if (field.initializer || managedValue(field.type) ||
         (recordValue(field.type) && hasDefaults(symbols, field.type.record)))
@@ -217,17 +219,12 @@ std::string tableSymbol(const DispatchTable &table) {
 
   return symbol + "\"";
 }
-// The layout of record's dispatch table, which has `names` method slots.
+// Arrays keep both the table type and every GEP constant in size even for
+// containers with hundreds of methods. The header and slot order are ABI.
+constexpr const char *methodSlot = "{ ptr, i64, ptr }";
 std::string tableType(const Symbols &symbols, const std::string &record, size_t names) {
-  std::string type = "{ i64, i64, ptr";
-
-  for (size_t i = 0; i < symbols.records.at(record).parents.size(); ++i) type += ", ptr";
-  for (size_t i = 0; i < names; ++i) type += ", ptr, i64, ptr";
-
-  return type + " }";
-}
-std::string tableType(const Symbols &symbols, const std::string &record) {
-  return tableType(symbols, record, symbols.dispatchNames(record).size());
+  return "{ i64, i64, ptr, [" + std::to_string(symbols.records.at(record).parents.size()) + " x ptr], [" +
+         std::to_string(names) + " x " + methodSlot + "] }";
 }
 // The byte offset of the parent state at path within record, as a constant.
 std::string pathOffset(const std::string &record, const std::vector<size_t> &path) {
@@ -285,7 +282,13 @@ class Generator {
   const LoweringContext &shared;
   const std::vector<std::string> &dispatchNames(const std::string &record) { return shared.dispatchNames(record); }
   const std::string &tableLayout(const std::string &record) { return shared.tableLayout(record); }
-  std::vector<std::map<std::string, Binding>> scopes;
+  struct Scope {
+    std::map<std::string, Binding> bindings;
+    // Both the scope and the map entries have stable addresses. Record
+    // cleanup order once, omitting plain locals that need no instructions.
+    std::vector<const Binding *> cleanup;
+  };
+  std::deque<Scope> scopes;
   std::ostringstream globals, code, allocations;
   // Receiver field addresses, made on first use and placed after the entry
   // block's allocas, where they dominate every use: the receiver is a
@@ -320,6 +323,7 @@ class Generator {
   bool usesTextRuntime = false, usesHeapRuntime = false, usesTaskRuntime = false, usesLockRuntime = false;
   bool usesCalendarRuntime = false, usesWideRuntime = false;
   bool usesBigRuntime = false, usesDecimalRuntime = false, usesCollectionRuntime = false;
+  bool usesPairRuntime = false;
   bool usesFuncRuntime = false, usesMetaRuntime = false, usesMarkupRuntime = false, usesScopeRuntime = false;
   bool usesFileRuntime = false;
   std::map<std::string, std::string> mathImports;
@@ -451,8 +455,8 @@ class Generator {
   std::string childTable(std::string vt, std::string record, const std::vector<size_t> &path) {
     for (auto index : path) {
       auto slot = fresh(), child = fresh();
-      emit(slot + " = getelementptr " + tableLayout(record) + ", ptr " + vt + ", i32 0, i32 " +
-           std::to_string(3 + index));
+      emit(slot + " = getelementptr " + tableLayout(record) + ", ptr " + vt + ", i32 0, i32 3, i32 " +
+           std::to_string(index));
       emit(child + " = load ptr, ptr " + slot);
       vt = child;
       record = functions.records.at(record).fields[index].type.record;
@@ -502,7 +506,7 @@ class Generator {
       Token self = at;
       self.text = Tok::This;
       r.root = variable(self);
-      r.rooted = true;
+      r.rooted = !r.root.table.empty();
       r.address = r.root.value;
       return r;
     }
@@ -532,25 +536,36 @@ class Generator {
   std::string receiverArguments(const Receiver &r, const std::string &target,
                                 const std::pair<std::string, std::vector<size_t>> *inherited,
                                 std::string &callee) {
-    if (r.rooted && r.view.empty() && dispatched(target, true)) {
+    // A constructor/destructor supplies its own constant table. In an
+    // executable a local leaf type is exact even through a reference. Keep
+    // passing the table: a parent method can still call back into this type.
+    if (r.rooted && r.view.empty() && dispatched(target, true) &&
+        r.root.table.front() != '@' && !shared.exactReceiver(r.root.type.record)) {
       const auto &record = r.root.type.record;
       const auto &type = tableLayout(record);
       const auto &names = dispatchNames(record);
-      const auto first = 3 + functions.records.at(record).parents.size() +
-                         3 * (std::find(names.begin(), names.end(), memberName(target)) - names.begin());
+      const auto method = memberName(target);
+      const auto found = std::lower_bound(names.begin(), names.end(), method);
+      if (found == names.end() || *found != method) throw std::logic_error("missing dispatch slot for " + target);
+
+      const auto own = fresh(), slot = fresh();
+      emit(own + " = load i64, ptr " + r.root.table);
+      emit(slot + " = getelementptr " + type + ", ptr " + r.root.table + ", i32 0, i32 4, i32 " +
+           std::to_string(found - names.begin()));
       auto field = [&](size_t index, const std::string &ir) {
-        auto slot = fresh(), value = fresh();
-        emit(slot + " = getelementptr " + type + ", ptr " + r.root.table + ", i32 0, i32 " +
-             std::to_string(index));
-        emit(value + " = load " + ir + ", ptr " + slot);
+        auto at = slot;
+        if (index) {
+          at = fresh();
+          emit(at + " = getelementptr " + methodSlot + ", ptr " + slot + ", i32 0, i32 " + std::to_string(index));
+        }
+        auto value = fresh();
+        emit(value + " = load " + ir + ", ptr " + at);
         return value;
       };
-      const auto own = field(0, "i64"), function = field(first, "ptr"), offset = field(first + 1, "i64"),
-                 table = field(first + 2, "ptr");
-      auto back = fresh(), base = fresh(), self = fresh();
-      emit(back + " = sub i64 0, " + own);
-      emit(base + " = getelementptr i8, ptr " + r.root.value + ", i64 " + back);
-      emit(self + " = getelementptr i8, ptr " + base + ", i64 " + offset);
+      const auto function = field(0, "ptr"), offset = field(1, "i64"), table = field(2, "ptr");
+      auto delta = fresh(), self = fresh();
+      emit(delta + " = sub i64 " + offset + ", " + own);
+      emit(self + " = getelementptr i8, ptr " + r.root.value + ", i64 " + delta);
       callee = function;
       return "ptr " + self + ", ptr " + table;
     }
@@ -707,7 +722,7 @@ class Generator {
   std::map<const Expr *, std::string> guardedSlots;
   std::string fresh() { return "%v" + std::to_string(next++); }
   std::string label() { return "b" + std::to_string(next++); }
-  // A record copied through a value, `%v = load %struct.T, ptr %a` directly
+  // An aggregate copied through a value, `%v = load %struct.T, ptr %a` directly
   // followed by `store %struct.T %v, ptr %b`, is emitted as one llvm.memmove
   // when %v has no other use. LLVM expands an aggregate load or store into
   // every scalar the record holds, and a large container built into many
@@ -742,7 +757,7 @@ class Generator {
     holding = false;
   }
   void emit(const std::string &s) {
-    static constexpr std::string_view loadMark = " = load %struct.", storeMark = "store %struct.";
+    static constexpr std::string_view loadMark = " = load ";
 
     if (holding) {
       // `store %struct.T %v, ptr %b`, with nothing after %b.
@@ -753,7 +768,7 @@ class Generator {
         return true;
       };
 
-      if (rest.substr(0, storeMark.size()) == storeMark && take("store ") && take(heldLoad.type()) && take(" ") &&
+      if (take("store ") && take(heldLoad.type()) && take(" ") &&
           take(heldLoad.value()) && take(", ptr ") && rest.find_first_of(",\n") == std::string_view::npos) {
         std::string line = "  call void @llvm.memmove.p0.p0.i64(ptr ";
         line += rest;
@@ -798,7 +813,11 @@ class Generator {
     // first word: a line naming any other value never passes the use check.
     if (const auto space = s.find(' ');
         space != std::string::npos && s.compare(space, loadMark.size(), loadMark) == 0 && s.find('\n') == std::string::npos) {
-      const auto typeStart = space + loadMark.size() - 8; // "%struct.T, ptr %a"
+      const auto typeStart = space + loadMark.size();
+      if (s[typeStart] != '[' && s.compare(typeStart, 8, "%struct.") != 0) {
+        code << "  " << s << '\n';
+        return;
+      }
       const auto comma = s.find(", ptr ", typeStart);
 
       if (comma != std::string::npos && s.find(',', comma + 1) == std::string::npos) {
@@ -865,21 +884,36 @@ class Generator {
       i = end - 1;
     }
 
-    for (auto copy = copiedRecords.rbegin(); copy != copiedRecords.rend(); ++copy) {
-      const auto number = numberOf(copy->value);
-
-      if (number >= 0 ? usedNumber[size_t(number)] != 0 : used.count(copy->value) != 0)
-        text.replace(size_t(copy->at), copy->length, "  " + copy->load + "\n  " + copy->store + "\n");
+    // Restore in one forward pass. Replacing in place shifts a potentially
+    // huge suffix once per restored copy.
+    std::string restored;
+    size_t start = 0;
+    for (const auto &copy : copiedRecords) {
+      const auto number = numberOf(copy.value);
+      if (number >= 0 ? !usedNumber[size_t(number)] : !used.count(copy.value)) continue;
+      if (!start) restored.reserve(text.size());
+      restored.append(text, start, size_t(copy.at) - start);
+      restored += "  " + copy.load + "\n  " + copy.store + "\n";
+      start = size_t(copy.at) + copy.length;
     }
 
-    return text;
+    if (!start) return text;
+    restored.append(text, start, std::string::npos);
+    return restored;
   }
+  std::string trapBlock;
   void require(const std::string &valid) {
-    auto success = label(), failure = label();
-    emit("br i1 " + valid + ", label %" + success + ", label %" + failure);
-    startBlock(failure);
-    emit("call void @llvm.trap()");
-    emit("unreachable");
+    // Checks do not carry a payload: all failures in this function share
+    // a single cold block, including checks in loops and conditionals.
+    const auto success = label();
+    const bool first = trapBlock.empty();
+    if (first) trapBlock = label();
+    emit("br i1 " + valid + ", label %" + success + ", label %" + trapBlock);
+    if (first) {
+      startBlock(trapBlock);
+      emit("call void @llvm.trap()");
+      emit("unreachable");
+    }
     startBlock(success);
   }
   static std::string textWidth(Type type) { return type == Type::String ? "2" : "1"; }
@@ -1026,6 +1060,10 @@ class Generator {
     return 1;
   }
   bool largeAggregate(const Type &type) {
+    if (!functions.layouts.empty() && (recordValue(type) || fixedArray(type))) {
+      const auto layout = functions.storage(type, Token{});
+      return layout.bytes >= StackLocalLimit || layout.scalars >= StackLocalScalars;
+    }
     return (recordValue(type) || fixedArray(type)) &&
            (inlinePayload(type) >= StackLocalLimit || inlineScalars(type) >= StackLocalScalars);
   }
@@ -1137,6 +1175,7 @@ class Generator {
 
       helpers[name] = "";
       usesCollectionRuntime = true;
+      if (type.base == Type::Pair) usesPairRuntime = true;
       std::string body = "define internal void " + name + "(ptr %slot) {\nentry:\n";
 
       if (collectionValue(type)) {
@@ -1211,46 +1250,15 @@ class Generator {
     emit("call void @duck.array$fill(ptr " + address + ", i64 " + std::to_string(count) + ", i64 " +
          sizeOf(element) + ", ptr " + source + ")");
   }
-  // Adds key : value to the pair whose handle is at holder. A new key is
-  // appended with its value; an existing key keeps its place and gets the
-  // new value, and the duplicate key is released.
-  // Adds key : value, or replaces the value of a present key; gives the entry.
+  // Pair insertion and replacement share one out-of-line path. Keep the
+  // typed store here so the value needs no temporary stack slot.
   std::string pairPut(const std::string &holder, const Type &type, const Value &key, const Value &value) {
     usesCollectionRuntime = true;
     const auto probe = keySlot(key);
-    auto c = fresh(), found = fresh(), missing = fresh();
-    emit(c + " = load ptr, ptr " + holder);
-    emit(found + " = call ptr @duck.pair$find(ptr " + c + ", ptr " + probe + ", ptr " + keyEquality(*type.key) + ")");
-    emit(missing + " = icmp eq ptr " + found + ", null");
-    auto add = label(), replace = label(), join = label();
-    emit("br i1 " + missing + ", label %" + add + ", label %" + replace);
-    startBlock(add);
-    auto added = fresh();
-    emit(added + " = call ptr @duck.pair$append(ptr " + holder + ", i64 " + sizeOf(*type.key) + ", i64 " +
-         sizeOf(*type.element) + ")");
-    emit("call void @duck.mem$copy(ptr " + added + ", ptr " + probe + ", i64 " + sizeOf(*type.key) + ")");
-    const auto addEnd = currentBlock;
-    emit("br label %" + join);
-    startBlock(replace);
-    release(key);
-
-    if (managedValue(*type.element) || trackedAlias(*type.element)) {
-      auto previous = fresh(), old = fresh();
-      emit(previous + " = call ptr @duck.pair$value(ptr " + c + ", ptr " + found + ")");
-      emit(old + " = load ptr, ptr " + previous);
-
-      if (trackedAlias(*type.element)) {
-        usesHeapRuntime = true;
-        emit("call void @duck.heap$release(ptr " + old + ")");
-      } else
-        release({*type.element, old});
-    }
-
-    const auto replaceEnd = currentBlock;
-    emit("br label %" + join);
-    startBlock(join);
     auto entry = fresh(), current = fresh(), slot = fresh();
-    emit(entry + " = phi ptr [" + added + ", %" + addEnd + "], [" + found + ", %" + replaceEnd + "]");
+    emit(entry + " = call ptr @duck.pair$put(ptr " + holder + ", ptr " + probe + ", i64 " + sizeOf(*type.key) +
+         ", i64 " + sizeOf(*type.element) + ", ptr " + keyEquality(*type.key) + ", ptr " + slotRelease(*type.key) +
+         ", ptr " + slotRelease(*type.element) + ")");
     emit(current + " = load ptr, ptr " + holder);
     emit(slot + " = call ptr @duck.pair$value(ptr " + current + ", ptr " + entry + ")");
     emit("store " + irType(value.type) + " " + value.value + ", ptr " + slot);
@@ -1323,11 +1331,16 @@ class Generator {
                        : operand->kind == ExprKind::Move ? takeMoved(location(*operand->args[0]).value, element)
                                                          : expression(*operand);
     const auto holder = location(target).value;
-    auto c = fresh(), index = fresh(), slot = fresh();
-    emit(c + " = load ptr, ptr " + holder);
-    emit(index + " = call i64 @duck.seq$length(ptr " + c + ")");
+    std::string index;
+    if (result) {
+      const auto c = fresh();
+      index = fresh();
+      emit(c + " = load ptr, ptr " + holder);
+      emit(index + " = call i64 @duck.seq$length(ptr " + c + ")");
+    }
+    const auto slot = fresh();
     emit(slot + " = call ptr @duck.seq$push(ptr " + holder + ", i64 " + sizeOf(element) + ")");
-    emit("store " + irType(value.type) + " " + value.value + ", ptr " + slot);
+    initializeStorage(value.type, value.value, slot);
     return {Type::Long, index};
   }
   // Moves the value at address out, leaving its default there. Nothing is
@@ -1336,7 +1349,7 @@ class Generator {
     auto v = fresh();
     emit(v + " = load " + irType(type) + ", ptr " + address);
     const auto empty = irType(type) == "ptr" ? std::string("null") : defaultValue(type);
-    emit("store " + irType(type) + " " + empty + ", ptr " + address);
+    initializeStorage(type, empty, address);
     return {type, v};
   }
   // `xs[i] :: x` and `xs[i] :: Run()`: the element's old value is destroyed
@@ -1453,6 +1466,7 @@ class Generator {
   Value mutate(const Expr &target, const TokenText &op, const Expr *operand, bool result) {
     usesCollectionRuntime = true;
     const auto type = analysis.expressionTypes.at(&target);
+    if (type.base == Type::Pair) usesPairRuntime = true;
 
     if (op == Tok::PlusAssign || op == Tok::PlusPlus) return mutateAppend(target, op, operand, result, type);
 
@@ -1466,13 +1480,99 @@ class Generator {
     // -= [i] or -= [key]: the element must exist.
     return mutateRemoveAt(operand, result, type, holder);
   }
+  bool storeArrayLiteral(const Type &type, const Expr *e) {
+    return e && e->kind == ExprKind::Initializer && fixedArray(type) &&
+           (type.extent >= 32 || largeAggregate(type));
+  }
+  std::vector<Value> arrayElements(const Expr &e) {
+    std::vector<Value> elements;
+    elements.reserve(e.args.size());
+    for (const auto &arg : e.args) elements.push_back(expression(*arg));
+    return elements;
+  }
+  // Avoid materializing a large LLVM array value. One private constant
+  // carries the literal data, followed by stores of the computed elements.
+  // All expressions have already run in order, before releasing/replacing
+  // the old array: a later element may read an earlier destination slot.
+  void storeArray(const Type &type, const std::string &address, const std::vector<Value> &elements) {
+    const auto constant = [](const Value &v) { return v.value.find('%') == std::string::npos; };
+    const auto array = irType(type), element = irType(*type.element);
+    if (std::any_of(elements.begin(), elements.end(), constant)) {
+      const auto data = "@duck$array." + symbolPrefix + "." + std::to_string(strings++);
+      globals << data << " = private unnamed_addr constant " << array << " [";
+      for (size_t i = 0; i < elements.size(); ++i) {
+        const auto &v = elements[i];
+        globals << (i ? ", " : "") << element << " " << (constant(v) ? v.value : "zeroinitializer");
+      }
+      globals << "]\n";
+      emit("call void @llvm.memmove.p0.p0.i64(ptr " + address + ", ptr " + data + ", i64 " + sizeOf(type) + ", i1 false)");
+    }
+
+    for (size_t i = 0; i < elements.size(); ++i) {
+      if (constant(elements[i])) continue;
+      const auto slot = fresh();
+      emit(slot + " = getelementptr " + array + ", ptr " + address + ", i64 0, i64 " + std::to_string(i));
+      initializeStorage(*type.element, elements[i].value, slot);
+    }
+  }
+  // Literal-only collections need no straight-line push per element. A
+  // sequence copies its data once, and a pair inserts from two constant
+  // arrays in order so repeated keys retain their original positions.
+  std::optional<Value> constantCollection(const Expr &e, const Type &type) {
+    if (e.args.size() < 8) return std::nullopt;
+
+    const bool pair = type.base == Type::Pair;
+    if (pair && *type.key == Type::Bool) return std::nullopt; // keySlot normalizes i1 to a byte.
+    auto constant = [&](const Expr &arg, const Type &scalar) {
+      if (analysis.expressionTypes.at(&arg) != scalar || analysis.conversions.count(&arg)) return false;
+      if (integral(scalar)) {
+        const auto width = integerWidth(scalar);
+        return (width == 8 || width == 16 || width == 32 || width == 64) &&
+               analysis.integerConstants.count(&arg) != 0;
+      }
+      return (arg.kind == ExprKind::Real && floating(scalar)) || arg.kind == ExprKind::Char ||
+             arg.kind == ExprKind::Bool || (arg.kind == ExprKind::Text && managedText(scalar));
+    };
+    for (const auto &entry : e.args) {
+      if (pair) {
+        if (entry->kind != ExprKind::Entry || !constant(*entry->args[0], *type.key) ||
+            !constant(*entry->args[1], *type.element)) return std::nullopt;
+      } else if (!constant(*entry, *type.element)) return std::nullopt;
+    }
+
+    auto data = [&](const Type &scalar, size_t part) {
+      const auto symbol = "@duck$literal." + symbolPrefix + "." + std::to_string(strings++);
+      const auto ir = irType(scalar);
+      std::string items;
+      for (const auto &entry : e.args) {
+        const auto &arg = pair ? *entry->args[part] : *entry;
+        if (!items.empty()) items += ", ";
+        items += ir + " " + expression(arg).value;
+      }
+      globals << symbol << " = private unnamed_addr constant [" << e.args.size() << " x " << ir << "] [" << items << "]\n";
+      return symbol;
+    };
+
+    const auto count = std::to_string(e.args.size()), result = fresh();
+    if (pair) {
+      usesPairRuntime = true;
+      const auto keys = data(*type.key, 0), values = data(*type.element, 1);
+      emit(result + " = call ptr @duck.pair$literal(ptr " + keys + ", ptr " + values + ", i64 " + count +
+           ", i64 " + sizeOf(*type.key) + ", i64 " + sizeOf(*type.element) + ", ptr " + keyEquality(*type.key) +
+           ", ptr " + slotRelease(*type.key) + ", ptr " + slotRelease(*type.element) + ")");
+    } else {
+      size_t capacity = 8;
+      while (capacity < e.args.size()) capacity *= 2;
+      emit(result + " = call ptr @duck.seq$literal(ptr " + data(*type.element, 0) + ", i64 " + count +
+           ", i64 " + std::to_string(capacity) + ", i64 " + sizeOf(*type.element) + ")");
+    }
+    return Value{type, result};
+  }
   // A sequence or pair literal: a fixed array is built as an aggregate, and
   // the others in a fresh handle, adding the entries in order.
   Value literal(const Expr &e, const Type &type) {
     if (fixedArray(type)) {
-      std::vector<Value> elements;
-      elements.reserve(e.args.size());
-      for (const auto &arg : e.args) elements.push_back(expression(*arg));
+      const auto elements = arrayElements(e);
 
       // Constant elements go into one constant aggregate and only the others
       // are inserted. A chain of one insertvalue per element copies the whole
@@ -1509,6 +1609,7 @@ class Generator {
     }
 
     usesCollectionRuntime = true;
+    if (auto packed = constantCollection(e, type)) return std::move(*packed);
     auto holder = fresh();
     allocations << "  " << holder << " = alloca ptr\n";
     emit("store ptr null, ptr " + holder);
@@ -1540,6 +1641,7 @@ class Generator {
     return {type, result};
   }
   void freeCollection(const std::string &value, const Type &type) {
+    if (type.base == Type::Pair) usesPairRuntime = true;
     usesCollectionRuntime = true;
 
     if (type.base == Type::Pair)
@@ -1547,12 +1649,24 @@ class Generator {
            slotRelease(*type.element) + ")");
     else emit("call void @duck.seq$free(ptr " + value + ", ptr " + slotRelease(*type.element) + ")");
   }
-  // A zero-filled copy of a key, so its padding compares equal bytewise.
+  // Hash all bytes of the key, including any padding. A whole aggregate
+  // store can leave padding undefined, so write datetime field by field.
   std::string keySlot(const Value &key) {
+    usesPairRuntime = true;
     auto slot = fresh();
     allocations << "  " << slot << " = alloca " << irType(key.type) << '\n';
-    emit("call void @duck.mem$zero(ptr " + slot + ", i64 " + sizeOf(key.type) + ")");
-    emit("store " + irType(key.type) + " " + key.value + ", ptr " + slot);
+    if (key.type == Type::DateTime || customInteger(key.type))
+      emit("call void @llvm.memset.p0.i64(ptr " + slot + ", i8 0, i64 " + sizeOf(key.type) + ", i1 false)");
+    if (key.type == Type::DateTime) {
+      const auto days = part(key, 0), nanos = part(key, 1), timeSlot = fresh();
+      emit("store i32 " + days + ", ptr " + slot);
+      emit(timeSlot + " = getelementptr { i32, i64 }, ptr " + slot + ", i32 0, i32 1");
+      emit("store i64 " + nanos + ", ptr " + timeSlot);
+    } else if (key.type == Type::Bool) {
+      const auto byte = fresh();
+      emit(byte + " = zext i1 " + key.value + " to i8");
+      emit("store i8 " + byte + ", ptr " + slot);
+    } else emit("store " + irType(key.type) + " " + key.value + ", ptr " + slot);
     return slot;
   }
   // Reads a collection slot as a value of its own.
@@ -1746,8 +1860,8 @@ class Generator {
   // Builds a record in fresh storage: its constant defaults, then its runtime
   // defaults and fully built nested containers in layout order, then its
   // construction parts: parents' first, then its own partial and regular.
-  std::string constructRecord(const Type &type, const std::vector<PartCall> &calls, const Expr *call,
-                              const std::set<std::vector<size_t>> &skip = {}, std::string base = "") {
+  void constructInto(const Type &type, const std::string &slot, const std::vector<PartCall> &calls,
+                     const Expr *call, const std::set<std::vector<size_t>> &skip, std::string base = "") {
     if (base.empty()) {
       base = "zeroinitializer";
 
@@ -1757,15 +1871,56 @@ class Generator {
       }
     }
 
+    initializeStorage(type, base, slot);
+    runDefaults(type.record, slot, skip, {}, calls, call, {});
+    runOwnParts(type, slot, calls, call, {});
+  }
+  std::string constructRecord(const Type &type, const std::vector<PartCall> &calls, const Expr *call,
+                              const std::set<std::vector<size_t>> &skip = {}, std::string base = "") {
     auto slot = fresh();
     allocations << "  " << slot << " = alloca " << irType(type) << '\n';
     constructionSlots.insert(slot);
-    emit("store " + irType(type) + " " + base + ", ptr " + slot);
-    runDefaults(type.record, slot, skip, {}, calls, call, {});
-    runOwnParts(type, slot, calls, call, {});
+    constructInto(type, slot, calls, call, skip, std::move(base));
     auto value = fresh();
     emit(value + " = load " + irType(type) + ", ptr " + slot);
     return value;
+  }
+  // A large local or owner already has fresh, private storage. Construct
+  // there so even an explicit constructor needs no aggregate-sized alloca.
+  bool buildRecordInPlace(const Type &type, const Expr *e) {
+    return recordValue(type) && (!e || analysis.constructions.count(e) || e->kind == ExprKind::Initializer) &&
+           largeAggregate(type);
+  }
+  // The slot has its constant base before any initializer expression can
+  // unwind. Until bind() registers the finished object, its storage still
+  // belongs to the initializer. A captured slot lives inside a larger box.
+  struct PendingRecord {
+    const Type &type;
+    const std::string &slot, &allocation;
+  };
+  std::vector<PendingRecord> pendingRecords;
+  void buildRecord(const Type &type, const std::string &slot, const Expr *e, const std::string &allocation) {
+    pendingRecords.push_back({type, slot, allocation});
+    initializeRecord(type, slot, e);
+    pendingRecords.pop_back();
+  }
+  void initializeRecord(const Type &type, const std::string &slot, const Expr *e) {
+    if (e && e->kind != ExprKind::Initializer)
+      return constructInto(type, slot, analysis.constructions.at(e), e, {});
+
+    std::set<std::vector<size_t>> named;
+    if (e)
+      for (const auto &field : e->args) named.insert(analysis.fieldIndices.at(field.get()));
+
+    constructInto(type, slot, automaticParts(type.record), nullptr, named);
+    if (!e) return;
+    for (const auto &field : e->args) {
+      const auto v = expression(*field->args.front());
+      const auto at = fresh();
+      emit(at + " = getelementptr " + irType(type) + ", ptr " + slot + ", i32 0" +
+           indexList(analysis.fieldIndices.at(field.get())));
+      initializeStorage(v.type, v.value, at);
+    }
   }
   static std::string ownerFlag(Type type) { return type.role == Type::Owner ? "true" : "false"; }
   // Whether this owner-role value can turn out to be borrowed at run time.
@@ -2045,18 +2200,9 @@ class Generator {
   void cleanupScopes(size_t first, const std::string &moved = "") {
     // Locals die in reverse declaration order, innermost scope first.
     for (size_t i = scopes.size(); i > first; --i) {
-      std::vector<const Binding *> owned;
-
-      for (const auto &[name, binding] : scopes[i - 1]) {
-        (void)name;
-
-        if (binding.owned) owned.push_back(&binding);
-      }
-
-      std::sort(owned.begin(), owned.end(),
-                [](const Binding *a, const Binding *b) { return a->order > b->order; });
-
-      for (const auto *binding : owned) {
+      const auto &owned = scopes[i - 1].cleanup;
+      for (auto it = owned.rbegin(); it != owned.rend(); ++it) {
+        const auto *binding = *it;
         releaseBinding(*binding, binding->value != moved);
         if (binding->heapLocal) emit("call void @free(ptr " + binding->value + ")");
       }
@@ -2072,48 +2218,25 @@ class Generator {
   // clang -O2 running for many minutes. Sharing is sound: a block reads only
   // its local's storage, made at the declaration, and every exit with that
   // local live comes after its declaration in its scope.
-  std::map<std::string, std::string> sharedExits;
+  // Each declaration has a unique number. The live declarations preceding
+  // it are fixed by lexical nesting, so for a given exit and scope depth it
+  // identifies the entire suffix. Never build a string for every suffix.
+  std::map<std::pair<std::string, size_t>, std::map<size_t, std::string>> sharedExits;
   void exitThroughCleanup(size_t first, const std::string &tail) {
-    std::vector<const Binding *> owned; // In release order, as cleanupScopes runs them.
-
+    auto &blocks = sharedExits[{tail, first}];
     for (size_t i = scopes.size(); i > first; --i) {
-      const size_t start = owned.size();
-
-      for (const auto &[name, binding] : scopes[i - 1]) {
-        (void)name;
-
-        if (binding.owned) owned.push_back(&binding);
+      const auto &owned = scopes[i - 1].cleanup;
+      for (auto it = owned.rbegin(); it != owned.rend(); ++it) {
+        const auto &binding = **it;
+        auto [block, added] = blocks.try_emplace(binding.order);
+        if (added) block->second = label();
+        emit("br label %" + block->second);
+        if (!added) return;
+        startBlock(block->second);
+        releaseBinding(binding);
+        if (binding.heapLocal) emit("call void @free(ptr " + binding.value + ")");
       }
-
-      std::sort(owned.begin() + std::ptrdiff_t(start), owned.end(),
-                [](const Binding *a, const Binding *b) { return a->order > b->order; });
     }
-
-    // keys[k] names the chain that releases owned[k..] and then runs tail.
-    std::vector<std::string> keys(owned.size() + 1);
-    keys.back() = tail;
-
-    for (size_t k = owned.size(); k-- > 0;)
-      keys[k] = keys[k + 1] + "|" + std::to_string(owned[k]->order) + ":" + owned[k]->value +
-                (owned[k]->heapLocal ? "*" : "");
-
-    for (size_t k = 0; k <= owned.size(); ++k) {
-      if (const auto shared = sharedExits.find(keys[k]); shared != sharedExits.end()) {
-        emit("br label %" + shared->second);
-        return;
-      }
-
-      const auto block = label();
-      sharedExits[keys[k]] = block;
-      emit("br label %" + block);
-      startBlock(block);
-
-      if (k == owned.size()) break;
-
-      releaseBinding(*owned[k], !owned[k]->value.empty()); // As cleanupScopes with nothing moved.
-      if (owned[k]->heapLocal) emit("call void @free(ptr " + owned[k]->value + ")");
-    }
-
     emit(tail);
   }
   // Loads the underlying value of an enum member index. A constant index
@@ -2585,7 +2708,7 @@ class Generator {
   // receiver field may not have its address yet. findBinding gives one that does.
   const Binding &declaredBinding(const Token &t) const {
     for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
-      if (const auto found = it->find(t.text); found != it->end()) return found->second;
+      if (const auto found = it->bindings.find(t.text); found != it->bindings.end()) return found->second;
 
     throw std::logic_error(
         "lowering requires a successfully analyzed function");
@@ -2649,6 +2772,12 @@ class Generator {
     startBlock(landing);
 
     for (const auto &use : activeUses) emit("call void @duck.heap$unpin(ptr " + use + ")");
+    for (auto it = pendingRecords.rbegin(); it != pendingRecords.rend(); ++it) {
+      // Drop references already installed, without calling a destructor
+      // on an object whose constructor has not run.
+      releaseBinding({it->type, it->slot}, false);
+      emit("call void @free(ptr " + it->allocation + ")");
+    }
 
     for (size_t i = loops.size(); i-- > 0;) {
       if (loops[i].scope.empty()) continue;
@@ -2843,6 +2972,7 @@ class Generator {
   void forEach(const Stmt &s) {
     usesCollectionRuntime = true;
     const auto type = analysis.expressionTypes.at(s.expr.get());
+    if (type.base == Type::Pair) usesPairRuntime = true;
     const Iteration iteration{s.expr.get(), type, s.reverse, fresh(), fresh()};
     allocations << "  " << iteration.current << " = alloca i64\n";
     allocations << "  " << iteration.next << " = alloca i64\n";
@@ -2892,20 +3022,31 @@ class Generator {
   size_t declarations = 0;
   void bind(const Token &t, Binding binding) {
     binding.order = declarations++;
-    scopes.back()[t.text] = binding;
+    auto &scope = scopes.back();
+    const auto [it, added] = scope.bindings.insert_or_assign(t.text, std::move(binding));
+    const auto &bound = it->second;
+    if (!added)
+      scope.cleanup.erase(std::remove(scope.cleanup.begin(), scope.cleanup.end(), &bound), scope.cleanup.end());
+    if (bound.owned && (bound.heapLocal || !bound.box.empty() || bound.pin || bound.scopeLoop || bound.orderedLock ||
+                        (!bound.scopedBorrow && (bound.type.role != Type::Raw || functions.needsCleanup(bound.type)))))
+      scope.cleanup.push_back(&bound);
   }
-  void declare(const Token &t, Value value, bool constant = false, bool scopedBorrow = false) {
+  void declare(const Token &t, Value value, bool constant = false, bool scopedBorrow = false,
+               const Expr *inPlace = nullptr) {
     auto address = fresh();
-    std::string boxSlot;
+    std::string boxSlot, box;
     bool heapLocal = false;
-    if (recordValue(value.type) && value.value.empty()) value.value = defaultValue(value.type);
+    const bool record = recordValue(value.type) && value.value.empty() && largeAggregate(value.type);
+    const bool literal = inPlace && fixedArray(value.type);
+    const auto elements = literal ? arrayElements(*inPlace) : std::vector<Value>{};
+    if (!record && recordValue(value.type) && value.value.empty()) value.value = defaultValue(value.type);
 
     if (analysis.captured.count(captureKey(t))) {
       // Lambdas share this local, so it lives in a box that outlives the scope.
       usesFuncRuntime = true;
       boxSlot = fresh();
       allocations << "  " << boxSlot << " = alloca ptr\n";
-      auto box = fresh();
+      box = fresh();
       emit(box + " = call ptr @duck.box$new(i64 " + sizeOf(value.type) + ", ptr " + elementCleanup(value.type) + ")");
       emit("store ptr " + box + ", ptr " + boxSlot);
       emit(address + " = getelementptr i8, ptr " + box + ", i64 32");
@@ -2921,13 +3062,12 @@ class Generator {
         value.value.empty())
       value.value = "null";
 
-    const bool defaults = fixedArray(value.type) && value.value.empty();
-
-    if (defaults) value.value = "zeroinitializer";
-
-    if (!value.value.empty()) initializeStorage(value.type, value.value, address);
-
-    if (defaults) fillDefaults(address, value.type);
+    if (record) buildRecord(value.type, address, inPlace, box.empty() ? address : box);
+    else if (literal) storeArray(value.type, address, elements);
+    else if (fixedArray(value.type) && value.value.empty()) {
+      initializeStorage(value.type, "zeroinitializer", address);
+      fillDefaults(address, value.type);
+    } else if (!value.value.empty()) initializeStorage(value.type, value.value, address);
 
     Binding binding{value.type, address, constant, true, scopedBorrow};
     binding.box = boxSlot;
@@ -3193,6 +3333,17 @@ class Generator {
     const auto index = expression(*e.args[1]);
 
     if (holderType.extent) {
+      // Only elide the check when the actual lowered index is an in-range
+      // constant. Negative and overflowing indices keep the usual guard.
+      if (!index.value.empty() && index.value.front() >= '0' && index.value.front() <= '9') {
+        uint64_t n;
+        const auto end = index.value.data() + index.value.size();
+        const auto parsed = std::from_chars(index.value.data(), end, n);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && n < holderType.extent) {
+          emit(slot + " = getelementptr " + irType(holderType) + ", ptr " + holder + ", i64 0, i64 " + index.value);
+          return slot;
+        }
+      }
       auto valid = fresh(), address = guarded ? fresh() : slot;
       emit(valid + " = icmp ult i64 " + index.value + ", " + std::to_string(holderType.extent));
 
@@ -3215,36 +3366,33 @@ class Generator {
   // The element at slot, or the element type's default when slot is null.
   Value readOrDefault(const std::string &slot, const Type &type) {
     auto result = fresh(), found = fresh(), hit = label(), miss = label(), done = label();
-    allocations << "  " << result << " = alloca " << irType(type) << '\n';
     emit(found + " = icmp ne ptr " + slot + ", null");
     emit("br i1 " + found + ", label %" + hit + ", label %" + miss);
     startBlock(hit);
-    emit("store " + irType(type) + " " + loadSlot(slot, type).value + ", ptr " + result);
+    const auto value = loadSlot(slot, type);
+    const auto hitEnd = currentBlock;
     emit("br label %" + done);
     startBlock(miss);
-    emit("store " + irType(type) + " " + missingElement(type).value + ", ptr " + result);
+    const auto fallback = missingElement(type);
+    const auto missEnd = currentBlock;
     emit("br label %" + done);
     startBlock(done);
-    auto value = fresh();
-    emit(value + " = load " + irType(type) + ", ptr " + result);
-    return {type, value};
+    emit(result + " = phi " + irType(type) + " [" + value.value + ", %" + hitEnd + "], [" +
+         fallback.value + ", %" + missEnd + "]");
+    return {type, result};
   }
   // grid[x][y]: the stored grid it indexes and its coordinates, outermost
   // first; null when e does not index into a grid.
   const Expr *gridRoot(const Expr &e, std::vector<const Expr *> &coordinates) const {
-    std::vector<const Expr *> found;
     const Expr *root = &e;
-
-    while (root->kind == ExprKind::Index) {
-      found.insert(found.begin(), root->args[1].get());
-      root = root->args[0].get();
-    }
+    while (root->kind == ExprKind::Index) root = root->args[0].get();
 
     const auto type = analysis.expressionTypes.find(root);
 
     if (type == analysis.expressionTypes.end() || !gridValue(type->second)) return nullptr;
 
-    coordinates = std::move(found);
+    for (auto *part = &e; part != root; part = part->args[0].get()) coordinates.push_back(part->args[1].get());
+    std::reverse(coordinates.begin(), coordinates.end());
     return root;
   }
   // The [N x int] key of a grid cell.
@@ -3360,6 +3508,7 @@ class Generator {
 
     usesCollectionRuntime = true;
     const auto type = analysis.expressionTypes.at(e.args[0].get());
+    if (type.base == Type::Pair) usesPairRuntime = true;
     auto c = fresh();
     const auto holder = location(*e.args[0]).value;
 
@@ -4993,6 +5142,7 @@ class Generator {
     usesBigRuntime = usesBigRuntime || inner.usesBigRuntime;
     usesDecimalRuntime = usesDecimalRuntime || inner.usesDecimalRuntime;
     usesCollectionRuntime = usesCollectionRuntime || inner.usesCollectionRuntime;
+    usesPairRuntime = usesPairRuntime || inner.usesPairRuntime;
     usesMetaRuntime = usesMetaRuntime || inner.usesMetaRuntime;
     usesMarkupRuntime = usesMarkupRuntime || inner.usesMarkupRuntime;
     usesScopeRuntime = usesScopeRuntime || inner.usesScopeRuntime;
@@ -5580,14 +5730,18 @@ class Generator {
     if (analysis.taskBarriers.count(&s)) return joinAll();
 
     const auto &conflicts = analysis.taskConflicts.at(&s);
-    std::vector<PendingTask> remaining;
+    if (conflicts.empty()) return;
 
-    for (const auto &task : pending.back()) {
-      if (conflicts.count(task.origin)) join(task);
-      else remaining.push_back(task);
+    auto &tasksHere = pending.back();
+    auto kept = tasksHere.begin();
+    for (auto it = tasksHere.begin(); it != tasksHere.end(); ++it) {
+      if (conflicts.count(it->origin)) join(*it);
+      else {
+        if (kept != it) *kept = std::move(*it);
+        ++kept;
+      }
     }
-
-    pending.back() = std::move(remaining);
+    tasksHere.erase(kept, tasksHere.end());
   }
   // Arguments are evaluated here, in source order, before the task starts.
   // The record holds {handle, callee, arguments..., result}; a reference
@@ -6288,6 +6442,11 @@ class Generator {
       // `::` needs ownership; a borrowed result has none to give.
       if (s.kind == StmtKind::Own && s.expr->kind == ExprKind::Call && mayBeBorrowed(*s.expr))
         emit("call void @duck.heap$owned(ptr " + word + ")");
+    } else if (buildRecordInPlace(type.pointee(), s.expr.get())) {
+      const auto payload = type.pointee();
+      word = fresh();
+      emit(word + " = call ptr @duck.heap$alloc(i64 " + sizeOf(payload) + ")");
+      buildRecord(payload, word, s.expr.get(), word);
     } else
       word = allocate(type.pointee(), s.expr ? expression(*s.expr).value : defaultValue(type.pointee()));
 
@@ -6296,7 +6455,7 @@ class Generator {
     declare(name, {type, word}, s.constant, scoped);
 
     if (s.kind == StmtKind::Let && s.expr && s.expr->kind == ExprKind::Call && mayBeBorrowed(*s.expr))
-      scopes.back()[name.text].lent = true;
+      scopes.back().bindings.at(name.text).lent = true;
   }
   void assignProperty(const Stmt &s, const FunctionAnalysis::PropertyAccess &access) {
     const auto &target = *s.target;
@@ -6315,8 +6474,10 @@ class Generator {
     release(v);
   }
   void lowerAssignment(const Stmt &s) {
-    if (analysis.channelSends.count(&s))
-      return channelSend(location(*s.target).value, location(*s.target).type, *s.expr);
+    if (analysis.channelSends.count(&s)) {
+      const auto channel = location(*s.target);
+      return channelSend(channel.value, channel.type, *s.expr);
+    }
 
     if (const auto type = analysis.expressionTypes.at(s.target.get());
         (dynamicArray(type) || collectionValue(type)) && s.kind != StmtKind::Assign) {
@@ -6346,28 +6507,33 @@ class Generator {
 
     auto address = location(target);
     address.box.clear(); // Assignment replaces the payload, not the shared box.
+    auto finishGuard = [&] {
+      if (skip.empty()) return;
+      guardedSlots.erase(&target);
+      emit("br label %" + skip);
+      startBlock(skip);
+    };
 
     if (address.type.role != Type::Raw) {
       auto word = aliasWord(*s.expr); // Retain first, including on self-assignment.
       releaseBinding(address);
       emit("store ptr " + word + ", ptr " + address.value);
-      return;
+      return finishGuard();
     }
 
     if (s.kind != StmtKind::Assign && atomicStaticTarget(target)) {
       atomicUpdate(s, address);
+      return finishGuard();
+    }
 
-      if (!skip.empty()) {
-        guardedSlots.erase(&target);
-        emit("br label %" + skip);
-        startBlock(skip);
-      }
-
-      return;
+    if (s.kind == StmtKind::Assign && storeArrayLiteral(address.type, s.expr.get())) {
+      const auto elements = arrayElements(*s.expr);
+      releaseBinding(address, !initializer);
+      storeArray(address.type, address.value, elements);
+      return finishGuard();
     }
 
     Value v;
-
     if (s.kind == StmtKind::Assign) {
       v = expression(*s.expr);
       requireWhole(address);
@@ -6384,14 +6550,8 @@ class Generator {
     }
 
     releaseBinding(address, !initializer);
-    emit("store " + irType(v.type) + " " + v.value + ", ptr " +
-         address.value);
-
-    if (!skip.empty()) {
-      guardedSlots.erase(&target);
-      emit("br label %" + skip);
-      startBlock(skip);
-    }
+    initializeStorage(v.type, v.value, address.value);
+    finishGuard();
   }
   // A static shared with a task and used outside ${ }: each access is atomic.
   bool atomicStaticTarget(const Expr &target) const {
@@ -6400,8 +6560,8 @@ class Generator {
     const auto field = analysis.staticFields.find(&target);
     return field != analysis.staticFields.end() && analysis.atomicStatics->count(field->second);
   }
-  // `x op= v` on an atomic static: a compare-and-swap loop, so no update from
-  // another thread is lost. The operand is evaluated once, before the loop;
+  // Use one read-modify-write where LLVM provides the same integer operation.
+  // Other updates use compare-and-swap. Evaluate the operand only once;
   // it cannot read x, since a statement touching x twice is not made atomic.
   void atomicUpdate(const Stmt &s, const Binding &address) {
     const auto &type = address.type;
@@ -6412,6 +6572,17 @@ class Generator {
                                                    : enumValue(type)    ? 4
                                                                         : integerWidth(type) / 8);
     auto operand = s.expr ? expression(*s.expr) : convert({Type::Int, "1"}, type);
+    if (integral(type)) {
+      const auto op = compoundOperator(s.kind);
+      const char *instruction = op == Tok::Plus ? "add" : op == Tok::Minus ? "sub" :
+                                op == Tok::Ampersand ? "and" : op == Tok::Pipe ? "or" :
+                                op == Tok::Caret ? "xor" : nullptr;
+      if (instruction) {
+        emit(fresh() + " = atomicrmw " + instruction + " ptr " + address.value + ", " + word + " " +
+             operand.value + " seq_cst, align " + align);
+        return;
+      }
+    }
     auto slot = fresh(), first = fresh(), loop = label(), done = label();
     allocations << "  " << slot << " = alloca " << word << '\n';
     emit(first + " = load atomic " + word + ", ptr " + address.value + " seq_cst, align " + align);
@@ -6461,13 +6632,18 @@ class Generator {
         return false;
       }
 
+      auto name = s.token;
+      name.text = s.name;
+      if (storeArrayLiteral(type, s.expr.get()) || buildRecordInPlace(type, s.expr.get())) {
+        declare(name, {type, ""}, s.constant, false, s.expr.get());
+        return false;
+      }
+
       // `r :: xs[i]` moves the element out, leaving its default in the array.
       auto v = analysis.elementMoves.count(&s) ? takeMoved(location(*s.expr).value, type)
                : s.expr                       ? expression(*s.expr)
                                               : Value{s.type, ""};
 
-      auto name = s.token;
-      name.text = s.name;
       declare(name, v, s.constant);
     } else if (s.kind == StmtKind::Assign || s.kind == StmtKind::Increment || s.kind == StmtKind::Decrement ||
                s.kind == StmtKind::PlusAssign || s.kind == StmtKind::MinusAssign || s.kind == StmtKind::StarAssign ||
@@ -6569,13 +6745,21 @@ public:
             usesCalendarRuntime, usesWideRuntime, usesBigRuntime, usesDecimalRuntime, usesCollectionRuntime,
             usesFuncRuntime, usesMetaRuntime, usesMarkupRuntime, usesScopeRuntime, cleanups, destroys, tables, helpers, types, scopeNames, mathImports};
     result.usesFileRuntime = usesFileRuntime;
+    result.usesPairRuntime = usesPairRuntime;
     return result;
   }
 };
 } // namespace
 struct LoweringContext::Cache {
-  explicit Cache(const Symbols &symbols) : symbols(symbols) {}
+  Cache(const Symbols &symbols, bool entry) : symbols(symbols) {
+    if (!entry) return;
+    for (const auto &[name, record] : symbols.records)
+      if (!record.imported) exact.insert(name);
+    for (const auto &[name, record] : symbols.records)
+      for (const auto &parent : record.parents) exact.erase(parent.text);
+  }
   const Symbols &symbols;
+  std::unordered_set<std::string> exact;
   std::mutex lock;
   // Maps, so an entry stays put while others are added.
   std::map<std::string, std::vector<std::string>> names;
@@ -6598,8 +6782,11 @@ struct LoweringContext::Cache {
     return map.emplace(record, std::move(value)).first->second;
   }
 };
-LoweringContext::LoweringContext(const Symbols &symbols) : cache(std::make_unique<Cache>(symbols)) {}
+LoweringContext::LoweringContext(const Symbols &symbols, bool entry) : cache(std::make_unique<Cache>(symbols, entry)) {}
 LoweringContext::~LoweringContext() = default;
+bool LoweringContext::exactReceiver(const std::string &record) const {
+  return !cache->exact.empty() && cache->exact.count(record);
+}
 const std::vector<std::string> &LoweringContext::dispatchNames(const std::string &record) const {
   return cache->entry(cache->names, record, [&] { return cache->symbols.dispatchNames(record); });
 }
@@ -6626,10 +6813,11 @@ FunctionIR lowerFunction(const Function &function, const Symbols &symbols,
 void makeStaticsAtomic(std::string &ir, const std::set<std::string> &statics, const Symbols &symbols) {
   // `%v = load T, ptr @duck$static.N` and `store T v, ptr @duck$static.N`,
   // as lowering writes them: the global ends the line.
+  const std::string marker = ", ptr @duck$static.";
+  if (ir.find(marker) == std::string::npos) return;
   std::string result;
   result.reserve(ir.size() + ir.size() / 16);
   size_t start = 0, temporaries = 0;
-  const std::string marker = ", ptr @duck$static.";
 
   while (start < ir.size()) {
     auto end = ir.find('\n', start);
@@ -6692,10 +6880,7 @@ void makeStaticsAtomic(std::string &ir, const std::set<std::string> &statics, co
 // The definitions of the native vector and matrix types a module mentions.
 // Matrices go first because defining one mentions its column vector.
 std::string emitNativeMathTypes(const Symbols &symbols, const std::string &module) {
-  // Which native math types the module mentions after "%struct." and after
-  // "@duck$default.", anywhere. The module can be tens of megabytes, so it is
-  // read once per marker, checking each mention against the types, instead
-  // of once per type and marker.
+  // The module can be tens of megabytes, so read it once per marker.
   std::vector<const std::string *> names;
   bool initial[256] = {};
 
@@ -6720,7 +6905,7 @@ std::string emitNativeMathTypes(const Symbols &symbols, const std::string &modul
 
     return found;
   };
-  const auto types = mentioned("%struct."), defaults = mentioned("@duck$default.");
+  const auto types = mentioned("%struct.");
   std::string ir;
 
   for (const bool matrices : {true, false})
@@ -6736,10 +6921,29 @@ std::string emitNativeMathTypes(const Symbols &symbols, const std::string &modul
       for (size_t i = 0; i < record.fields.size(); ++i) ir += (i ? ", " : "") + irType(record.fields[i].type);
 
       ir += " }\n";
-
-      if (defaults.count(&name))
-        ir += "@duck$default." + name + " = private unnamed_addr constant " + symbol + " " + recordConstant(symbols, name) + "\n";
     }
+
+  return ir;
+}
+std::string emitReferencedDefaults(const Symbols &symbols, const std::string &module) {
+  std::string ir;
+  // Each constant expands every embedded subrecord. Even an unused type
+  // with two fields of the previous type at each level can otherwise
+  // exhaust memory. Read complete operands so A.B does not also select A.
+  constexpr std::string_view marker = "@duck$default.";
+  std::set<std::string_view> defaults;
+  for (auto at = module.find(marker); at != std::string::npos; at = module.find(marker, at)) {
+    at += marker.size();
+    const auto end = module.find_first_of(" ,)\t\r\n", at);
+    defaults.insert(std::string_view(module).substr(at, end - at));
+  }
+  for (const auto name : defaults) {
+    const auto found = symbols.records.find(std::string(name));
+    if (found == symbols.records.end()) continue;
+    const auto &key = found->first;
+    ir += "@duck$default." + key + " = private unnamed_addr constant %struct." + key + " " +
+          recordConstant(symbols, key) + "\n";
+  }
 
   return ir;
 }
@@ -6792,10 +6996,6 @@ std::string emitRecords(const Symbols &symbols) {
     for (const auto &field : record.fields)
       if (field.initializer && !field.runtimeDefault && field.initialValue.empty())
         ir += managedTextGlobal(defaultTextSymbol(name, field), field.initializer->token, field.type);
-
-    if (hasDefaults(symbols, name) && !nativeMath(name))
-      ir += "@duck$default." + name + " = private unnamed_addr constant %struct." + name + " " +
-            recordConstant(symbols, name) + "\n";
   }
 
   return ir;
@@ -7003,16 +7203,30 @@ std::string cstringGlobal(const std::string &symbol, const std::string &text) {
   return symbol + " = private unnamed_addr constant [" + std::to_string(text.size() + 1) + " x i8] c\"" + escaped +
          "\\00\"\n";
 }
+// Descriptors share immutable names, declaring containers and signatures.
+// In particular the declaring name used to be emitted twice for every
+// method on a type. The first occurrence supplies the symbol deterministically.
+struct DescriptorStrings {
+  std::unordered_map<std::string, std::string> strings, names, signatures;
+};
 // A container's descriptor: its names, and for each member its names,
 // signature, declaring container, attributes, and, for a method, the final
 // overrider with its receiver offset and table. Adds those tables to `tables`.
-std::string typeDescriptor(const Symbols &symbols, const std::string &record, std::set<DispatchTable> &tables) {
+std::string typeDescriptor(const Symbols &symbols, const std::string &record, std::set<DispatchTable> &tables,
+                           DescriptorStrings &pool) {
   const auto symbol = "@duck$type." + record;
   const auto members = symbols.members(record);
   std::string ir;
   auto text = [&](const std::string &name, const std::string &value, Type type) {
-    appendManagedText(ir, name, value, type);
-    return name;
+    auto &cache = type == Type::String ? pool.strings : pool.names;
+    const auto [it, added] = cache.try_emplace(value, name);
+    if (added) appendManagedText(ir, name, value, type);
+    return it->second;
+  };
+  auto cstring = [&](const std::string &name, const std::string &value) {
+    const auto [it, added] = pool.signatures.try_emplace(value, name);
+    if (added) ir += cstringGlobal(name, value);
+    return it->second;
   };
   const auto typeName_ = text(symbol + ".name", record, Type::String);
   const auto typeBytes = text(symbol + ".bytes", record, Type::Name);
@@ -7025,8 +7239,8 @@ std::string typeDescriptor(const Symbols &symbols, const std::string &record, st
     const auto bytes = text(prefix + ".bytes", member.name, Type::Name);
     const auto declaring = text(prefix + ".from", member.declaring, Type::String);
     const auto declaringBytes = text(prefix + ".frombytes", member.declaring, Type::Name);
-    const auto signature = prefix + ".signature";
-    ir += cstringGlobal(signature, member.signature ? signatureText(member.signature->result, member.signature->parameters, 1)
+    const auto signature = cstring(prefix + ".signature",
+                                   member.signature ? signatureText(member.signature->result, member.signature->parameters, 1)
                                                     : typeName(member.type));
     std::string tags = "null";
 
@@ -7036,8 +7250,7 @@ std::string typeDescriptor(const Symbols &symbols, const std::string &record, st
       std::string list;
 
       for (size_t t = 0; t < member.tags.size(); ++t) {
-        const auto owner = prefix + ".tag" + std::to_string(t);
-        ir += cstringGlobal(owner, member.tags[t].type);
+        const auto owner = cstring(prefix + ".tag" + std::to_string(t), member.tags[t].type);
         list += std::string(t ? ", " : "") + tagLayout + " { ptr " + owner + ", i32 " + std::to_string(member.tags[t].member) + " }";
       }
 
@@ -7071,13 +7284,14 @@ std::string emitTables(const Symbols &symbols, std::set<DispatchTable> tables, s
   std::string ir;
   std::set<DispatchTable> emitted;
   std::set<std::string> described;
+  DescriptorStrings pool;
 
   while (!tables.empty() || !types.empty()) {
     if (!types.empty()) {
       const auto record = *types.begin();
       types.erase(types.begin());
 
-      if (described.insert(record).second) ir += typeDescriptor(symbols, record, tables);
+      if (described.insert(record).second) ir += typeDescriptor(symbols, record, tables, pool);
 
       continue;
     }
@@ -7089,25 +7303,31 @@ std::string emitTables(const Symbols &symbols, std::set<DispatchTable> tables, s
 
     const auto &[record, path] = table;
     const auto seen = symbols.recordAt(record, path);
-    ir += tableSymbol(table) + " = internal constant " + tableType(symbols, seen) + " { i64 " +
+    const auto names = symbols.dispatchNames(seen);
+    const auto parents = symbols.records.at(seen).parents.size();
+    ir += tableSymbol(table) + " = internal constant " + tableType(symbols, seen, names.size()) + " { i64 " +
           pathOffset(record, path) + ", i64 " + std::to_string(path.size()) + ", ptr @duck$type." + record;
     types.insert(record);
 
-    for (size_t i = 0; i < symbols.records.at(seen).parents.size(); ++i) {
+    ir += ", [" + std::to_string(parents) + " x ptr] [";
+    for (size_t i = 0; i < parents; ++i) {
       auto parent = path;
       parent.push_back(i);
-      ir += ", ptr " + tableSymbol({record, parent});
+      ir += (i ? ", ptr " : "ptr ") + tableSymbol({record, parent});
       tables.insert({record, parent});
     }
 
-    for (const auto &name : symbols.dispatchNames(seen)) {
+    ir += "], [" + std::to_string(names.size()) + " x " + methodSlot + "] [";
+    for (const auto &name : names) {
       const auto [key, receiver] = symbols.overrider(record, path, name);
-      ir += ", ptr @duck." + key + ", i64 " + pathOffset(record, receiver) + ", ptr " +
-            tableSymbol({record, receiver});
+      if (&name != &names.front()) ir += ", ";
+      ir += methodSlot;
+      ir += " { ptr @duck." + key + ", i64 " + pathOffset(record, receiver) + ", ptr " +
+            tableSymbol({record, receiver}) + " }";
       tables.insert({record, receiver});
     }
 
-    ir += " }\n";
+    ir += "] }\n";
   }
 
   return ir;

@@ -2073,6 +2073,180 @@ Main()
     Print(words.Len)
 }
 ]=] "0\n600\n200\n")
+file(READ "${WORK}/collection_queue_wrap_grow.ll" queue_ir)
+if(queue_ir MATCHES "%duck.bucket = type")
+  message(FATAL_ERROR "queue-only module unexpectedly contains the pair hash index")
+endif()
+
+# Every integer key has the same low bits. Growth must rehash, replacement
+# must preserve positions, and arbitrary removals must repair collision chains.
+run_program(collection_pair_index [=[
+Main()
+{
+    int, int pair p
+    int [-][-] cells
+    int bad = 0
+    for i : 0...1023
+    {
+        p += i * 8192 : i
+        cells[-5][i] = i
+    }
+    for i : 0...1023
+    {
+        pos : (p += i * 8192 : -i)
+        if pos != i || cells[-5][i] != i
+            bad++
+    }
+    for k, v : p
+    {
+        if v % 3 == 0
+            p -= k
+    }
+    int previous = 0
+    for k, v : p
+    {
+        if k <= previous || k != -v * 8192
+            bad++
+        previous = k
+    }
+    for i : 0...1023
+    {
+        if IsValid(p[i * 8192]) != (i % 3 != 0)
+            bad++
+        if i % 3 != 0 && p[i * 8192] != -i
+            bad++
+    }
+    Print(p.Len)
+    Print(bad)
+    while p.Len > 0
+        p--
+    Print(IsValid(p[8192]))
+    p += 8192 : 5
+    Print(p[8192])
+}
+]=] "682\n0\n0\n5\n")
+# Probe with separately allocated equal keys. Removing a key releases its
+# storage before the helper shifts entries and repairs the index.
+run_program(collection_managed_keys [=[
+Main()
+{
+    string, string pair words
+    name, int pair labels
+    big, int pair numbers
+    int bad = 0
+    for i : 0...127
+    {
+        s : "x" + (string)char(i + 128)
+        words += s : s
+        labels += (name)s : i
+        numbers += (big)(i - 64) : i
+    }
+    for i : 0...127
+    {
+        s : "x" + (string)char(i + 128)
+        if words[s] != s || labels[(name)s] != i || numbers[(big)i - 64] != i
+            bad++
+        words += s : "new" + s
+    }
+    for i : 127...0
+    {
+        s : "x" + (string)char(i + 128)
+        if (words--) != "new" + s
+            bad++
+        labels -= [(name)s]
+        numbers -= [(big)(i - 64)]
+    }
+    Print(bad)
+    Print(words.Len + labels.Len + numbers.Len)
+}
+]=] "0\n0\n")
+
+run_program(collection_key_padding [=[
+Main()
+{
+    bool, int pair flags
+    flags += true : 11
+    flags += false : 20
+    bool b = true
+    flags += !b : 22
+    Print(flags[b])
+    Print(flags[false])
+    datetime, int pair days
+    for i : 1...28
+        days += datetime(2024, 2, i, 12, 0, 0) : i
+    Print(days[datetime(date(2024, 2, 20), time(12, 0, 0))])
+    i9, int pair wide
+    i9 n = 18446744073709551616
+    wide += n : 10
+    wide += n + 1 : 30
+    Print(wide[n + 1])
+}
+]=] "11\n22\n20\n30\n")
+
+run_program(collection_constant_data [=[
+Main()
+{
+    int queue q = {1, 2, 3, 4, 5, 6, 7, 8, 9}
+    for i : 1...8
+        q--
+    for i : 10...30
+        q += i
+    Print(q.Front)
+    Print(q.Len)
+    int [] xs = {8, 7, 6, 5, 4, 3, 2, 1}
+    xs += 0
+    xs -= [0]
+    Print(xs[0])
+    Print(xs[7])
+    string, int pair p = {"zero": 0, "one": 1, "two": 2, "three": 3,
+                          "four": 4, "five": 5, "six": 6, "one": 10}
+    Print(p.Len)
+    Print(p["o" + "ne"])
+    Print(p.LastKey)
+    int, int pair nums = {0:0, 1:1, 2:2, 3:3, 4:4, 5:5, 6:6, 7:7}
+    nums += 8 : 8
+    Print(nums[8])
+}
+]=] "9\n22\n7\n0\n7\n10\nsix\n8\n")
+file(READ "${WORK}/collection_constant_data.ll" literal_ir)
+if(NOT literal_ir MATCHES "call ptr @duck.seq[$]literal" OR NOT literal_ir MATCHES "call ptr @duck.pair[$]literal")
+  message(FATAL_ERROR "constant collection data was expanded to per-entry instructions")
+endif()
+
+# Index positions and hashes, unlike addresses of local helper functions,
+# have the same meaning on both sides of a module boundary.
+file(WRITE "${WORK}/pair_library.dk" [=[
+Fill(string, int pair& p)
+{
+    for i : 1...64
+        p += "x" + (string)char(128+i) : i
+}
+int Read(string, int pair& p)
+{
+    return p["x" + (string)char(129)]
+}
+]=])
+file(WRITE "${WORK}/pair_client.dk" [=[
+Main()
+{
+    string, int pair p
+    Fill(p)
+    Print(p["x" + (string)char(160)])
+    p -= ["x" + (string)char(130)]
+    p += "x" + (string)char(129) : 90
+    Print(Read(p))
+}
+]=])
+execute_process(COMMAND "${COMPILER}" --library "${WORK}/pair_library.dk" -o "${WORK}/pair_library.ll" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${COMPILER}" --dependency "${WORK}/pair_library.dk" "${WORK}/pair_client.dk" -o "${WORK}/pair_client.ll" COMMAND_ERROR_IS_FATAL ANY)
+foreach(optimization IN ITEMS -O0 -O2)
+  execute_process(COMMAND "${CLANG}" ${optimization} "${WORK}/pair_library.ll" "${WORK}/pair_client.ll" -o "${WORK}/pair_client.exe" COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND "${WORK}/pair_client.exe" OUTPUT_VARIABLE actual TIMEOUT 10 COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "\r\n" "\n" actual "${actual}")
+  if(NOT actual STREQUAL "32\n90\n")
+    message(FATAL_ERROR "pair_client ${optimization}: actual=[${actual}]")
+  endif()
+endforeach()
 trap_program(collection_empty_front "Main() { int queue q\nPrint(q.Front) }")
 trap_program(collection_empty_drop "Main() { int stack s\ns-- }")
 trap_program(collection_missing_key "Main() { string, int pair p\np += \"a\" : 1\nPrint(p[\"b\"]) }")

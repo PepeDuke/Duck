@@ -4,6 +4,7 @@
 #include "../../Tools/Query/Store.h"
 #include "Pipeline.h"
 #include "Timing.h"
+#include "Workers.h"
 #include "Libraries.h"
 #include "StandardInterfaces.h"
 #ifdef _WIN32
@@ -197,6 +198,35 @@ std::vector<duck::InputFile> readArguments(int argc, char **argv, Options &optio
 }
 
 void writeOutput(const fs::path &outputPath, const std::string &ir);
+
+// The front end checks the primary output against each source. Protect the
+// other outputs and imported interfaces as well, before opening any output.
+void checkOutputs(const std::vector<duck::InputFile> &files, const Options &options, const fs::path &output) {
+  std::vector<fs::path> outputs{output};
+  if (!options.interface.empty()) outputs.push_back(fs::u8path(options.interface));
+  if (!options.queryFacts.empty()) outputs.push_back(fs::u8path(options.queryFacts));
+
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const auto &path = outputs[i];
+    std::error_code error;
+    for (size_t j = 0; j < i; ++j) {
+      const auto a = fs::weakly_canonical(fs::absolute(path));
+      const auto b = fs::weakly_canonical(fs::absolute(outputs[j]));
+#ifdef _WIN32
+      const bool same = CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+      const bool same = a == b;
+#endif
+      if (same || fs::equivalent(path, outputs[j], error))
+        throw std::runtime_error(path.u8string() + ": compiler outputs must use different paths");
+    }
+
+    if (!fs::exists(path, error)) continue;
+    for (const auto &file : files)
+      if ((i || file.import) && fs::equivalent(fs::path(file.path), path, error))
+        throw std::runtime_error(file.path + ": output must not overwrite an input file");
+  }
+}
 
 // A standard library to link, and the text that identifies it in the module so
 // that a rebuilt library changes the module's output. given is the --runtime
@@ -421,8 +451,10 @@ int main(int argc, char **argv) {
     Options options;
     duck::keepCompileStateUntilExit(true); // This process exits once the module is written.
     auto files = readArguments(argc, argv, options);
+    checkOutputs(files, options, outputPath);
     std::optional<QueryFacts> queryFacts;
     duck::FrontendOptions loading;
+    loading.workers = duck::Workers;
 
     if (!options.queryFacts.empty()) {
       queryFacts.emplace(files);

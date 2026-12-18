@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace duck {
@@ -199,7 +200,7 @@ public:
   TokenText(Tok kind) : kind_(kind) {}
   TokenText(const std::string &text) : TokenText(intern(text)) {}
   TokenText(const char *) = delete; // A known spelling is a Tok.
-  static TokenText intern(const std::string &text);
+  static TokenText intern(std::string_view text);
 
   Tok kind() const { return kind_; }
   std::uint32_t literal() const { return literal_; }

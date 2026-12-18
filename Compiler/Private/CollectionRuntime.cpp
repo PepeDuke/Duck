@@ -14,71 +14,13 @@ namespace duck {
 //
 // A pair keeps its entries in insertion order: { entries, count, capacity,
 // key size, entry stride, value offset }. Each entry is a key followed, at
-// the value offset, by its value. Lookups compare keys with an equality
-// function, or bytewise when it is null (keys are zero-filled before they are
-// written, so padding compares equal). Replacing a key's value keeps its
-// position, so the last entry is always the last key added.
+// the value offset, by its value. An index of { bucket head, next, hash }
+// triples follows the entries in the same allocation. Hash chains contain
+// one-based positions, newest first. Moving the backing store never
+// invalidates a link, and replacing a value never changes insertion order.
 std::string collectionRuntimeIR() {
   return R"IR(
 %duck.seq = type { ptr, i64, i64, i64, i64 }
-%duck.pair = type { ptr, i64, i64, i64, i64, i64 }
-
-define internal void @duck.mem$copy(ptr %to, ptr %from, i64 %n) {
-entry:
-  br label %loop
-loop:
-  %i = phi i64 [0, %entry], [%next, %body]
-  %done = icmp uge i64 %i, %n
-  br i1 %done, label %exit, label %body
-body:
-  %s = getelementptr i8, ptr %from, i64 %i
-  %d = getelementptr i8, ptr %to, i64 %i
-  %b = load i8, ptr %s
-  store i8 %b, ptr %d
-  %next = add i64 %i, 1
-  br label %loop
-exit:
-  ret void
-}
-
-define internal void @duck.mem$zero(ptr %to, i64 %n) {
-entry:
-  br label %loop
-loop:
-  %i = phi i64 [0, %entry], [%next, %body]
-  %done = icmp uge i64 %i, %n
-  br i1 %done, label %exit, label %body
-body:
-  %d = getelementptr i8, ptr %to, i64 %i
-  store i8 0, ptr %d
-  %next = add i64 %i, 1
-  br label %loop
-exit:
-  ret void
-}
-
-define internal i1 @duck.mem$equal(ptr %a, ptr %b, i64 %n) {
-entry:
-  br label %loop
-loop:
-  %i = phi i64 [0, %entry], [%next, %same]
-  %done = icmp uge i64 %i, %n
-  br i1 %done, label %equal, label %body
-body:
-  %pa = getelementptr i8, ptr %a, i64 %i
-  %pb = getelementptr i8, ptr %b, i64 %i
-  %x = load i8, ptr %pa
-  %y = load i8, ptr %pb
-  %eq = icmp eq i8 %x, %y
-  %next = add i64 %i, 1
-  br i1 %eq, label %same, label %different
-same:
-  br label %loop
-equal:
-  ret i1 true
-different:
-  ret i1 false
-}
 
 define internal ptr @duck.collection$alloc(i64 %bytes) {
   %p = call ptr @malloc(i64 %bytes)
@@ -89,6 +31,43 @@ trap:
   unreachable
 done:
   ret ptr %p
+}
+
+; Both capacity and allocation size must fit the signed offsets used to
+; address slots. Check only on growth, never on a normal push.
+declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
+define internal ptr @duck.collection$buffer(i64 %capacity, i64 %size) {
+  %product = call {i64, i1} @llvm.umul.with.overflow.i64(i64 %capacity, i64 %size)
+  %bytes = extractvalue {i64, i1} %product, 0
+  %overflow = extractvalue {i64, i1} %product, 1
+  %invalid = icmp slt i64 %bytes, 0
+  %bad = or i1 %overflow, %invalid
+  br i1 %bad, label %trap, label %allocate
+trap:
+  call void @llvm.trap()
+  unreachable
+allocate:
+  %buffer = call ptr @duck.collection$alloc(i64 %bytes)
+  ret ptr %buffer
+}
+
+; Build a fresh sequence with the same power-of-two capacity as repeated
+; pushes. Literal elements are plain values or immortal text constants.
+define internal ptr @duck.seq$literal(ptr %values, i64 %count, i64 %cap, i64 %size) {
+  %c = call ptr @duck.collection$alloc(i64 40)
+  %data = call ptr @duck.collection$buffer(i64 %cap, i64 %size)
+  %used = mul i64 %count, %size
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %values, i64 %used, i1 false)
+  store ptr %data, ptr %c
+  %headp = getelementptr %duck.seq, ptr %c, i32 0, i32 1
+  store i64 0, ptr %headp
+  %countp = getelementptr %duck.seq, ptr %c, i32 0, i32 2
+  store i64 %count, ptr %countp
+  %capp = getelementptr %duck.seq, ptr %c, i32 0, i32 3
+  store i64 %cap, ptr %capp
+  %sizep = getelementptr %duck.seq, ptr %c, i32 0, i32 4
+  store i64 %size, ptr %sizep
+  ret ptr %c
 }
 
 ; Makes room for one more element: creates the storage on the first add and
@@ -126,8 +105,7 @@ grow:
   %doubled = shl i64 %cap, 1
   %small = icmp ult i64 %doubled, 4
   %newcap = select i1 %small, i64 4, i64 %doubled
-  %bytes = mul i64 %newcap, %size
-  %data = call ptr @duck.collection$alloc(i64 %bytes)
+  %data = call ptr @duck.collection$buffer(i64 %newcap, i64 %size)
   %old = load ptr, ptr %datap
   %head = load i64, ptr %headp
   %nonempty = icmp ne i64 %count, 0
@@ -183,11 +161,10 @@ place:
   %capp = getelementptr %duck.seq, ptr %c, i32 0, i32 3
   %cap = load i64, ptr %capp
   %data = load ptr, ptr %c
-  ; head < cap and count < cap, so one subtraction wraps the position.
+  ; Capacity starts at four and always doubles.
   %at0 = add i64 %head, %count
-  %over = icmp uge i64 %at0, %cap
-  %wrapped = sub i64 %at0, %cap
-  %at = select i1 %over, i64 %wrapped, i64 %at0
+  %mask = sub i64 %cap, 1
+  %at = and i64 %at0, %mask
   %off = mul i64 %at, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   %grown = add i64 %count, 1
@@ -218,10 +195,9 @@ found:
   %size = load i64, ptr %sizep
   %end = add i64 %head, %count
   %last = sub i64 %end, 1
-  %index0 = select i1 %fromBack, i64 %last, i64 %head
-  %over = icmp uge i64 %index0, %cap
-  %wrapped = sub i64 %index0, %cap
-  %index = select i1 %over, i64 %wrapped, i64 %index0
+  %mask = sub i64 %cap, 1
+  %back = and i64 %last, %mask
+  %index = select i1 %fromBack, i64 %back, i64 %head
   %off = mul i64 %index, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
@@ -247,8 +223,8 @@ advance:
   %head = load i64, ptr %headp
   %cap = load i64, ptr %capp
   %next = add i64 %head, 1
-  %end = icmp eq i64 %next, %cap
-  %wrapped = select i1 %end, i64 0, i64 %next
+  %mask = sub i64 %cap, 1
+  %wrapped = and i64 %next, %mask
   store i64 %wrapped, ptr %headp
   br label %done
 done:
@@ -291,7 +267,9 @@ check:
 missing:
   ret ptr null
 found:
-  %slot = call ptr @duck.seq$index(ptr %c, i64 %i, i64 %size)
+  %data = load ptr, ptr %c
+  %off = mul i64 %i, %size
+  %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
 }
 
@@ -311,7 +289,7 @@ entry:
   %foff = mul i64 %next, %size
   %to = getelementptr i8, ptr %data, i64 %toff
   %from = getelementptr i8, ptr %data, i64 %foff
-  call void @duck.mem$copy(ptr %to, ptr %from, i64 %bytes)
+  call void @llvm.memmove.p0.p0.i64(ptr %to, ptr %from, i64 %bytes, i1 false)
   %fewer = sub i64 %count, 1
   store i64 %fewer, ptr %countp
   ret void
@@ -346,7 +324,7 @@ loop:
 body:
   %off = mul i64 %i, %size
   %slot = getelementptr i8, ptr %data, i64 %off
-  call void @duck.mem$copy(ptr %slot, ptr %source, i64 %size)
+  call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %source, i64 %size, i1 false)
   %next = add i64 %i, 1
   br label %loop
 exit:
@@ -387,9 +365,8 @@ loop:
   br i1 %done, label %freeAll, label %body
 body:
   %at0 = add i64 %head, %i
-  %over = icmp uge i64 %at0, %cap
-  %wrapped = sub i64 %at0, %cap
-  %at = select i1 %over, i64 %wrapped, i64 %at0
+  %mask = sub i64 %cap, 1
+  %at = and i64 %at0, %mask
   %off = mul i64 %at, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   call void %release(ptr %slot)
@@ -428,12 +405,61 @@ found:
   %sizep = getelementptr %duck.seq, ptr %c, i32 0, i32 4
   %size = load i64, ptr %sizep
   %at0 = add i64 %head, %i
-  %over = icmp uge i64 %at0, %cap
-  %wrapped = sub i64 %at0, %cap
-  %at = select i1 %over, i64 %wrapped, i64 %at0
+  %mask = sub i64 %cap, 1
+  %at = and i64 %at0, %mask
   %off = mul i64 %at, %size
   %slot = getelementptr i8, ptr %data, i64 %off
   ret ptr %slot
+}
+
+; Reference-counted elements and keys: string, name, and big slots hold a
+; pointer to shared storage.
+define internal void @duck$slot.release(ptr %slot) {
+  %p = load ptr, ptr %slot
+  call void @duck.text.release(ptr %p)
+  ret void
+}
+
+)IR";
+}
+// Kept separate so ordinary arrays and queues never pay for the hash table.
+std::string pairRuntimeIR() {
+  return R"IR(
+%duck.pair = type { ptr, i64, i64, i64, i64, i64 }
+%duck.bucket = type { i64, i64, i64 }
+
+define internal i1 @duck.mem$equal(ptr %a, ptr %b, i64 %n) {
+entry:
+  switch i64 %n, label %loop [ i64 4, label %word
+                               i64 8, label %wide ]
+word:
+  %aw = load i32, ptr %a, align 1
+  %bw = load i32, ptr %b, align 1
+  %ew = icmp eq i32 %aw, %bw
+  ret i1 %ew
+wide:
+  %al = load i64, ptr %a, align 1
+  %bl = load i64, ptr %b, align 1
+  %el = icmp eq i64 %al, %bl
+  ret i1 %el
+loop:
+  %i = phi i64 [0, %entry], [%next, %same]
+  %done = icmp uge i64 %i, %n
+  br i1 %done, label %equal, label %body
+body:
+  %pa = getelementptr i8, ptr %a, i64 %i
+  %pb = getelementptr i8, ptr %b, i64 %i
+  %x = load i8, ptr %pa
+  %y = load i8, ptr %pb
+  %eq = icmp eq i8 %x, %y
+  %next = add i64 %i, 1
+  br i1 %eq, label %same, label %different
+same:
+  br label %loop
+equal:
+  ret i1 true
+different:
+  ret i1 false
 }
 
 ; The entry at position i in insertion order, for iteration. Traps outside
@@ -459,24 +485,111 @@ found:
   ret ptr %e
 }
 
-define internal ptr @duck.pair$find(ptr %c, ptr %key, ptr %equal) {
+; Managed keys hash their canonical contents, never the address, trailing
+; terminator, or reference count. Each caller supplies the comparison
+; function from this module, even when the pair came from another module.
+define internal i64 @duck.pair$hash(ptr %key, i64 %ksize, ptr %equal) {
 entry:
-  %null = icmp eq ptr %c, null
-  br i1 %null, label %missing, label %start
-start:
+  %plain = icmp eq ptr %equal, null
+  br i1 %plain, label %raw, label %managed
+raw:
+  switch i64 %ksize, label %bytes [ i64 4, label %word
+                                    i64 8, label %wide ]
+word:
+  %w = load i32, ptr %key, align 1
+  %wordBits = zext i32 %w to i64
+  br label %mix
+wide:
+  %wideBits = load i64, ptr %key, align 1
+  br label %mix
+managed:
+  %p = load ptr, ptr %key
+  %np = getelementptr i8, ptr %p, i64 8
+  %units = load i64, ptr %np
+  %data = getelementptr i8, ptr %p, i64 16
+  ; Text stores units from byte 16. For big, include the sign word there
+  ; followed by the normalized magnitude limbs, each four bytes.
+  %name = icmp eq ptr %equal, @duck$key.name
+  %string = icmp eq ptr %equal, @duck$key.string
+  %utf16 = shl i64 %units, 1
+  %limbs = shl i64 %units, 2
+  %big = add i64 %limbs, 8
+  %other = select i1 %string, i64 %utf16, i64 %big
+  %length = select i1 %name, i64 %units, i64 %other
+  br label %bytes
+bytes:
+  %start = phi ptr [%key, %raw], [%data, %managed]
+  %n = phi i64 [%ksize, %raw], [%length, %managed]
+  br label %loop
+loop:
+  %i = phi i64 [0, %bytes], [%next, %body]
+  %h = phi i64 [14695981039346656037, %bytes], [%hashed, %body]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %mix, label %body
+body:
+  %at = getelementptr i8, ptr %start, i64 %i
+  %b = load i8, ptr %at
+  %byte = zext i8 %b to i64
+  %bits = xor i64 %h, %byte
+  %hashed = mul i64 %bits, 1099511628211
+  %next = add i64 %i, 1
+  br label %loop
+mix:
+  ; Spread high bits too, including the second coordinate of a 2D grid.
+  %x = phi i64 [%h, %loop], [%wordBits, %word], [%wideBits, %wide]
+  %hi = lshr i64 %x, 30
+  %a = xor i64 %x, %hi
+  %b1 = mul i64 %a, 13787848793156543929
+  %hi2 = lshr i64 %b1, 27
+  %a2 = xor i64 %b1, %hi2
+  %b2 = mul i64 %a2, 10723151780598845931
+  %hi3 = lshr i64 %b2, 31
+  %hash = xor i64 %b2, %hi3
+  ret i64 %hash
+}
+
+; Link the next entry at the front of its bucket's chain. Head and next
+; use zero as the empty sentinel, so slot i is recorded as i + 1.
+define internal void @duck.pair$link(ptr %table, i64 %mask, i64 %i, i64 %hash) {
+  %bucket = and i64 %hash, %mask
+  %head = getelementptr %duck.bucket, ptr %table, i64 %bucket, i32 0
+  %previous = load i64, ptr %head
+  %nextp = getelementptr %duck.bucket, ptr %table, i64 %i, i32 1
+  store i64 %previous, ptr %nextp
+  %hp = getelementptr %duck.bucket, ptr %table, i64 %i, i32 2
+  store i64 %hash, ptr %hp
+  %pos = add i64 %i, 1
+  store i64 %pos, ptr %head
+  ret void
+}
+
+define internal ptr @duck.pair$probe(ptr %c, ptr %key, ptr %equal, i64 %hash) {
+entry:
   %entries = load ptr, ptr %c
-  %countp = getelementptr %duck.pair, ptr %c, i32 0, i32 1
-  %count = load i64, ptr %countp
+  %capp = getelementptr %duck.pair, ptr %c, i32 0, i32 2
+  %cap = load i64, ptr %capp
   %ksizep = getelementptr %duck.pair, ptr %c, i32 0, i32 3
   %ksize = load i64, ptr %ksizep
   %stridep = getelementptr %duck.pair, ptr %c, i32 0, i32 4
   %stride = load i64, ptr %stridep
   %bytewise = icmp eq ptr %equal, null
+  %bytesUsed = mul i64 %stride, %cap
+  %table = getelementptr i8, ptr %entries, i64 %bytesUsed
+  %mask = sub i64 %cap, 1
+  %bucket = and i64 %hash, %mask
+  %head = getelementptr %duck.bucket, ptr %table, i64 %bucket, i32 0
   br label %loop
 loop:
-  %i = phi i64 [0, %start], [%next, %differ]
-  %done = icmp uge i64 %i, %count
-  br i1 %done, label %missing, label %body
+  %link = phi ptr [%head, %entry], [%next, %differ]
+  %pos = load i64, ptr %link
+  %done = icmp eq i64 %pos, 0
+  br i1 %done, label %missing, label %check
+check:
+  %i = sub i64 %pos, 1
+  %hp = getelementptr %duck.bucket, ptr %table, i64 %i, i32 2
+  %h = load i64, ptr %hp
+  %match = icmp eq i64 %h, %hash
+  br i1 %match, label %body, label %differ
 body:
   %off = mul i64 %i, %stride
   %e = getelementptr i8, ptr %entries, i64 %off
@@ -491,9 +604,23 @@ compared:
   %same = phi i1 [%sameBytes, %bytes], [%sameCustom, %custom]
   br i1 %same, label %found, label %differ
 differ:
-  %next = add i64 %i, 1
+  %next = getelementptr %duck.bucket, ptr %table, i64 %i, i32 1
   br label %loop
 found:
+  ret ptr %e
+missing:
+  ret ptr null
+}
+
+define internal ptr @duck.pair$find(ptr %c, ptr %key, ptr %equal) {
+entry:
+  %null = icmp eq ptr %c, null
+  br i1 %null, label %missing, label %start
+start:
+  %ksizep = getelementptr %duck.pair, ptr %c, i32 0, i32 3
+  %ksize = load i64, ptr %ksizep
+  %hash = call i64 @duck.pair$hash(ptr %key, i64 %ksize, ptr %equal)
+  %e = call ptr @duck.pair$probe(ptr %c, ptr %key, ptr %equal, i64 %hash)
   ret ptr %e
 missing:
   ret ptr null
@@ -512,11 +639,36 @@ found:
   ret ptr %v
 }
 
-define internal ptr @duck.pair$append(ptr %holder, i64 %ksize, i64 %vsize) {
+)IR"
+         R"IR(
+; New keys move in. On replacement the existing key keeps its position,
+; while the duplicate key and old value are released. Keeping this helper
+; out of line avoids duplicating the branches for every literal entry.
+define internal ptr @duck.pair$put(ptr %holder, ptr %key, i64 %ksize, i64 %vsize, ptr %equal, ptr %releaseKey, ptr %releaseValue) noinline {
 entry:
+  %hash = call i64 @duck.pair$hash(ptr %key, i64 %ksize, ptr %equal)
   %c0 = load ptr, ptr %holder
   %empty = icmp eq ptr %c0, null
-  br i1 %empty, label %create, label %ready
+  br i1 %empty, label %create, label %probe
+probe:
+  %found = call ptr @duck.pair$probe(ptr %c0, ptr %key, ptr %equal, i64 %hash)
+  %missing = icmp eq ptr %found, null
+  br i1 %missing, label %ready, label %replace
+replace:
+  %managedKey = icmp ne ptr %releaseKey, null
+  br i1 %managedKey, label %discardKey, label %value
+discardKey:
+  call void %releaseKey(ptr %key)
+  br label %value
+value:
+  %managedValue = icmp ne ptr %releaseValue, null
+  br i1 %managedValue, label %discardValue, label %existing
+discardValue:
+  %oldValue = call ptr @duck.pair$value(ptr %c0, ptr %found)
+  call void %releaseValue(ptr %oldValue)
+  br label %existing
+existing:
+  ret ptr %found
 create:
   %new = call ptr @duck.collection$alloc(i64 48)
   store ptr null, ptr %new
@@ -526,10 +678,17 @@ create:
   store i64 0, ptr %ncap
   %nk = getelementptr %duck.pair, ptr %new, i32 0, i32 3
   store i64 %ksize, ptr %nk
+  ; Slots up to one word need at most word alignment. Use the original
+  ; 16-byte layout when either is wider.
+  %kSmall = icmp ule i64 %ksize, 8
+  %vSmall = icmp ule i64 %vsize, 8
+  %compact = and i1 %kSmall, %vSmall
   %k15 = add i64 %ksize, 15
-  %voffset = and i64 %k15, -16
+  %kround = and i64 %k15, -16
+  %voffset = select i1 %compact, i64 8, i64 %kround
   %v15 = add i64 %vsize, 15
-  %vround = and i64 %v15, -16
+  %vwide = and i64 %v15, -16
+  %vround = select i1 %compact, i64 8, i64 %vwide
   %stride0 = add i64 %voffset, %vround
   %nstride = getelementptr %duck.pair, ptr %new, i32 0, i32 4
   store i64 %stride0, ptr %nstride
@@ -538,7 +697,7 @@ create:
   store ptr %new, ptr %holder
   br label %ready
 ready:
-  %c = phi ptr [%c0, %entry], [%new, %create]
+  %c = phi ptr [%c0, %probe], [%new, %create]
   %entriesp = getelementptr %duck.pair, ptr %c, i32 0, i32 0
   %countp = getelementptr %duck.pair, ptr %c, i32 0, i32 1
   %capp = getelementptr %duck.pair, ptr %c, i32 0, i32 2
@@ -552,19 +711,43 @@ grow:
   %doubled = shl i64 %cap, 1
   %small = icmp ult i64 %doubled, 4
   %newcap = select i1 %small, i64 4, i64 %doubled
-  %bytes = mul i64 %newcap, %stride
-  %data = call ptr @duck.collection$alloc(i64 %bytes)
+  %unit = add i64 %stride, 24
+  %data = call ptr @duck.collection$buffer(i64 %newcap, i64 %unit)
   %old = load ptr, ptr %entriesp
   %used = mul i64 %count, %stride
-  call void @duck.mem$copy(ptr %data, ptr %old, i64 %used)
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %old, i64 %used, i1 false)
+  %oldTable = getelementptr i8, ptr %old, i64 %used
+  %newBytes = mul i64 %newcap, %stride
+  %newTable = getelementptr i8, ptr %data, i64 %newBytes
+  %tableBytes = mul i64 %newcap, 24
+  call void @llvm.memset.p0.i64(ptr %newTable, i8 0, i64 %tableBytes, i1 false)
+  %newMask = sub i64 %newcap, 1
+  br label %rehash
+rehash:
+  %i = phi i64 [0, %grow], [%next, %link]
+  %done = icmp eq i64 %i, %count
+  br i1 %done, label %moved, label %link
+link:
+  %hp = getelementptr %duck.bucket, ptr %oldTable, i64 %i, i32 2
+  %saved = load i64, ptr %hp
+  call void @duck.pair$link(ptr %newTable, i64 %newMask, i64 %i, i64 %saved)
+  %next = add i64 %i, 1
+  br label %rehash
+moved:
   call void @free(ptr %old)
   store ptr %data, ptr %entriesp
   store i64 %newcap, ptr %capp
   br label %place
 place:
   %entries = load ptr, ptr %entriesp
+  %capacity = load i64, ptr %capp
+  %bytes = mul i64 %capacity, %stride
+  %table = getelementptr i8, ptr %entries, i64 %bytes
+  %mask = sub i64 %capacity, 1
+  call void @duck.pair$link(ptr %table, i64 %mask, i64 %count, i64 %hash)
   %off = mul i64 %count, %stride
   %e = getelementptr i8, ptr %entries, i64 %off
+  call void @llvm.memcpy.p0.p0.i64(ptr %e, ptr %key, i64 %ksize, i1 false)
   %grown = add i64 %count, 1
   store i64 %grown, ptr %countp
   ret ptr %e
@@ -575,6 +758,30 @@ define internal ptr @duck.pair$value(ptr %c, ptr %entry) {
   %voffset = load i64, ptr %vp
   %v = getelementptr i8, ptr %entry, i64 %voffset
   ret ptr %v
+}
+
+; Nonempty constant arrays of keys and values. The ordinary put path
+; handles duplicates and preserves order, even when keys compare by value.
+define internal ptr @duck.pair$literal(ptr %keys, ptr %values, i64 %count, i64 %ksize, i64 %vsize, ptr %equal, ptr %releaseKey, ptr %releaseValue) {
+entry:
+  %holder = alloca ptr
+  store ptr null, ptr %holder
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %loop]
+  %ko = mul i64 %i, %ksize
+  %key = getelementptr i8, ptr %keys, i64 %ko
+  %e = call ptr @duck.pair$put(ptr %holder, ptr %key, i64 %ksize, i64 %vsize, ptr %equal, ptr %releaseKey, ptr %releaseValue)
+  %c = load ptr, ptr %holder
+  %slot = call ptr @duck.pair$value(ptr %c, ptr %e)
+  %vo = mul i64 %i, %vsize
+  %value = getelementptr i8, ptr %values, i64 %vo
+  call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %value, i64 %vsize, i1 false)
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, %count
+  br i1 %done, label %exit, label %loop
+exit:
+  ret ptr %c
 }
 
 ; The last entry added; traps when empty.
@@ -619,7 +826,7 @@ remove:
   %countp = getelementptr %duck.pair, ptr %c, i32 0, i32 1
   %count = load i64, ptr %countp
   %fewer = sub i64 %count, 1
-  store i64 %fewer, ptr %countp
+  call void @duck.pair$erase(ptr %c, ptr %e, i64 %fewer)
   ret void
 }
 
@@ -635,21 +842,60 @@ define internal i64 @duck.pair$position(ptr %c, ptr %entry) {
   ret i64 %index
 }
 
-; Removes an entry whose key and value the caller has already released or
-; moved out, shifting the later entries down so insertion order holds.
-define internal void @duck.pair$remove(ptr %c, ptr %entry) {
+; The removed key may already have been freed. Unlink the suffix newest
+; first using only stored hashes, then relink shifted positions oldest
+; first. Popping the last entry only changes its own bucket head.
+define internal void @duck.pair$erase(ptr %c, ptr %entry, i64 %index) {
+start:
   %countp = getelementptr %duck.pair, ptr %c, i32 0, i32 1
   %count = load i64, ptr %countp
+  %capp = getelementptr %duck.pair, ptr %c, i32 0, i32 2
+  %cap = load i64, ptr %capp
   %stridep = getelementptr %duck.pair, ptr %c, i32 0, i32 4
   %stride = load i64, ptr %stridep
-  %index = call i64 @duck.pair$position(ptr %c, ptr %entry)
-  %next = add i64 %index, 1
-  %rest = sub i64 %count, %next
-  %bytes = mul i64 %rest, %stride
-  %from = getelementptr i8, ptr %entry, i64 %stride
-  call void @duck.mem$copy(ptr %entry, ptr %from, i64 %bytes)
+  %entries = load ptr, ptr %c
+  %space = mul i64 %cap, %stride
+  %table = getelementptr i8, ptr %entries, i64 %space
+  %mask = sub i64 %cap, 1
   %fewer = sub i64 %count, 1
   store i64 %fewer, ptr %countp
+  br label %unlink
+unlink:
+  %i = phi i64 [%fewer, %start], [%prev, %unlink]
+  %hp = getelementptr %duck.bucket, ptr %table, i64 %i, i32 2
+  %hash = load i64, ptr %hp
+  %bucket = and i64 %hash, %mask
+  %head = getelementptr %duck.bucket, ptr %table, i64 %bucket, i32 0
+  %nextp = getelementptr %duck.bucket, ptr %table, i64 %i, i32 1
+  %next = load i64, ptr %nextp
+  store i64 %next, ptr %head
+  %prev = sub i64 %i, 1
+  %done = icmp eq i64 %i, %index
+  br i1 %done, label %removed, label %unlink
+removed:
+  %last = icmp eq i64 %index, %fewer
+  br i1 %last, label %exit, label %shift
+shift:
+  %rest = sub i64 %fewer, %index
+  %bytes = mul i64 %rest, %stride
+  %from = getelementptr i8, ptr %entry, i64 %stride
+  call void @llvm.memmove.p0.p0.i64(ptr %entry, ptr %from, i64 %bytes, i1 false)
+  br label %relink
+relink:
+  %j = phi i64 [%index, %shift], [%src, %relink]
+  %src = add i64 %j, 1
+  %old = getelementptr %duck.bucket, ptr %table, i64 %src, i32 2
+  %saved = load i64, ptr %old
+  call void @duck.pair$link(ptr %table, i64 %mask, i64 %j, i64 %saved)
+  %end = icmp eq i64 %src, %fewer
+  br i1 %end, label %exit, label %relink
+exit:
+  ret void
+}
+
+define internal void @duck.pair$remove(ptr %c, ptr %entry) {
+  %index = call i64 @duck.pair$position(ptr %c, ptr %entry)
+  call void @duck.pair$erase(ptr %c, ptr %entry, i64 %index)
   ret void
 }
 
@@ -705,14 +951,6 @@ freeAll:
   call void @free(ptr %c)
   br label %exit
 exit:
-  ret void
-}
-
-; Reference-counted elements and keys: string, name, and big slots hold a
-; pointer to shared storage.
-define internal void @duck$slot.release(ptr %slot) {
-  %p = load ptr, ptr %slot
-  call void @duck.text.release(ptr %p)
   ret void
 }
 

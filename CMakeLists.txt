@@ -39,6 +39,9 @@ target_link_libraries(duckc PRIVATE Threads::Threads)
 target_link_libraries(duck_compiler PUBLIC Threads::Threads)
 if(MSVC)
   target_compile_options(duck_compiler PRIVATE /W4 /permissive-)
+  # Reserve stack address space for recursive syntax walks, including
+  # debug builds and worker threads. Windows commits pages on demand.
+  target_link_options(duck_compiler INTERFACE /STACK:16777216)
   target_compile_options(duck PRIVATE /W4 /permissive- /utf-8)
 else()
   target_compile_options(duck_compiler PRIVATE -Wall -Wextra -Wpedantic)
@@ -324,6 +327,9 @@ if(BUILD_TESTING)
     add_test(NAME compiler.diagnostics COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/Tests/diagnostics.py
       --compiler $<TARGET_FILE:duckc>)
+    add_test(NAME compiler.codegen COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/Tests/codegen.py
+      --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG})
     add_test(NAME compiler.arbitrary_numbers COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/Tests/arbitrary_numbers.py
       --compiler $<TARGET_FILE:duckc> --clang ${DUCK_TEST_CLANG})

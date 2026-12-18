@@ -9,9 +9,85 @@
 #include <utility>
 namespace duck {
 namespace {
+// Later passes (and destruction) walk the tree recursively. Bound both
+// recursive syntax and left-deep trees built by iterative parser loops.
+constexpr unsigned MaxNesting = 256;
+constexpr unsigned MaxExpressionHeight = 512;
+
+// A gap buffer for macro expansion. Calls are normally expanded in source
+// order, then undone in reverse order when an interface needs the originals.
+// Only the tokens between consecutive edits move, instead of every later
+// token in the file on every expansion. Indices always omit the gap.
+class TokenBuffer {
+  std::vector<Token> storage;
+  size_t gap = SIZE_MAX, spare = 0;
+  bool addedNewline = false;
+
+  void moveGap(size_t to) {
+    auto begin = storage.begin();
+
+    if (spare && to < gap)
+      std::move_backward(begin + to, begin + gap, begin + gap + spare);
+    else if (spare && to > gap)
+      std::move(begin + gap + spare, begin + to + spare, begin + gap);
+
+    gap = to;
+  }
+
+public:
+  explicit TokenBuffer(std::vector<Token> input) : storage(std::move(input)) {}
+  size_t size() const { return storage.size() - spare; }
+  const Token &operator[](size_t i) const { return storage[i < gap ? i : i + spare]; }
+  const Token &back() const { return storage.back(); }
+
+  void finalNewline() {
+    if (storage.empty() || back().string || back().text != Tok::Eof)
+      throw std::invalid_argument("parser requires a final end-of-file token");
+
+    storage.insert(storage.end() - 1, Token{Tok::Newline, back().line, back().column, false, back().source});
+    addedNewline = true;
+  }
+
+  void splice(size_t first, size_t count, std::vector<Token> with, std::vector<Token> *removed = nullptr) {
+    moveGap(first);
+
+    if (spare + count < with.size()) {
+      const auto extra = std::max(with.size() - spare - count, std::max<size_t>(64, storage.size() / 4));
+      storage.insert(storage.begin() + gap, extra, Token{});
+      spare += extra;
+    }
+
+    auto start = storage.begin() + gap;
+
+    if (removed)
+      removed->assign(std::make_move_iterator(start + spare), std::make_move_iterator(start + spare + count));
+
+    std::move(with.begin(), with.end(), start);
+    gap += with.size();
+    spare = spare + count - with.size();
+  }
+
+  std::vector<Token> takeOriginal() && {
+    if (spare) storage.erase(storage.begin() + gap, storage.begin() + gap + spare);
+    if (addedNewline) storage.erase(storage.end() - 2);
+    return std::move(storage);
+  }
+};
+
 class Parser {
-  std::vector<Token> tokens;
+  TokenBuffer tokens;
   size_t pos = 0;
+  unsigned nesting = 0, expressionHeight = 0;
+  struct Level {
+    Parser &parser;
+    explicit Level(Parser &p) : parser(p) {
+      if (++p.nesting > MaxNesting) fail(p.peek(), "syntax nesting limit exceeded");
+    }
+    ~Level() { --parser.nesting; }
+  };
+  void growExpression() {
+    if (++expressionHeight > MaxExpressionHeight) fail(peek(), "expression nesting limit exceeded");
+  }
   // Each macro expansion, in order: where its output starts, how many tokens
   // it is, and the call it replaced, so the tokens can be given back as written.
   struct Splice {
@@ -19,6 +95,7 @@ class Parser {
     std::vector<Token> replaced;
   };
   std::vector<Splice> splices;
+  const bool keepSplices;
   const std::set<std::string> &containerNames;
   const MacroTable &macros;
   // Words that stop being keywords when the program declares a container of
@@ -34,7 +111,7 @@ class Parser {
   // scope, and the visible usings; holding the usings keeps their address from
   // being reused by a later list.
   struct TypePathCache {
-    size_t at = SIZE_MAX, splices = 0, length = 0;
+    size_t at = SIZE_MAX, expansions = 0, length = 0;
     std::string scope, qualified;
     Usings usings;
   };
@@ -66,7 +143,7 @@ class Parser {
   bool accept(Tok t) {
     if (!at(t)) return false;
 
-    pop();
+    ++pos;
     return true;
   }
   static std::string describe(const Token &t) {
@@ -131,7 +208,7 @@ class Parser {
     }
   }
   Token identifier() {
-    auto t = peek();
+    const auto &t = peek();
 
     if (!isWord(t))
       fail(t, "expected identifier, found " + describe(t) +
@@ -200,7 +277,7 @@ class Parser {
   // The macro called by `Name(` or `Path.To.Name(` at `at`. A call in macro
   // output looks in the macro's own container first, so a macro keeps
   // working when it is expanded in another container.
-  std::optional<MacroUse> macroUse(const std::vector<Token> &list, size_t at) const {
+  template <class Tokens> std::optional<MacroUse> macroUse(const Tokens &list, size_t at) const {
     if (macros.empty() || at >= list.size() || !word(list[at])) return std::nullopt;
 
     std::string path = list[at].text;
@@ -275,6 +352,7 @@ class Parser {
       if (openingBracket(t)) ++depth;
       else if (closingBracket(t)) {
         if (--depth == 0) {
+          if (!punctuation(t, Tok::RightParen)) fail(t, "expected ')' after macro arguments");
           close = k;
           break;
         }
@@ -347,26 +425,10 @@ class Parser {
       out.push_back(synthetic(origin, "\n"));
     }
   }
-  // Puts `with` in place of the `count` tokens at `first` and returns those.
-  // The shared length is overwritten, so the rest of the file moves only once,
-  // by the difference.
-  std::vector<Token> splice(size_t first, size_t count, std::vector<Token> with) {
-    const auto begin = tokens.begin() + long(first);
-    std::vector<Token> removed(std::make_move_iterator(begin), std::make_move_iterator(begin + long(count)));
-    const size_t shared = std::min(count, with.size());
-    std::move(with.begin(), with.begin() + long(shared), begin);
-
-    if (with.size() > count)
-      tokens.insert(begin + long(count), std::make_move_iterator(with.begin() + long(shared)),
-                    std::make_move_iterator(with.end()));
-    else
-      tokens.erase(begin + long(with.size()), begin + long(count));
-
-    return removed;
-  }
   void replaceTokens(size_t first, size_t last, std::vector<Token> replacement) {
-    const size_t count = replacement.size();
-    splices.push_back({first, count, splice(first, last + 1 - first, std::move(replacement))});
+    if (keepSplices) splices.push_back({first, replacement.size(), {}});
+
+    tokens.splice(first, last + 1 - first, std::move(replacement), keepSplices ? &splices.back().replaced : nullptr);
   }
   // In statement position a macro becomes a block: its parameters and locals
   // end with it, while break, continue, and return act on the caller.
@@ -567,13 +629,14 @@ class Parser {
   // from the innermost enclosing container outward, then at file scope,
   // longest path first. `qualified` receives the type's full name.
   size_t typePath(size_t at, std::string *qualified = nullptr) const {
+    if (containerNames.empty()) return 0;
     auto &cache = typePathCache;
 
-    if (cache.at != at || cache.splices != splices.size() || cache.usings != usings || cache.scope != scope) {
+    if (cache.at != at || cache.expansions != expansionMarks || cache.usings != usings || cache.scope != scope) {
       cache.at = SIZE_MAX; // Stays invalid if the lookup fails.
       const auto length = findTypePath(at, cache.qualified);
       cache.at = at;
-      cache.splices = splices.size();
+      cache.expansions = expansionMarks;
       cache.usings = usings;
       cache.scope = scope;
       cache.length = length;
@@ -602,6 +665,7 @@ class Parser {
 
     for (size_t k = at;; k += 2) {
       if (!isWord(tokens[k])) break;
+      if (pathWords.size() >= MaxNesting) fail(tokens[k], "type path nesting limit exceeded");
 
       pathWords.push_back(k);
 
@@ -728,14 +792,11 @@ class Parser {
                        [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
   }
   bool isType() const {
-    return byteWidthType() || at(Tok::Byte) || at(Tok::Uint) || at(Tok::Uint8) || at(Tok::Uint16) ||
-           at(Tok::Uint32) || at(Tok::Uint64) ||
-           at(Tok::Int8) || at(Tok::Short) || at(Tok::Int16) ||
-           at(Tok::Int) || at(Tok::Int32) || at(Tok::Long) || at(Tok::Int64) ||
-           at(Tok::Float) || at(Tok::Double) || at(Tok::Bool) || at(Tok::Void) || at(Tok::Cstring) ||
-           at(Tok::String) || at(Tok::Name) || at(Tok::Char) || at(Tok::Date) ||
-           at(Tok::Time) || at(Tok::Datetime) || at(Tok::Big) || at(Tok::Ubig) || at(Tok::Tiny) ||
-           at(Tok::Utiny) || at(Tok::Func) || nativeMathType() || markupKeyword() || fileKeyword() || taskKeyword();
+    if (peek().string) return false;
+    const auto kind = peek().text.kind();
+    // The unconditional built-in type spellings form two contiguous groups.
+    return (kind >= Tok::Void && kind <= Tok::Func) || (kind >= Tok::Vec2 && kind <= Tok::Rot) ||
+           byteWidthType() || markupKeyword() || fileKeyword() || taskKeyword();
   }
   // `task` is a type only where one can be, as `file` is: `task worker` or
   // `task& worker`, while `int task` still names a variable.
@@ -747,7 +808,7 @@ class Parser {
   }
   bool nativeMathType() const {
     const auto &token = ahead(pos);
-    return !token.string && !token.character && nativeMath(token.text);
+    return !token.string && !token.character && token.text.kind() >= Tok::Vec2 && token.text.kind() <= Tok::Rot;
   }
   // `file` is a type only where one can be, as in `file log` or `file& log`:
   // it is still a usable name, as in `void* file`.
@@ -771,8 +832,19 @@ class Parser {
     return (at(Tok::Char) || at(Tok::Date) || at(Tok::Time) || at(Tok::Datetime) || nativeMathType()) &&
            !next.string && next.text == Tok::LeftParen;
   }
-  Type type() {
-    Type t = plainType();
+  // `func (int, func (...))` might begin a pair type or two parameters.
+  // Let the next parameter consume the lookahead if it wasn't a pair,
+  // otherwise nested signatures in second position get reparsed exponentially.
+  struct NextParameter {
+    Type type;
+    size_t end = 0;
+  };
+  Type type(NextParameter *next = nullptr) {
+    Type t;
+    if (next && next->end) {
+      pos = std::exchange(next->end, size_t(0));
+      t = std::move(next->type);
+    } else t = plainType();
 
     if (arraySuffix(pos)) requireFuncSignature(t, "an array of func");
 
@@ -788,6 +860,7 @@ class Parser {
       std::vector<Dimension> dimensions;
 
       while (arraySuffix(pos)) {
+        if (dimensions.size() >= MaxNesting) fail(peek(), "array nesting limit exceeded");
         Dimension d{pop()};
 
         if (accept(Tok::Minus)) d.signedIndex = true;
@@ -853,11 +926,16 @@ class Parser {
       pop();
 
       if (declarationType() || isType()) {
-        const auto value = plainType();
+        auto value = plainType();
 
         if (collectionWord() && peek().text == Tok::Pair) {
           pop();
           return Type::collection(Type::Pair, trackedElement(value), t);
+        }
+
+        if (next) {
+          next->end = pos;
+          next->type = std::move(value);
         }
       }
 
@@ -1002,26 +1080,31 @@ class Parser {
     expect(Tok::Void);
     return Type::Void;
   }
-  // After `func`: a signature ahead, as in `func int(float)` or `func (int)`.
-  bool funcSignatureAhead() {
-    if (at(Tok::LeftParen)) return true;
-    if (!isType() && !namedType()) return false;
-
-    const auto saved = pos;
-    plainType();
-    const bool found = at(Tok::LeftParen);
-    pos = saved;
-    return found;
-  }
   // `func`, or `func result(parameter types)`. Parameters may be named.
   Type funcType() {
+    Level level(*this);
     Type t(Type::Func);
+    Type result = Type::Void;
 
-    if (!funcSignatureAhead()) return t;
+    // Parse the result once. Probing by parsing and then starting over
+    // doubles the work at each level of a function returning a function.
+    if (!at(Tok::LeftParen)) {
+      if (!isType() && !namedType()) return t;
+
+      const auto saved = pos;
+      const auto names = output->written.size();
+      result = plainType();
+
+      if (!at(Tok::LeftParen)) {
+        pos = saved;
+        output->written.resize(names);
+        return t;
+      }
+    }
 
     auto signature = std::make_shared<FuncSignature>();
-
-    if (!at(Tok::LeftParen)) signature->result = type();
+    signature->result = std::move(result);
+    NextParameter next;
 
     expect(Tok::LeftParen);
     lines();
@@ -1029,7 +1112,7 @@ class Parser {
     if (!at(Tok::RightParen))
       do {
         lines();
-        Type parameter = type();
+        Type parameter = type(&next);
 
         if (parameter == Type::Void) fail(peek(), "parameter cannot have void type");
 
@@ -1284,6 +1367,7 @@ class Parser {
 
       if (accept(Tok::Colon)) {
         auto entry = std::make_unique<Expr>();
+        entry->args.reserve(2);
 
         if (first->kind == ExprKind::Name) {
           entry->kind = ExprKind::FieldInitializer;
@@ -1371,10 +1455,10 @@ class Parser {
       braceLiteral(*e);
     } else if (peek().character) {
       e->kind = ExprKind::Char;
-      pop();
+      ++pos;
     } else if (peek().string) {
       e->kind = ExprKind::Text;
-      pop();
+      ++pos;
     } else if (typeMember()) {
       e->kind = ExprKind::TypeMember;
       e->castType = baseType();
@@ -1397,12 +1481,12 @@ class Parser {
       e->kind = ExprKind::Null;
     } else if (at(Tok::True) || at(Tok::False)) {
       e->kind = ExprKind::Bool;
-      pop();
+      ++pos;
     } else if (std::isdigit(static_cast<unsigned char>(peek().text[0]))) {
       e->kind = integerLiteralBase(peek().text) != 10 ||
                         peek().text.find_first_of(".eE") == std::string::npos
                     ? ExprKind::Int : ExprKind::Real;
-      pop();
+      ++pos;
     } else {
       e->token = identifier();
       resolveLocal(e->token);
@@ -1429,6 +1513,7 @@ class Parser {
     auto index = std::make_unique<Expr>();
     index->kind = ExprKind::Index;
     index->token = pop();
+    index->args.reserve(2);
     index->args.push_back(std::move(e));
     lines();
     index->args.push_back(expression());
@@ -1464,9 +1549,11 @@ class Parser {
     return 0;
   }
   void postfixChain(std::unique_ptr<Expr> &e) {
+    if (!at(Tok::Dot) && !at(Tok::LeftParen) && !at(Tok::LeftBracket) && !at(Tok::DotDot)) return;
     std::string path = e->kind == ExprKind::Name ? e->token.text.str() : std::string();
 
     while (at(Tok::Dot) || (at(Tok::LeftParen) && !toleranceClose()) || at(Tok::LeftBracket) || at(Tok::DotDot)) {
+      growExpression();
       if (accept(Tok::DotDot)) {
         duckCallSuffix(e);
         path.clear();
@@ -1518,13 +1605,19 @@ class Parser {
   }
   // A node for the operator token at the cursor, with its left operand.
   std::unique_ptr<Expr> operatorNode(ExprKind kind, std::unique_ptr<Expr> left) {
+    growExpression();
     auto node = std::make_unique<Expr>();
     node->token = pop();
     node->kind = kind;
+    node->args.reserve(kind == ExprKind::Conditional ? 3 : 2);
     node->args.push_back(std::move(left));
     return node;
   }
   std::unique_ptr<Expr> expression(int minimum = 1, bool stopAtPipe = false) {
+    Level level(*this);
+    // Sibling arguments contribute their maximum, not their sum. Each
+    // operator wrapped around the current expression adds another level.
+    const auto previous = std::exchange(expressionHeight, 0u);
     const bool markupExpected = std::exchange(expectMarkup, false);
 
     if (auto use = macroUse(tokens, pos)) expandValueMacro(*use);
@@ -1571,6 +1664,8 @@ class Parser {
       e = std::move(parent);
     }
 
+    growExpression();
+    expressionHeight = std::max(previous, expressionHeight);
     return e;
   }
   // The braces of the block parsed last, for Function::bodyOpen/bodyClose.
@@ -1733,6 +1828,7 @@ class Parser {
     }
   }
   void markupElement(Statements &out, const Place &holder, Record *root) {
+    Level level(*this);
     const auto open = pop();
     std::string tag;
     const auto length = typePath(pos, &tag);
@@ -2174,6 +2270,7 @@ class Parser {
     return group;
   }
   std::unique_ptr<Stmt> statement() {
+    Level level(*this);
     expandStatementMacro();
 
     if (scopeMarkAhead()) return scopedLoop();
@@ -2242,7 +2339,7 @@ class Parser {
       }
     } else {
       const auto start = pos;
-      s = simpleStatement();
+      s = simpleStatement(false, std::move(s));
 
       // Two words in a row: `itn a = 1` or `Foo f()` with an unknown first word.
       if (pos == start + 1 && isWord(tokens[start]) && !tokens[start].string && isWord(peek())) {
@@ -2260,6 +2357,7 @@ class Parser {
   // loop and `h {before} | inner` before it. Each outer body shares one
   // statement list with its inner loop.
   void forClause(Stmt &s) {
+    Level level(*this);
     if (!forEachHeader(s)) {
       s.kind = StmtKind::For;
 
@@ -2435,9 +2533,11 @@ class Parser {
     return value;
   }
   // stopAtPipe leaves an unparenthesized `|` for a chained for loop.
-  std::unique_ptr<Stmt> simpleStatement(bool stopAtPipe = false) {
-    auto s = std::make_unique<Stmt>();
-    s->token = peek();
+  std::unique_ptr<Stmt> simpleStatement(bool stopAtPipe = false, std::unique_ptr<Stmt> s = {}) {
+    if (!s) {
+      s = std::make_unique<Stmt>();
+      s->token = peek();
+    }
 
     // A leading # can mark either a typed constant or a call expression.
     if (accept(Tok::Hash)) {
@@ -3133,21 +3233,12 @@ class Parser {
     // A func result's own signature is not the parameter list.
     if (at(Tok::Func)) {
       const auto saved = pos;
+      const auto names = output->written.size();
       ++pos;
-      const bool signature = funcSignatureAhead();
+      funcType();
+      k = pos;
       pos = saved;
-
-      if (signature) {
-        while (!punct(k, Tok::LeftParen) && !punct(k, Tok::Eof) && !punct(k, Tok::Newline)) ++k;
-
-        for (int depth = 0; !punct(k, Tok::Eof); ++k) {
-          if (punct(k, Tok::LeftParen)) ++depth;
-          else if (punct(k, Tok::RightParen) && --depth == 0) {
-            ++k;
-            break;
-          }
-        }
-      }
+      output->written.resize(names);
     }
 
     for (; !punct(k, Tok::LeftParen); ++k)
@@ -3196,15 +3287,18 @@ class Parser {
     pos += 2;
 
     for (;; ++pos) {
+      if (at(Tok::Eof)) expected(")");
       if (at(Tok::LeftParen)) ++depth;
       else if (at(Tok::RightParen) && --depth == 0) break;
     }
 
     ++pos;
     lines();
+    if (!at(Tok::LeftBrace)) expected("{");
     depth = 0;
 
     for (;; ++pos) {
+      if (at(Tok::Eof)) expected("}");
       if (at(Tok::LeftBrace)) ++depth;
       else if (at(Tok::RightBrace) && --depth == 0) break;
     }
@@ -3362,6 +3456,7 @@ class Parser {
   // With braced, reads one `{ ... }` static body; otherwise reads to <eof>.
   void declarations(Program &functions, const std::string &prefix,
                     bool nested, bool braced = false) {
+    Level level(*this);
     const auto enclosing = scope;
     const auto outer = usings;
     scope = prefix.empty() ? "" : prefix.substr(0, prefix.size() - 1);
@@ -3552,27 +3647,26 @@ class Parser {
   }
 
 public:
-  Parser(std::vector<Token> t, const std::set<std::string> &names, const MacroTable &macroTable)
-      : tokens(std::move(t)), containerNames(names), macros(macroTable), taskContainer(names.count("task") != 0),
+  Parser(std::vector<Token> t, const std::set<std::string> &names, const MacroTable &macroTable, bool keep = false)
+      : tokens(std::move(t)), keepSplices(keep), containerNames(names), macros(macroTable), taskContainer(names.count("task") != 0),
         fileContainer(names.count("file") != 0), markupContainer(names.count("markup") != 0),
         pContainer(names.count("P") != 0), tContainer(names.count("T") != 0 || names.count("#{T") != 0) {}
   Program parse(bool names = false) {
     Program functions;
     noteNames = names;
     output = &functions;
-    functions.sources.push_back(sourcePath(tokens.front().source));
     // The last statement of a file need not end in a newline.
-    tokens.insert(tokens.end() - 1, Token{Tok::Newline, tokens.back().line, tokens.back().column, false, tokens.back().source});
+    tokens.finalNewline();
+    functions.sources.push_back(sourcePath(tokens[0].source));
     declarations(functions, "", false);
     return functions;
   }
   // The tokens as they were given, after parse(): every expansion is undone,
   // latest first, then the closing newline is removed.
   std::vector<Token> restoredTokens() && {
-    for (auto s = splices.rbegin(); s != splices.rend(); ++s) splice(s->first, s->count, std::move(s->replaced));
+    for (auto s = splices.rbegin(); s != splices.rend(); ++s) tokens.splice(s->first, s->count, std::move(s->replaced));
 
-    tokens.erase(tokens.end() - 2);
-    return std::move(tokens);
+    return std::move(tokens).takeOriginal();
   }
 };
 } // namespace
@@ -3580,8 +3674,7 @@ Program parse(std::vector<Token> tokens) {
   tokens = preprocess(std::move(tokens));
   std::set<std::string> names;
   MacroTable macros;
-  collectContainerNames(tokens, names);
-  collectMacros(tokens, macros);
+  collectNamesAndMacros(tokens, names, macros);
   return parse(std::move(tokens), names, macros);
 }
 namespace {
@@ -3685,9 +3778,8 @@ size_t collectMacro(const std::vector<Token> &tokens, size_t i, const std::strin
 
   if (close >= tokens.size()) fail(tokens[k], "unterminated macro body");
 
-  macro.body.assign(tokens.begin() + long(k) + 1, tokens.begin() + long(close));
-
   if (macros) {
+    macro.body.assign(tokens.begin() + long(k) + 1, tokens.begin() + long(close));
     const auto name = macro.name;
     const auto inserted = macros->emplace(prefix + name.text, std::move(macro));
 
@@ -3701,8 +3793,9 @@ size_t collectMacro(const std::vector<Token> &tokens, size_t i, const std::strin
 // qualified by prefix. Static bodies are scanned with the container's name
 // appended to the prefix, so `Name #{ Space { } }` registers Name.Space.
 void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
-                  const std::string &prefix, std::set<std::string> &names, MacroTable *macros = nullptr,
-                  std::vector<Fragment> *fragments = nullptr) {
+                  const std::string &prefix, std::set<std::string> *names, MacroTable *macros = nullptr,
+                  std::vector<Fragment> *fragments = nullptr, unsigned depth = 0) {
+  if (depth >= MaxNesting) fail(tokens[begin - 1], "container nesting limit exceeded");
   // The line of token k, or of the last token when a block is never closed.
   auto lineOf = [&](size_t k) { return tokens[std::min(k, tokens.size() - 1)].line; };
 
@@ -3763,8 +3856,10 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
                             (punctuation(tokens, stop, Tok::Hash) && punctuation(tokens, stop + 1, Tok::LeftBrace)));
 
       if (!parents) {
-        names.insert(prefix + t.text);
-        names.insert("#@" + prefix + t.text);
+        if (names) {
+          names->insert(prefix + t.text);
+          names->insert("#@" + prefix + t.text);
+        }
 
         if (fragments && punctuation(tokens, stop, Tok::Hash) && punctuation(tokens, stop + 1, Tok::At) &&
             punctuation(tokens, stop + 2, Tok::LeftBrace)) {
@@ -3792,9 +3887,9 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
           tokens[k + 1].line == tokens[k].line && tokens[k + 1].column == tokens[k].column + 1) {
         const size_t close = closingBrace(tokens, k + 1);
 
-        if (macros) collectScope(tokens, k + 2, close, prefix + t.text + ".", names, macros);
+        if (macros) collectScope(tokens, k + 2, close, prefix + t.text + ".", nullptr, macros, nullptr, depth + 1);
 
-        blocks.push_back({BlockKind::Test, tokens[k].line, lineOf(close)});
+        if (fragments) blocks.push_back({BlockKind::Test, tokens[k].line, lineOf(close)});
         last = close;
         k = close + 1;
 
@@ -3807,7 +3902,8 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
       if (last != std::string::npos && punctuation(tokens, k + 1, Tok::LeftBrace) &&
           (punctuation(tokens, k, Tok::At) || punctuation(tokens, k, Tok::Assign))) {
         const size_t close = closingBrace(tokens, k + 1);
-        blocks.push_back({punctuation(tokens, k, Tok::At) ? BlockKind::Getter : BlockKind::Setter, tokens[k].line, lineOf(close)});
+        if (fragments)
+          blocks.push_back({punctuation(tokens, k, Tok::At) ? BlockKind::Getter : BlockKind::Setter, tokens[k].line, lineOf(close)});
         last = close;
         k = close + 1;
 
@@ -3826,13 +3922,13 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
         instance = true;
 
         // Instance bodies declare no types here, but they may hold macros.
-        if (macros) collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros);
+        if (macros) collectScope(tokens, open + 1, close, prefix + t.text + ".", nullptr, macros, nullptr, depth + 1);
       } else {
-        names.insert("#{" + prefix + t.text);
-        collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros, fragments);
+        if (names) names->insert("#{" + prefix + t.text);
+        collectScope(tokens, open + 1, close, prefix + t.text + ".", names, macros, fragments, depth + 1);
       }
 
-      blocks.push_back({open == k ? BlockKind::Instance : BlockKind::Static, tokens[k].line, lineOf(close)});
+      if (fragments) blocks.push_back({open == k ? BlockKind::Instance : BlockKind::Static, tokens[k].line, lineOf(close)});
 
       last = close;
       k = close + 1;
@@ -3843,7 +3939,7 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
     if (last == std::string::npos) continue;
     // A parent list also names a type, so the parser can report a chain
     // that lacks the instance body the list requires.
-    if (instance || chain != next) names.insert(prefix + t.text);
+    if (names && (instance || chain != next)) names->insert(prefix + t.text);
     if (fragments) fragments->push_back({prefix + t.text, false, t.line, lineOf(last), std::move(blocks)});
 
     i = last;
@@ -3851,19 +3947,20 @@ void collectScope(const std::vector<Token> &tokens, size_t begin, size_t end,
 }
 } // namespace
 void collectContainerNames(const std::vector<Token> &tokens, std::set<std::string> &names) {
-  collectScope(tokens, 0, tokens.size(), "", names);
+  collectScope(tokens, 0, tokens.size(), "", &names);
 }
 std::vector<Fragment> collectFragments(const std::vector<Token> &tokens) {
-  std::set<std::string> names;
   std::vector<Fragment> fragments;
 
-  if (!tokens.empty()) collectScope(tokens, 0, tokens.size(), "", names, nullptr, &fragments);
+  if (!tokens.empty()) collectScope(tokens, 0, tokens.size(), "", nullptr, nullptr, &fragments);
 
   return fragments;
 }
 void collectMacros(const std::vector<Token> &tokens, MacroTable &macros) {
-  std::set<std::string> names;
-  collectScope(tokens, 0, tokens.size(), "", names, &macros);
+  collectScope(tokens, 0, tokens.size(), "", nullptr, &macros);
+}
+void collectNamesAndMacros(const std::vector<Token> &tokens, std::set<std::string> &names, MacroTable &macros) {
+  collectScope(tokens, 0, tokens.size(), "", &names, &macros);
 }
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names) {
   return parse(std::move(tokens), names, MacroTable{});
@@ -3872,7 +3969,7 @@ Program parse(std::vector<Token> tokens, const std::set<std::string> &names, con
   return Parser(std::move(tokens), names, macros).parse();
 }
 Program parseKeeping(std::vector<Token> &tokens, const std::set<std::string> &names, const MacroTable &macros, bool written) {
-  Parser parser(std::move(tokens), names, macros);
+  Parser parser(std::move(tokens), names, macros, true);
 
   try {
     auto program = parser.parse(written);

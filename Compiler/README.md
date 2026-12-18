@@ -166,6 +166,13 @@ AArch64.
 
 ## Implemented subset
 
+The parser limits recursive syntax to 256 levels and expression tree depth
+to 512 levels so deeply nested input gets a diagnostic before it can exhaust
+the compiler stack. Long chains of operators or member accesses count toward
+expression depth. Splitting a chain into local variables reduces its depth. The
+preprocessor also limits nested `#if` blocks and parenthesized conditions
+to 256 levels.
+
 - Top-level functions with explicit supported numeric or `bool` parameters and returns,
   or omitted/explicit `void` returns. Forward calls and recursion work.
   `string`, `name`, `cstring`, and pointer parameters, locals, and returns
@@ -733,9 +740,13 @@ receiver, and each container reference parameter of a non-native function
 takes one after the reference. A table describes an object of one container as
 seen through one of its parent states: that state's offset within the object,
 whether it is the whole object, the tables of its own parents, and, for each overridable method name it can see, the final
-overrider, its receiver's offset, and its table. Calls on `this` load those
-slots and call indirectly, as do calls on a container reference parameter;
-calls on an object of known type, and base calls, are direct. Every module emits private copies of the tables it uses, as
+overrider, its receiver's offset, and its table. The table stores separate
+arrays of parent pointers and method slots, keeping the LLVM type used at
+each call site compact. Calls on `this` or a container reference normally
+load the method slot and call indirectly. An entry module can call directly
+when the receiver is a locally defined type with no derived types. Libraries
+keep virtual dispatch available to importers. Base calls and calls on
+objects of known type are direct. Every module emits private copies of the tables it uses, as
 `@"duck$vt.Cat"` and `@"duck$vt.Cat$1"` for the `Walker` state of
 `Cat : Animal, Walker`. Objects carry no hidden pointer, so container layouts
 are unchanged.
@@ -1300,11 +1311,20 @@ released when removed, replaced, or freed with their collection.
 
 A queue or stack is a ring buffer of element-sized slots that doubles when
 full, copying its elements in order from the head; a queue removes at the
-head and a stack at the back. A pair keeps entries (key, then value at a
-16-byte-aligned offset) in insertion order and finds keys by a linear scan,
-comparing `string`, `name`, and `big` keys by value and other keys bytewise
-after zero-filling them. The runtime is emitted module-locally from
-`CollectionRuntime.cpp`.
+head and a stack at the back. A pair keeps entries in insertion order and
+uses a hash index for expected constant-time lookup and insertion, plus
+the cost of hashing and comparing the key. It compares `string`, `name`,
+and `big` keys by value and other keys bytewise after zero-filling them.
+Removing the last entry takes constant time. Removing another entry
+shifts later entries and updates their positions in the index. The index
+stores one bucket head, chain link and cached hash per capacity slot
+(24 bytes). A key and value of at most eight bytes each share a 16-byte
+entry. Wider slots use 16-byte alignment. Modules that only need arrays,
+queues and stacks omit the pair runtime from `CollectionRuntime.cpp`.
+
+When upgrading from a compiler that used linear lookup, rebuild all Duck
+objects that exchange pairs or grids. The backing allocation now includes
+the index. Mixing old and new object files can corrupt memory.
 
 ## Multidimensional arrays and grids
 
@@ -1349,9 +1369,8 @@ are arrays of collections.
 `[-]`, coordinates are `int` values from `int.Min` to `int.Max`, and
 elements are the same plain values a queue or pair holds. A grid stores
 only the cells that were written, in a pair keyed by an `[N x int]`
-coordinate tuple compared bytewise, so lookups scan the stored cells
-linearly. A grid is a collection: it starts empty, is move-only, can be a
-container field, and is freed with its owner.
+coordinate tuple hashed and compared bytewise. A grid starts empty,
+is move-only, can be a container field, and is freed with its owner.
 
 - `g[x][y]` takes exactly as many coordinates as the grid has dimensions.
   Reading an unwritten cell gives the element default without storing it.
@@ -2134,9 +2153,9 @@ inside `${ }`, because mixing plain and atomic accesses would race:
 - a read is `load atomic ... seq_cst`, and `x = v` is `store atomic`
   (`makeStaticsAtomic` rewrites the lowered IR, and a `bool` goes through
   `i8`);
-- `x += v`, `x++`, and every other compound assignment is a compare-and-swap
-  loop (`atomicUpdate`), with `v` evaluated once before it, so no update is
-  lost.
+- Integer addition, subtraction and bitwise AND, OR and XOR use one
+  `atomicrmw`. Other compound assignments use a compare-and-swap loop.
+  In both cases `atomicUpdate` evaluates the operand once.
 
 `x = x + 1` touches `x` twice, so it is not atomic, and the diagnostic
 suggests `x += 1`. Atomic accesses rule out torn values and lost updates.
@@ -2314,10 +2333,11 @@ never reach the parser, which keeps them out of ordinary expressions.
 
 ## Macro expansion
 
-`collectMacros` captures each `macro` at file scope or in a container body as
+`collectNamesAndMacros` captures each `macro` at file scope or in a container body as
 tokens, across all units, so calls can precede definitions and cross files. A
 macro inside a function body is rejected. An unused body is never
-validated. The parser then replaces each call with generated tokens and keeps
+validated. The parser uses a gap buffer to replace each call with generated
+tokens without repeatedly shifting the rest of the file. It keeps
 parsing, so the normal grammar for that position validates the output:
 
 - Statement position: a `{ ... }` block holding one `#T name = argument` binding

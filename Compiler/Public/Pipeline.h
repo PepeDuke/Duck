@@ -92,6 +92,8 @@ using MacroTable = std::map<std::string, Macro>; // By qualified name.
 // Collects macros from file scope and container bodies across all units, so
 // calls may precede definitions and cross files.
 void collectMacros(const std::vector<Token> &tokens, MacroTable &macros);
+// The compiler needs both, so scan each scope only once.
+void collectNamesAndMacros(const std::vector<Token> &tokens, std::set<std::string> &names, MacroTable &macros);
 Program parse(std::vector<Token> tokens);
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names);
 Program parse(std::vector<Token> tokens, const std::set<std::string> &names, const MacroTable &macros);
@@ -301,6 +303,15 @@ enum class ExitCleanup : std::uint8_t { None, UserCode, Full };
 struct ConstantAnalyses;
 struct Symbols : std::map<std::string, Signature> {
   std::map<std::string, Record> records;
+  // Filled bottom-up after inline cycles have been rejected. Body workers
+  // only read these. Standalone stages can still query uncached symbols.
+  struct Layout {
+    uint64_t bytes = 0, alignment = 1, scalars = 0;
+    bool managed = false, destructible = false, zero = false, defaults = false;
+    std::optional<bool> runtime;
+  };
+  std::unordered_map<std::string, Layout> layouts;
+  Layout storage(const Type &type, const Token &at) const;
   std::map<std::string, EnumInfo> enums;
   std::map<std::string, StaticInfo> statics;
   ExitCleanup exitCleanup = ExitCleanup::Full;
@@ -411,6 +422,7 @@ struct Symbols : std::map<std::string, Signature> {
                         "func, containers, and arrays");
 
       validateType(element, token);
+      if (fixedArray(type)) storage(type, token);
       return;
     }
 
@@ -495,7 +507,7 @@ void resolveProperties(Symbols &symbols, const std::vector<const Program *> &pro
 void validateOverrides(const Symbols &symbols);
 // Resolves every [Name] attribute on a field or method to its enum member.
 void resolveAttributes(Symbols &symbols);
-void validateLayouts(const Symbols &symbols);
+void validateLayouts(const Symbols &symbols, std::vector<const Record *> *order = nullptr);
 // Static storage is initialized before Main from compile-time constants
 // only, so no initialization order exists to observe. Fills each value.
 void resolveStaticInitializers(Symbols &symbols);
@@ -901,9 +913,30 @@ struct EffectSet {
   // Whether running this and `o` in either order could be told apart.
   bool conflicts(const EffectSet &o) const {
     auto meet = [](const std::set<Resource> &a, const std::set<Resource> &b) {
-      for (const auto &x : a)
-        for (const auto &y : b)
-          if (x.overlaps(y)) return true;
+      if (a.empty() || b.empty()) return false;
+
+      // An & parameter (including this) can designate another parameter
+      // or part of a static. A local lives in this invocation alone.
+      // Statics sort before parameters, which sort before locals.
+      auto aliases = [](const std::set<Resource> &set, const Resource &first) {
+        if (first.kind == Resource::Local) return false;
+        for (const auto &r : set) {
+          if (r.kind == Resource::Local) break;
+          if (r.kind == Resource::Parameter &&
+              (first.kind == Resource::Static || first.parameter != r.parameter)) return true;
+        }
+        return false;
+      };
+      if (aliases(a, *b.begin()) || aliases(b, *a.begin())) return true;
+
+      // Resource paths are lexicographic. If neither is a prefix of the
+      // other, the smaller one cannot overlap any later path either.
+      auto x = a.begin(), y = b.begin();
+      while (x != a.end() && y != b.end()) {
+        if (x->overlaps(*y)) return true;
+        if (*x < *y) ++x;
+        else ++y;
+      }
 
       return false;
     };
@@ -934,7 +967,8 @@ SchedulingIndex indexScheduling(const Program &program, const Symbols &symbols);
 // Imported and native functions are unknown. A library (entry = false) can
 // have its methods overridden by importers, so its virtual calls are too.
 EffectTable summarizeEffects(const Program &program, const std::vector<FunctionAnalysis> &analyses,
-                             const Symbols &symbols, bool entry = true, const SchedulingIndex *index = nullptr);
+                             const Symbols &symbols, bool entry = true, const SchedulingIndex *index = nullptr,
+                             size_t workers = 0);
 // Fills each analysis's releaseFreeCalls: calls to functions of the program
 // whose bodies, and every body they call, release no tracked object they did
 // not create. A library (entry = false) can have its methods overridden by
@@ -1001,6 +1035,7 @@ struct FunctionIR {
   // Declarations by symbol of the intrinsics and C math functions Math calls use.
   std::map<std::string, std::string> mathImports;
   bool usesFileRuntime = false;
+  bool usesPairRuntime = false;
 };
 // What lowering a module's functions shares: each container's dispatch
 // names, dispatch table layout and visible fields. Every method of a
@@ -1009,12 +1044,14 @@ struct FunctionIR {
 // threads; the symbols must not change while it is in use.
 class LoweringContext {
 public:
-  explicit LoweringContext(const Symbols &symbols);
+  explicit LoweringContext(const Symbols &symbols, bool entry = false);
   ~LoweringContext();
   LoweringContext(const LoweringContext &) = delete;
   LoweringContext &operator=(const LoweringContext &) = delete;
   const std::vector<std::string> &dispatchNames(const std::string &record) const;
   const std::string &tableLayout(const std::string &record) const;
+  // Only an entry module can prove a local receiver has no derived types.
+  bool exactReceiver(const std::string &record) const;
   const std::vector<MemberPath> &visibleFields(const std::string &record) const;
 
 private:
@@ -1025,7 +1062,7 @@ private:
 FunctionIR lowerFunction(const Function &function, const Symbols &symbols,
                          const FunctionAnalysis &analysis, const LoweringContext *context = nullptr);
 // Makes each plain load and store of these statics atomic in lowered IR.
-// Compound updates of them are already lowered as compare-and-swap loops.
+// Compound updates are already atomic (atomicrmw or compare-and-swap).
 void makeStaticsAtomic(std::string &ir, const std::set<std::string> &statics, const Symbols &symbols);
 // nativeSymbols lists symbols already declared by the program, so runtime
 // imports are not declared twice.
@@ -1049,6 +1086,7 @@ std::string textRuntimeIR();
 // The native entry that builds Main's argument array.
 std::string entryArgumentsIR(Target target = HostTarget);
 std::string collectionRuntimeIR();
+std::string pairRuntimeIR();
 std::string collectionBigKeyIR();
 std::string heapRuntimeIR();
 // (string)n and (name)n for numbers. Emitted through the math imports.

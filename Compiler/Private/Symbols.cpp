@@ -876,6 +876,7 @@ Symbols::const_iterator Symbols::findMethod(const std::string &record, const std
   return end();
 }
 bool Symbols::managedRecord(const std::string &record) const {
+  if (const auto it = layouts.find(record); it != layouts.end()) return it->second.managed;
   for (const auto &field : records.at(record).fields)
     if (managed(field.type) || field.type.role == Type::Owner) return true;
 
@@ -950,6 +951,7 @@ bool Symbols::zeroDefault(const Type &type) const {
     return !type.depth && (numeric(type) || type == Type::Bool || type == Type::Char || enumValue(type) ||
                            decimalValue(type) || calendarValue(type));
 
+  if (const auto it = layouts.find(type.record); it != layouts.end()) return it->second.zero;
   if (!constructors(type.record).empty() || !constructors(type.record, true).empty() || destructible(type.record))
     return false;
 
@@ -959,6 +961,7 @@ bool Symbols::zeroDefault(const Type &type) const {
   return true;
 }
 bool Symbols::destructible(const std::string &record) const {
+  if (const auto it = layouts.find(record); it != layouts.end()) return it->second.destructible;
   if (count(destructorKey(record))) return true;
 
   for (const auto &field : records.at(record).fields)
@@ -990,6 +993,7 @@ bool Symbols::runsUserCode(const Type &type) const {
 // Constructors run during construction, so a container with any, in itself,
 // a nested container, or a parent, is built at run time.
 bool Symbols::runtimeDefaults(const std::string &record) const {
+  if (const auto it = layouts.find(record); it != layouts.end() && it->second.runtime) return *it->second.runtime;
   if (!constructors(record).empty() || !constructors(record, true).empty()) return true;
 
   for (const auto &field : records.at(record).fields)
@@ -1323,33 +1327,66 @@ void validateOverrides(const Symbols &symbols) {
   }
 }
 namespace {
-void validateLayout(const Symbols &symbols, const Record &record,
-                    std::set<std::string> &active, std::set<std::string> &complete) {
-  if (complete.count(record.name.text)) return;
+// A layout embeds every fixed dimension inline. Construction follows those
+// same edges and also owners built eagerly. Check both graphs iteratively:
+// a long cycle may otherwise exhaust the compiler stack before it is found.
+void validateRecordGraph(const Symbols &symbols, bool construction, std::vector<const Record *> *order = nullptr) {
+  enum State { Visiting, Complete };
+  struct Frame {
+    const Record *record;
+    size_t index;
+    const Parameter *owner; // Last eager field on the current path.
+  };
+  std::map<const Record *, State> seen;
+  std::vector<Frame> stack;
+  for (const auto &[name, root] : symbols.records) {
+    (void)name;
+    if (!seen.emplace(&root, Visiting).second) continue;
+    stack.push_back({&root, 0, nullptr});
+    while (!stack.empty()) {
+      auto &frame = stack.back();
+      if (frame.index == frame.record->fields.size()) {
+        seen.at(frame.record) = Complete;
+        if (order) order->push_back(frame.record);
+        stack.pop_back();
+        continue;
+      }
 
-  active.insert(record.name.text);
+      const auto &field = frame.record->fields[frame.index++];
+      if (!construction) symbols.validateType(field.type, field.name);
 
-  for (const auto &field : record.fields) {
-    symbols.validateType(field.type, field.name);
-    // A fixed array stores its elements inline, like a nested container.
-    const auto inline_ = fixedArray(field.type) ? *field.type.element : field.type;
+      const Type *next = &field.type;
+      while (fixedArray(*next)) next = next->element.get();
+      const auto *owner = frame.owner;
+      if (construction && field.type.role == Type::Owner && field.initializer &&
+          field.initializer->kind == ExprKind::Call && recordValue(field.initializer->castType)) {
+        next = &field.initializer->castType;
+        owner = &field;
+      }
+      if (!recordValue(*next)) continue;
+      const auto found = symbols.records.find(next->record);
+      if (found == symbols.records.end()) continue;
+      const auto *record = &found->second;
+      const auto [it, added] = seen.emplace(record, Visiting);
+      if (added) {
+        stack.push_back({record, 0, owner});
+        continue;
+      }
+      if (it->second == Complete) continue;
 
-    if (recordValue(inline_)) {
-      if (active.count(inline_.record)) fail(field.name, "recursive container field requires a pointer");
-
-      validateLayout(symbols, symbols.records.at(inline_.record), active, complete);
+      if (!owner) fail(field.name, "recursive container field requires a pointer");
+      // The final edge might be an inline field. Point to the owner
+      // responsible for recursion, wherever it was along the cycle.
+      const auto &target = owner->initializer->castType.record;
+      fail(owner->name, "owning field '" + owner->name.text + "' would build '" + target +
+                            "' without end; declare it empty, as in " + target + "* " + owner->name.text +
+                            " :: null");
     }
   }
-
-  active.erase(record.name.text);
-  complete.insert(record.name.text);
 }
 } // namespace
-void validateLayouts(const Symbols &symbols) {
-  std::set<std::string> active, complete;
-
-  for (const auto &[name, record] : symbols.records)
-    validateLayout(symbols, record, active, complete);
+void validateLayouts(const Symbols &symbols, std::vector<const Record *> *order) {
+  validateRecordGraph(symbols, false, order);
 
   // Managed storage has a compiler-private layout and reference counts that
   // native code would bypass, so it never crosses a native boundary.
@@ -1388,41 +1425,7 @@ void validateNativeSymbols(const Symbols &symbols) {
   }
 }
 void validateLifetimes(const Symbols &symbols) {
-  // An owning field built with its container runs that construction again for
-  // every object it creates, so such fields cannot lead back to the container.
-  std::set<std::string> building, built;
-  std::function<void(const std::string &)> visit = [&](const std::string &name) {
-    if (built.count(name)) return;
-
-    building.insert(name);
-
-    for (const auto &field : symbols.records.at(name).fields) {
-      Type next = field.type;
-
-      while (fixedArray(next)) next = *next.element;
-
-      const bool eager = field.type.role == Type::Owner && field.initializer && field.initializer->kind == ExprKind::Call &&
-                         recordValue(field.initializer->castType);
-
-      if (eager) next = field.initializer->castType;
-      if (!recordValue(next) || !symbols.records.count(next.record)) continue;
-
-      if (eager && building.count(next.record))
-        fail(field.name, "owning field '" + field.name.text + "' would build '" + next.record +
-                             "' without end; declare it empty, as in " + next.record + "* " + field.name.text +
-                             " :: null");
-
-      visit(next.record);
-    }
-
-    building.erase(name);
-    built.insert(name);
-  };
-
-  for (const auto &[name, record] : symbols.records) {
-    (void)record;
-    visit(name);
-  }
+  validateRecordGraph(symbols, true);
 
   for (const auto &[name, record] : symbols.records)
     for (const auto &field : record.fields) {

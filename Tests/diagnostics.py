@@ -59,6 +59,40 @@ class Diagnostics(unittest.TestCase):
         output = self.errors('M\n#{\n    macro Bad()\n    {\n        Print(missing)\n    }\n}\nMain()\n{\n    M.Bad()\n}\n')
         self.assertRegex(output, r"(?s)error: unknown variable 'missing'\n.*\^~+\n  note: in expansion of macro 'M\.Bad'")
 
+    def test_macro_argument_needs_matching_paren(self):
+        source = 'macro Identity(int x) { x }\nMain() { Print(Identity(2]) }\n'
+        self.assertIn("expected ')' after macro arguments", self.errors(source))
+
+    def test_excessive_nesting_reports_a_diagnostic(self):
+        for source in (
+            'Main() { Print(' + '1 + ' * 2000 + '1) }\n',
+            'Main() { Print(' + '!' * 2000 + 'true) }\n',
+            'Main() { ' + 'if true ' * 2000 + 'Print(1) }\n',
+            'Main() { int ' + '[1]' * 2000 + ' cells }\n',
+            'X #{\n' * 2000 + '}\n' * 2000,
+            '#define FLAG ' + '(' * 2000 + 'true' + ')' * 2000 + '\n',
+            '#if true {\n' * 2000 + '}\n' * 2000,
+        ):
+            with self.subTest(prefix=source[:30]):
+                self.assertIn('nesting limit exceeded', self.errors(source))
+
+    def test_invalid_sql_utf8(self):
+        with tempfile.TemporaryDirectory() as work:
+            pathlib.Path(work, 'case.dk').write_bytes(b'Main() { Print(SQL"SELECT \'\xff\'") }\n')
+            result = subprocess.run([self.compiler, 'case.dk', '-o', 'out.ll'], cwd=work, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b'invalid UTF-8 in text literal', result.stderr)
+            self.assertFalse(pathlib.Path(work, 'out.ll').exists())
+
+    def test_define_negation_overflow(self):
+        with tempfile.TemporaryDirectory() as work:
+            pathlib.Path(work, 'case.dk').write_text('#define N -LOWEST\nMain() {}\n')
+            result = subprocess.run([self.compiler, '--define', 'LOWEST=-9223372036854775808',
+                                     'case.dk', '-o', 'out.ll'], cwd=work, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b'out of range for int64', result.stderr)
+            self.assertFalse(pathlib.Path(work, 'out.ll').exists())
+
     def test_no_source_line_without_a_location(self):
         self.assertEqual(self.errors('int F() { return 1 }\n'),
                          'case.dk:1:1: error: program requires Main(); add Main() { ... }, or compile with --library\n')

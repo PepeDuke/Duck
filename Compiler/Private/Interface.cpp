@@ -1,5 +1,8 @@
 #include "Pipeline.h"
+#include <charconv>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace duck {
 namespace {
@@ -7,32 +10,26 @@ using Position = std::pair<int, int>; // line, column
 
 Position at(const Token &t) { return {t.line, t.column}; }
 
-bool inside(const Token &t, const Function &f) {
-  return t.source == f.bodyOpen.source && at(f.bodyOpen) < at(t) && at(t) < at(f.bodyClose);
-}
+using MarkupPositions = std::set<std::pair<SourceId, Position>>;
 
 // Whether an importer reads this function's body. collectSymbols works out
 // which heap pointer parameters never escape from the body, the parser and
 // resolveReturnRoles work out whether a pointer result hands over ownership,
 // and markup in a body can add fields to the containers it names.
-bool bodyNeeded(const Function &f, const Program &unit) {
+bool bodyNeeded(const Function &f, const MarkupPositions &markup) {
   if (f.bodyOpen.text != Tok::LeftBrace || f.bodyClose.text != Tok::RightBrace || f.bodyOpen.origin || f.bodyClose.origin) return true;
   if (f.result.depth) return true;
 
   for (const auto &p : f.params)
     if (p.type.depth && !p.reference) return true;
 
-  for (const auto &host : unit.markupHosts)
-    if (inside(host, f)) return true;
-
-  for (const auto &value : unit.markupValues)
-    if (inside(value.tag, f)) return true;
-
-  return false;
+  const auto next = markup.upper_bound({f.bodyOpen.source, at(f.bodyOpen)});
+  return next != markup.end() && next->first == f.bodyOpen.source && next->second < at(f.bodyClose);
 }
 
 void writeNumber(std::string &out, long long n) {
-  out += std::to_string(n);
+  char digits[24];
+  out.append(digits, std::to_chars(digits, digits + sizeof digits, n).ptr);
   out += ' ';
 }
 
@@ -51,27 +48,34 @@ public:
     i += word.size();
   }
 
-  long long number() {
-    bool negative = i < text.size() && text[i] == '-';
-    if (negative) ++i;
-    if (i >= text.size() || text[i] < '0' || text[i] > '9') bad();
-
-    long long n = 0;
-
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') n = n * 10 + (text[i++] - '0');
-
-    if (i >= text.size() || (text[i] != ' ' && text[i] != '\n')) bad();
-    ++i;
-    return negative ? -n : n;
+  size_t number() {
+    size_t n;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data() + i, end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr == end || (*parsed.ptr != ' ' && *parsed.ptr != '\n')) bad();
+    i = size_t(parsed.ptr - text.data()) + 1;
+    return n;
   }
 
-  std::string bytes() {
+  int position() {
+    const auto n = number();
+    if (n > size_t(std::numeric_limits<int>::max())) bad();
+    return int(n);
+  }
+
+  size_t count(size_t minimumBytes) {
+    const auto n = number();
+    if (n > (text.size() - i) / minimumBytes) bad();
+    return n;
+  }
+
+  std::string_view bytes() {
     const auto length = number();
 
-    if (length < 0 || i + size_t(length) + 1 > text.size() || text[i + size_t(length)] != '\n') bad();
+    if (length >= text.size() - i || text[i + length] != '\n') bad();
 
-    std::string result = text.substr(i, size_t(length));
-    i += size_t(length) + 1;
+    const auto result = std::string_view(text).substr(i, length);
+    i += length + 1;
     return result;
   }
 
@@ -81,9 +85,12 @@ public:
 
 std::vector<Token> interfaceTokens(std::vector<Token> tokens, const Program &unit) {
   std::map<Position, Position> skipped; // A dropped body's '{' to its '}'.
+  MarkupPositions markup;
+  for (const auto &host : unit.markupHosts) markup.emplace(host.source, at(host));
+  for (const auto &value : unit.markupValues) markup.emplace(value.tag.source, at(value.tag));
 
   auto consider = [&](const Function &f) {
-    if (!bodyNeeded(f, unit)) skipped.emplace(at(f.bodyOpen), at(f.bodyClose));
+    if (!bodyNeeded(f, markup)) skipped.emplace(at(f.bodyOpen), at(f.bodyClose));
   };
 
   for (const auto &f : unit) consider(f);
@@ -117,7 +124,7 @@ std::vector<Token> interfaceTokens(std::vector<Token> tokens, const Program &uni
     k = close - 1;
   }
 
-  tokens.erase(tokens.begin() + long(kept), tokens.end());
+  tokens.resize(kept);
   return tokens;
 }
 
@@ -147,7 +154,9 @@ std::string writeInterface(const std::string &key, const std::vector<std::vector
 
       if (t.text.kind() == Tok::Literal) {
         const std::string &text = t.text;
-        out += std::to_string(text.size()) + ' ' + text + '\n';
+        writeNumber(out, static_cast<long long>(text.size()));
+        out += text;
+        out += '\n';
       } else
         out.back() = '\n';
     }
@@ -161,29 +170,36 @@ std::vector<InterfaceFile> readInterface(const std::string &text, const std::str
   in.expectWord("duck-interface 2\nkey ");
   key = in.bytes();
   in.expectWord("files ");
-  const auto count = in.number();
+  // Even an empty file needs "0 <newline>0<newline>". Each token needs
+  // four numbers and separators. Validate before reserving from disk data.
+  const auto count = in.count(5);
   std::vector<InterfaceFile> files;
-
-  TokenTextCache cache;
-
-  for (long long f = 0; f < count; ++f) {
+  files.reserve(count);
+  std::unordered_map<std::string_view, TokenText> cache;
+  for (size_t f = 0; f < count; ++f) {
     InterfaceFile file;
     file.source = in.bytes();
-    const auto tokens = in.number();
-    file.tokens.reserve(size_t(tokens));
+    const auto tokens = in.count(8);
+    file.tokens.reserve(tokens);
 
-    for (long long k = 0; k < tokens; ++k) {
+    for (size_t k = 0; k < tokens; ++k) {
       Token t;
-      t.line = int(in.number());
-      t.column = int(in.number());
+      t.line = in.position();
+      t.column = in.position();
       const auto flags = in.number();
+      if (flags != 0 && flags != 1 && flags != 3) in.bad();
       t.string = flags & 1;
       t.character = flags & 2;
       const auto kind = in.number();
 
-      if (kind < 0 || kind >= static_cast<long long>(Tok::Count)) in.bad();
+      if (kind >= static_cast<size_t>(Tok::Count)) in.bad();
 
-      t.text = kind == static_cast<long long>(Tok::Literal) ? cache.intern(in.bytes()) : TokenText(static_cast<Tok>(kind));
+      if (kind == static_cast<size_t>(Tok::Literal)) {
+        const auto bytes = in.bytes();
+        const auto [it, added] = cache.try_emplace(bytes);
+        if (added) it->second = TokenText::intern(bytes);
+        t.text = it->second;
+      } else t.text = TokenText(static_cast<Tok>(kind));
       file.tokens.push_back(std::move(t));
     }
 

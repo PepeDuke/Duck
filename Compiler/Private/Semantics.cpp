@@ -311,7 +311,8 @@ class Analyzer {
   Type result;
   const Expr *ownerDestination = nullptr;
   // Finding what a function's returns can be, before callers are analyzed.
-  bool probing = false, probedOwns = false, probedLends = false;
+  std::set<const Signature *> *roleInputs = nullptr;
+  bool probedOwns = false, probedLends = false;
   std::string container;
   Usings usings; // Directives visible where the analyzed code was written.
   bool method = false;
@@ -2121,7 +2122,8 @@ class Analyzer {
                         "' of a constant; its accessors may modify it");
   }
   struct PendingProperty : std::runtime_error {
-    PendingProperty() : std::runtime_error("property type pending") {}
+    const std::string &key; // Owned by the symbol table.
+    explicit PendingProperty(const std::string &target) : std::runtime_error("property type pending"), key(target) {}
   };
   Symbols::const_iterator accessor(const Expr &e, const std::string &owner, const std::string &kind,
                                    std::vector<size_t> &path) {
@@ -2139,7 +2141,7 @@ class Analyzer {
 
     requireAccess(found, e.token);
 
-    if (found->second.inferred) throw PendingProperty();
+    if (found->second.inferred) throw PendingProperty(found->first);
 
     path = member.indices;
     return found;
@@ -2511,6 +2513,7 @@ class Analyzer {
     if (!signature.nativeSymbol.empty())
       fail(e.token, "native function '" + path + "' cannot be a func value; pass &" + path + " as a callback");
 
+    if (roleInputs && signature.result.depth == 1) roleInputs->insert(&signature);
     if (signature.result.role != Type::Raw)
       fail(e.token, "a function that returns ownership cannot be a func value");
 
@@ -3322,6 +3325,9 @@ class Analyzer {
     requireAccess(found, e.token);
     analysis.callTargets[&e] = found->first;
     const auto &signature = found->second;
+    // Record before any check that could abort a probe. A caller blocked
+    // on receiving ownership must be retried when the callee settles.
+    if (roleInputs && signature.result.depth == 1) roleInputs->insert(&signature);
 
     if (signature.result.role == Type::Owner && ownerDestination != &e)
       fail(e.token, "receive an owning function result with : or ::");
@@ -5007,7 +5013,7 @@ class Analyzer {
       return true;
     }
 
-    if (s.expr && frames.empty() && (result.role == Type::Owner || (probing && result.depth == 1))) return checkTrackedReturn(s);
+    if (s.expr && frames.empty() && (result.role == Type::Owner || (roleInputs && result.depth == 1))) return checkTrackedReturn(s);
     if (s.expr) requireComplete(*s.expr);
 
     requireCompleteScopes(0);
@@ -5050,7 +5056,7 @@ class Analyzer {
     ownerDestination = nullptr;
     const auto *called = calledFunction(*s.expr);
 
-    if (probing) {
+    if (roleInputs) {
       probedOwns = probedOwns || (called && called->owns);
       probedLends = probedLends || (called ? called->lends : type.role != Type::Raw);
       return true;
@@ -5537,8 +5543,8 @@ public:
   void shareFields(AnalysisContext *context) { shared = context ? context->shared.get() : nullptr; }
   // What the function's returns can hand back, as far as is known so far: a
   // body that does not analyze yet is reported by its real analysis later.
-  std::pair<bool, bool> probeReturns(const Function &function) {
-    probing = true;
+  std::pair<bool, bool> probeReturns(const Function &function, std::set<const Signature *> &inputs) {
+    roleInputs = &inputs;
 
     try {
       run(function);
@@ -5549,12 +5555,13 @@ public:
   }
   // The type an untyped getter's expression produces, or Void while it
   // reads another property whose type is not known yet.
-  Type inferGetter(const Function &getter) {
+  Type inferGetter(const Function &getter, const std::string *&dependency) {
     inferring = true;
 
     try {
       run(getter);
-    } catch (const PendingProperty &) {
+    } catch (const PendingProperty &pending) {
+      dependency = &pending.key;
       return Type::Void;
     }
 
@@ -5695,34 +5702,39 @@ void resolveProperties(Symbols &symbols, const std::vector<const Program *> &pro
       }
   };
 
-  // Untyped getters take their expression's type. One may read another
-  // untyped property, so repeat until every type is known.
-  for (bool progress = true; progress;) {
-    progress = false;
-    std::string waiting;
-    const Token *at = nullptr;
+  // Retry a blocked getter only when the property it read gets its type.
+  // A forward chain thus takes two visits per getter instead of a full
+  // pass over the remaining getters for each link in the chain.
+  std::vector<const Function *> pending;
+  std::map<std::string, std::vector<const Function *>> readers;
+  for (const auto *f : accessors)
+    if (f->inferred && memberName(f->name.text)[0] == 'g') pending.push_back(f);
 
-    for (const auto *f : accessors) {
-      if (!f->inferred || memberName(f->name.text)[0] != 'g') continue;
-
-      const auto type = Analyzer(symbols, Type::Void).inferGetter(*f);
-
-      if (type == Type::Void) {
-        waiting = propertyName(f->name.text);
-        at = &f->name;
-        continue;
-      }
-
-      f->result = type;
-      f->inferred = false;
-      update(*f);
-      progress = true;
+  AnalysisContext context;
+  for (size_t next = 0; next < pending.size(); ++next) {
+    const auto *f = pending[next];
+    const std::string *dependency = nullptr;
+    Analyzer analyzer(symbols, Type::Void);
+    analyzer.shareFields(&context);
+    const auto type = analyzer.inferGetter(*f, dependency);
+    if (type == Type::Void) {
+      if (dependency) readers[*dependency].push_back(f);
+      continue;
     }
 
-    if (!progress && at)
-      fail(*at, "cannot infer the type of property '" + waiting +
-                    "': its getter reads a property whose type is not known yet; declare one of them "
-                    "with a type, as in int " + waiting + ": ...");
+    f->result = type;
+    f->inferred = false;
+    update(*f);
+    if (const auto waiting = readers.find(f->name.text); waiting != readers.end())
+      pending.insert(pending.end(), waiting->second.begin(), waiting->second.end());
+  }
+  for (auto it = accessors.rbegin(); it != accessors.rend(); ++it) {
+    const auto &f = **it;
+    if (!f.inferred || memberName(f.name.text)[0] != 'g') continue;
+    const auto waiting = propertyName(f.name.text);
+    fail(f.name, "cannot infer the type of property '" + waiting +
+                     "': its getter reads a property whose type is not known yet; declare one of them "
+                     "with a type, as in int " + waiting + ": ...");
   }
 
   // An untyped setter takes its container's getter's type; a typed one
@@ -5787,20 +5799,36 @@ void resolveReturnRoles(Symbols &symbols, const std::vector<const Program *> &pr
   for (const auto *f : candidates)
     if (f->result.role == Type::Owner) update(*f, true, false);
 
-  // A function can return another's result, so repeat until nothing changes.
-  for (bool progress = true; progress;) {
-    progress = false;
+  // A return may forward another function's result. Each signature can
+  // gain ownership and lending once each. Revisit only callers that read
+  // it, including probes that failed before reaching all their returns.
+  std::map<const Signature *, std::set<size_t>> readers;
+  std::vector<size_t> pending;
+  std::vector<char> queued(candidates.size(), 1);
+  for (size_t i = 0; i < candidates.size(); ++i) pending.push_back(i);
 
-    for (const auto *f : candidates) {
-      const auto &known = symbols.at(f->name.text);
-      const auto [owns, lends] = Analyzer(symbols, f->result).probeReturns(*f);
-      const bool allOwns = known.owns || owns, allLends = known.lends || lends;
+  AnalysisContext context;
+  for (size_t next = 0; next < pending.size(); ++next) {
+    const auto i = pending[next];
+    queued[i] = 0;
+    const auto *f = candidates[i];
+    const auto &known = symbols.at(f->name.text);
+    std::set<const Signature *> inputs;
+    Analyzer analyzer(symbols, f->result);
+    analyzer.shareFields(&context);
+    const auto [owns, lends] = analyzer.probeReturns(*f, inputs);
+    for (const auto *input : inputs) readers[input].insert(i);
 
-      if (allOwns == known.owns && allLends == known.lends) continue;
+    const bool allOwns = known.owns || owns, allLends = known.lends || lends;
+    if (allOwns == known.owns && allLends == known.lends) continue;
 
-      update(*f, allOwns, allLends);
-      progress = true;
-    }
+    update(*f, allOwns, allLends);
+    if (const auto affected = readers.find(&known); affected != readers.end())
+      for (const auto caller : affected->second)
+        if (!queued[caller]) {
+          queued[caller] = 1;
+          pending.push_back(caller);
+        }
   }
 }
 static std::optional<std::string> constantOf(Symbols &symbols, const std::string &qualified, const Expr &e, const Type &type,

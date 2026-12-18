@@ -8,13 +8,18 @@ namespace duck {
 // spent since the previous phase mark, to find which stage of a slow compile
 // takes the time. Without it, a mark costs one cached check.
 // Set at startup, so the first phase includes everything before it.
-inline auto phaseStart = std::chrono::steady_clock::now();
+inline const auto processStart = std::chrono::steady_clock::now();
+inline thread_local auto phaseStart = processStart;
 
 inline bool timingEnabled() {
 #ifdef _MSC_VER
-#pragma warning(suppress : 4996) // Only checks whether the variable is set.
+#pragma warning(push)
+#pragma warning(disable : 4996) // Only checks whether the variable is set.
 #endif
   static const bool enabled = std::getenv("DUCKC_TIMINGS") != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
   return enabled;
 }
 

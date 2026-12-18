@@ -54,14 +54,18 @@ constexpr std::uint32_t LiteralBlockBits = 12, LiteralBlockSize = 1u << LiteralB
 std::unique_ptr<std::string[]> literalBlocks[LiteralBlocks];
 
 // What only interning touches. The index of each text is in the shard its hash
-// picks, so threads lexing different files seldom want the same lock. A new
-// text also takes the lock for the next index, always after its shard's.
+// picks, so threads lexing different files seldom want the same lock.
+// Each shard reserves a small run of indices at once to keep unique names
+// in different files from serializing on the counter.
 struct LiteralTable {
   static constexpr size_t Shards = 64;
+  static constexpr std::uint32_t Run = LiteralBlockSize / Shards;
+  static_assert(Run && LiteralBlockSize % Run == 0, "an index run fits in one literal block");
 
   struct Shard {
     std::mutex lock;
     std::unordered_map<std::string_view, std::uint32_t> ids; // Views into literalBlocks.
+    std::uint32_t next = 0, end = 0;
   };
 
   Shard shards[Shards];
@@ -69,10 +73,11 @@ struct LiteralTable {
   std::uint32_t count = 0;
 };
 
-// The literals this thread met last, by a hash of their text: one more than
-// each index, or 0. Most names repeat, and one found here needs no lock, which
-// is what lets files be lexed at the same time.
+// The token texts this thread met last, by hash. Zero is unused. Fixed
+// spellings keep their Tok number, literals start at Tok::Count. Cache hits
+// need neither a per-file table nor any shared hash table lookup.
 constexpr size_t RecentLiterals = 1u << 13;
+constexpr auto FirstLiteral = static_cast<std::uint32_t>(Tok::Count);
 thread_local std::uint32_t recentLiterals[RecentLiterals];
 
 LiteralTable &literalTable() {
@@ -90,9 +95,9 @@ const std::string *spellings() {
   return table;
 }
 
-const std::unordered_map<std::string, Tok> &spellingKinds() {
+const std::unordered_map<std::string_view, Tok> &spellingKinds() {
   static const auto kinds = [] {
-    std::unordered_map<std::string, Tok> map;
+    std::unordered_map<std::string_view, Tok> map;
 #define DUCK_TOKEN_KIND(name, text) map.emplace(text, Tok::name);
     DUCK_TOKEN_SPELLINGS(DUCK_TOKEN_KIND)
 #undef DUCK_TOKEN_KIND
@@ -108,42 +113,49 @@ const std::string &TokenText::literalText(std::uint32_t literal) {
 
 const std::string &TokenText::spelling(Tok kind) { return spellings()[static_cast<size_t>(kind)]; }
 
-TokenText TokenText::intern(const std::string &text) {
-  if (const auto found = spellingKinds().find(text); found != spellingKinds().end()) return TokenText(found->second);
-
-  const auto hash = std::hash<std::string>()(text);
+TokenText TokenText::intern(std::string_view text) {
+  const auto hash = std::hash<std::string_view>()(text);
   auto &recent = recentLiterals[hash % RecentLiterals];
 
-  if (recent && literalText(recent - 1) == text) return TokenText(Tok::Literal, recent - 1);
+  if (recent >= FirstLiteral) {
+    if (literalText(recent - FirstLiteral) == text) return TokenText(Tok::Literal, recent - FirstLiteral);
+  } else if (recent && spelling(static_cast<Tok>(recent)) == text)
+    return TokenText(static_cast<Tok>(recent));
+
+  const auto &kinds = spellingKinds();
+
+  if (const auto found = kinds.find(text); found != kinds.end()) {
+    recent = static_cast<std::uint32_t>(found->second);
+    return TokenText(found->second);
+  }
 
   auto &table = literalTable();
   auto &shard = table.shards[(hash / RecentLiterals) % LiteralTable::Shards];
   std::lock_guard<std::mutex> guard(shard.lock);
 
   if (const auto found = shard.ids.find(text); found != shard.ids.end()) {
-    recent = found->second + 1;
+    recent = found->second + FirstLiteral;
     return TokenText(Tok::Literal, found->second);
   }
 
-  std::uint32_t id;
-  std::string *stored;
-
-  {
+  if (shard.next == shard.end) {
     std::lock_guard<std::mutex> counting(table.countLock);
-    id = table.count;
-    const auto block = id >> LiteralBlockBits;
+    const auto block = table.count >> LiteralBlockBits;
 
     if (block >= LiteralBlocks) throw std::logic_error("too many distinct token texts");
 
     if (!literalBlocks[block]) literalBlocks[block].reset(new std::string[LiteralBlockSize]);
 
-    stored = &literalBlocks[block][id & (LiteralBlockSize - 1)];
-    ++table.count;
+    shard.next = table.count;
+    table.count += LiteralTable::Run;
+    shard.end = table.count;
   }
 
-  *stored = text;
-  shard.ids.emplace(*stored, id);
-  recent = id + 1;
+  const auto id = shard.next++;
+  auto &stored = literalBlocks[id >> LiteralBlockBits][id & (LiteralBlockSize - 1)];
+  stored = text;
+  shard.ids.emplace(stored, id);
+  recent = id + FirstLiteral;
   return TokenText(Tok::Literal, id);
 }
 
@@ -192,8 +204,7 @@ class Lexer {
   const char *lineStart; // A column is the distance from here, plus one.
   int line = 1;
   std::vector<Token> out;
-  std::string text; // A text literal's decoded bytes, or a word's or number's to intern.
-  TokenTextCache cache;
+  std::string text; // A text literal's decoded bytes.
   std::vector<Comment> *const comments; // Null when nobody asked for them.
 
   Token tokenAt(const char *at, TokenText kind = Tok::Empty) const {
@@ -216,15 +227,14 @@ class Lexer {
 
   // A byte that starts no token is a one-byte literal; the parser rejects it.
   void oneByte() {
-    text.assign(1, *p);
-    emit(p, cache.intern(text));
+    emit(p, TokenText::intern(std::string_view(p, 1)));
     ++p;
   }
 
   // An error in the token being read shows the text read so far, as the
   // source line printer needs a token with text.
   [[noreturn]] void failAt(Token t, const std::string &soFar, const std::string &message) {
-    t.text = cache.intern(soFar);
+    t.text = TokenText::intern(soFar);
     fail(t, message);
   }
 
@@ -270,14 +280,13 @@ class Lexer {
     while (identifierBytes(*++p)) {
     }
 
-    text.assign(start, p);
-    Token t = tokenAt(start, cache.intern(text));
+    Token t = tokenAt(start, TokenText::intern(std::string_view(start, p - start)));
 
     // SQL"..." is a text literal of DB SQL, checked as it is read.
     if (t.text == Tok::Sql && *p == '"') return sqlLiteral();
 
     if (t.text == Tok::Struct || t.text == Tok::Class)
-      fail(t, "'" + text + "' is reserved in Duck. Use the container name directly");
+      fail(t, "'" + t.text + "' is reserved in Duck. Use the container name directly");
 
     out.push_back(std::move(t));
   }
@@ -313,8 +322,7 @@ class Lexer {
 
     while (identifierBytes(*p)) ++p;
 
-    text.assign(start, p);
-    emit(start, cache.intern(text));
+    emit(start, TokenText::intern(std::string_view(start, p - start)));
   }
 
   void unicodeEscape(const Token &t, int count) {
@@ -392,7 +400,7 @@ class Lexer {
     }
 
     ++p;
-    t.text = cache.intern(text);
+    t.text = TokenText::intern(text);
 
     // ASCII text is valid as it is; anything else is decoded to be checked.
     const bool ascii = std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
@@ -450,10 +458,10 @@ class Lexer {
     ++p;
     const bool ascii = std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
 
+    t.text = TokenText::intern(text);
     if (!ascii) decodeUTF8(t);
 
     checkSql(t, where);
-    t.text = cache.intern(text);
     out.push_back(std::move(t));
   }
 

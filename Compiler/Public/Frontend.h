@@ -65,11 +65,11 @@ struct FrontendOptions {
   // others still load, one source for each input, but as a compile reads them.
   bool keepGoing = false;
   bool names = false; // Fill Program::written of every source that is not a dependency.
-  // Threads that read, lex and parse.
+  // Threads that read, lex and parse. Zero falls back to one.
   size_t workers = 4;
   // Called on the worker thread that read and lexed source file i, with its
   // text and comments. Not called for an interface, nor, unless tolerant, for
-  // a file that failed. It must not throw.
+  // a file that failed. A thrown exception is reported as a file failure.
   std::function<void(size_t i, const SourceFile &source, const std::string &text)> lexed;
 };
 
@@ -115,6 +115,7 @@ private:
   size_t nextFile = 0, lexedFiles = 0, nextSource = 0, parsedSources = 0;
   bool parsing = false, wantInterface = false, keepTokens = false, stopping = false;
 
+  void stopWorkers();
   void work();
   std::vector<SourceFile> lex(size_t i, std::string &buffer);
   void parse(SourceFile &source, ParsedSource &result);

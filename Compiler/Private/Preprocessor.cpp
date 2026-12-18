@@ -36,6 +36,8 @@ public:
 
 private:
   Coverage *all;
+  static constexpr unsigned MaxNesting = 256;
+  unsigned parentheses = 0, conditionals = 0;
 
   bool punct(size_t k, Tok kind) const { return k < in.size() && !in[k].string && in[k].text == kind; }
   bool directive(size_t k, Tok word) const { return punct(k, Tok::Hash) && punct(k + 1, word); }
@@ -102,7 +104,9 @@ private:
     const auto &t = in[cursor];
 
     if (accept(Tok::LeftParen)) {
+      if (++parentheses > MaxNesting) fail(t, "preprocessor expression nesting limit exceeded");
       auto value = logicalOr();
+      --parentheses;
 
       if (!accept(Tok::RightParen)) fail(current(), "expected ')' in #define or #if expression");
 
@@ -137,27 +141,25 @@ private:
             "and a project's flags are those in its [defines]");
   }
   Constant unary() {
-    const auto &t = current();
+    const auto start = cursor;
+    while (at(Tok::Bang) || at(Tok::Minus)) ++cursor;
+    auto last = cursor;
+    auto value = primary();
 
-    if (accept(Tok::Bang)) {
-      auto value = unary();
-
-      if (value.kind != Constant::Bool) wrongType(t, "!", value);
-
-      value.truth = !value.truth;
-      return value;
+    while (last > start) {
+      const auto &t = in[--last];
+      if (t.text == Tok::Bang) {
+        if (value.kind != Constant::Bool) wrongType(t, "!", value);
+        value.truth = !value.truth;
+      } else {
+        if (value.kind != Constant::Integer) wrongType(t, "-", value);
+        if (value.number == std::numeric_limits<long long>::min())
+          fail(t, "integer in #define or #if is out of range for int64");
+        value.number = -value.number;
+      }
     }
 
-    if (accept(Tok::Minus)) {
-      auto value = unary();
-
-      if (value.kind != Constant::Integer) wrongType(t, "-", value);
-
-      value.number = -value.number;
-      return value;
-    }
-
-    return primary();
+    return value;
   }
   Constant relational() {
     auto left = unary();
@@ -235,6 +237,7 @@ private:
 
     cursor = first;
     end = last;
+    parentheses = 0; // A tolerant pass can recover after a malformed expression.
     auto value = logicalOr();
 
     if (cursor != end) fail(in[cursor], "unexpected '" + in[cursor].text + "' in #define or #if expression");
@@ -304,6 +307,7 @@ private:
   // declarations land in the surrounding scope. An inactive branch must only
   // balance its braces; nothing inside it is read.
   size_t conditional(size_t k, bool &complete) {
+    if (++conditionals > MaxNesting) fail(in[k], "#if nesting limit exceeded");
     requireLineStart(k);
     const auto &keyword = in[k + 1];
     size_t last = k + 2;
@@ -367,6 +371,7 @@ private:
     if (!punct(finish + 1, Tok::Newline) && !punct(finish + 1, Tok::RightBrace) && !punct(finish + 1, Tok::Eof))
       fail(in[finish + 1], "expected a new line after the #if block");
 
+    --conditionals;
     return finish;
   }
   // Whether every branch in it has been taken by now; only known for all branches.
@@ -374,7 +379,8 @@ private:
     bool complete = true;
 
     for (size_t k = first; k < last; ++k) {
-      if (directive(k, Tok::Define)) k = all ? tolerantDefine(k) : define(k);
+      if (!punct(k, Tok::Hash)) keep(k);
+      else if (directive(k, Tok::Define)) k = all ? tolerantDefine(k) : define(k);
       else if (directive(k, Tok::If)) k = conditional(k, complete);
       else if (directive(k, Tok::Else)) fail(in[k + 1], "#else without a matching #if");
       else keep(k);

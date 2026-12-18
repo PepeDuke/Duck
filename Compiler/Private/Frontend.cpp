@@ -48,8 +48,7 @@ void addInterface(Inputs &inputs, const std::string &text, const std::string &pa
 
   for (auto &file : readInterface(text, path, key)) {
     stampSource(file.tokens, registerSource(file.source));
-    collectContainerNames(file.tokens, inputs.containerNames);
-    collectMacros(file.tokens, inputs.macros);
+    collectNamesAndMacros(file.tokens, inputs.containerNames, inputs.macros);
     inputs.sources.push_back({true, std::move(file.tokens), {}, {}, {}, {}});
   }
 }
@@ -62,13 +61,26 @@ Frontend::Frontend(std::vector<InputFile> inputFiles, fs::path outputPath, Front
   for (auto &file : files)
     if (!file.import) file.source = registerSource(file.path);
 
+  // Even an empty input list may get interfaces before parseAll. Always
+  // leave a worker to service it, including when a CPU count returned zero.
+  const auto count = std::max<size_t>(1, std::min(this->options.workers, files.size()));
+  workers.reserve(count);
+  inputs.sources.reserve(files.size());
   freezeSources(true);
-  const auto count = std::min(this->options.workers, std::max<size_t>(files.size(), 1));
 
-  for (size_t i = 0; i < count; ++i) workers.emplace_back([this] { work(); });
+  try {
+    for (size_t i = 0; i < count; ++i) workers.emplace_back([this] { work(); });
+  } catch (...) {
+    // The destructor won't run for a failed constructor. Don't destroy a
+    // joinable thread or leave the global source table frozen.
+    stopWorkers();
+    throw;
+  }
 }
 
-Frontend::~Frontend() {
+Frontend::~Frontend() { stopWorkers(); }
+
+void Frontend::stopWorkers() {
   {
     std::lock_guard<std::mutex> guard(lock);
     stopping = true;
@@ -102,14 +114,15 @@ void Frontend::lexAll(SourceTexts &sourceTexts) {
     if (!files[i].import && read[i]) sourceTexts[files[i].path] = std::move(texts[i]);
 
   if (options.tolerant || options.keepGoing) {
-    for (size_t i = 0; i < files.size(); ++i) {
+    for (const auto &source : inputs.sources) {
+      const auto i = source.order.first;
       if (failures[i]) continue;
 
       try {
-        collectContainerNames(inputs.sources[i].tokens, inputs.containerNames);
-        collectMacros(inputs.sources[i].tokens, inputs.macros);
+        collectContainerNames(source.tokens, inputs.containerNames);
+        collectMacros(source.tokens, inputs.macros);
 
-        for (const auto &other : inputs.sources[i].branches.others) collectContainerNames(other, inputs.containerNames);
+        for (const auto &other : source.branches.others) collectContainerNames(other, inputs.containerNames);
       } catch (...) {
         failures[i] = std::current_exception();
       }
@@ -121,15 +134,16 @@ void Frontend::lexAll(SourceTexts &sourceTexts) {
   for (size_t i = 0; i < files.size(); ++i)
     if (failures[i]) std::rethrow_exception(failures[i]);
 
-  for (const auto &source : inputs.sources) {
-    collectContainerNames(source.tokens, inputs.containerNames);
-    collectMacros(source.tokens, inputs.macros);
-  }
+  for (const auto &source : inputs.sources)
+    collectNamesAndMacros(source.tokens, inputs.containerNames, inputs.macros);
 }
 
 std::vector<ParsedSource> Frontend::parseAll(bool writeInterface, std::vector<char> only, bool keep) {
   {
     std::lock_guard<std::mutex> guard(lock);
+    if (!only.empty() && only.size() != inputs.sources.size())
+      throw std::invalid_argument("source selection must have one entry per source");
+
     results.clear();
     results.resize(inputs.sources.size());
     nextSource = parsedSources = 0;
@@ -185,6 +199,8 @@ void Frontend::work() {
 
 std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
   const auto &file = files[i];
+  const Defines empty;
+  const Defines &defines = file.defines ? *file.defines : empty;
   std::vector<SourceFile> lexed;
 
   if (options.tolerant) {
@@ -197,13 +213,22 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
 
       texts[i] = buffer;
       read[i] = true;
-      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
-                                 file.defines ? *file.defines : Defines(), source.branches);
+      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr), defines,
+                                 source.branches);
     } catch (...) {
       failures[i] = std::current_exception();
     }
 
-    if (options.lexed) options.lexed(i, source, texts[i]);
+    // A tolerant indexer may itself encounter malformed syntax while
+    // collecting declarations. Report that file's error on the caller.
+    if (options.lexed) {
+      try {
+        options.lexed(i, source, texts[i]);
+      } catch (...) {
+        if (!failures[i]) failures[i] = std::current_exception();
+        source.tokens.clear();
+      }
+    }
 
     lexed.push_back(std::move(source));
     return lexed;
@@ -216,6 +241,7 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
       if (!input) throw std::runtime_error(file.path + ": cannot open interface file");
 
       readAll(input, buffer);
+      if (input.bad()) throw std::runtime_error(file.path + ": cannot read interface file");
       std::string key;
       size_t index = 0;
 
@@ -226,8 +252,7 @@ std::vector<SourceFile> Frontend::lex(size_t i, std::string &buffer) {
       texts[i] = buffer;
       read[i] = true;
       SourceFile source{file.dependency, {}, {i, 0}, {}, {}, {}};
-      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr),
-                                 file.defines ? *file.defines : Defines());
+      source.tokens = preprocess(duck::lex(buffer, file.source, options.lexed ? &source.comments : nullptr), defines);
 
       if (options.lexed) options.lexed(i, source, texts[i]);
 

@@ -49,5 +49,6 @@ or the outputs differ.
 - In Duck, a decimal literal inside arithmetic is a `float` even next to a
   `double` (`d * 0.1` loses precision). Put inexact constants in a named
   `double` local first, as `nbody` does with `dt` and `daysPerYear`.
-- Duck's `pair` looks keys up by linear scan, so a hash-map benchmark would
-  not be a like-for-like comparison yet.
+- Duck's `pair` uses a hash index and preserves insertion order. Removing
+  an entry shifts its successors, so account for ordering when comparing
+  removal with an unordered map.

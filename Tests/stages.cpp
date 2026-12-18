@@ -1,3 +1,4 @@
+#include "Frontend.h"
 #include "Pipeline.h"
 #include <future>
 #include <iostream>
@@ -17,9 +18,84 @@ template <class Work> void rejects(Work work, const std::string &message) {
   }
   throw std::runtime_error("expected rejection: " + message);
 }
+
+void checkFrontend() {
+  // A zero hardware concurrency hint must still run the second round,
+  // even when the caller supplied all of its sources after lexing.
+  duck::FrontendOptions options;
+  options.workers = 0;
+  duck::Frontend loader({}, {}, options);
+  duck::SourceTexts texts;
+  loader.lexAll(texts);
+  loader.inputs.sources.push_back({false, duck::lex("Main() {}")});
+  auto parsed = loader.parseAll(false);
+  check(parsed.size() == 1 && !parsed.front().failure && parsed.front().unit.size() == 1,
+        "zero workers must fall back to one");
+
+  // Fill several literal blocks on different workers, requesting the same
+  // identifiers in opposite orders. Their views must outlive the sources.
+  constexpr size_t count = 10000;
+  auto words = [count](bool reverse) {
+    std::string input;
+    for (size_t i = 0; i < count; ++i)
+      input += "IdentifierNumber" + std::to_string(reverse ? count - 1 - i : i) + " ";
+    return duck::lex(input);
+  };
+  auto job = std::async(std::launch::async, words, true);
+  auto forward = words(false);
+  auto reverse = job.get();
+  check(forward.size() == count + 1 && reverse.size() == count + 1, "wrong identifier count");
+  for (size_t i = 0; i < count; ++i)
+    check(forward[i].text == reverse[count - 1 - i].text &&
+              forward[i].text.str() == "IdentifierNumber" + std::to_string(i),
+          "token text did not survive interning on multiple workers");
+
+  // Growing, shrinking and nested replacements all have to be reversible.
+  // Include enough calls to move and grow the gap several times.
+  std::string source = "M #{ macro One() { 1 } }\n"
+                       "macro Add(int n) { n + M.One() }\n"
+                       "Main() {\n";
+  for (int i = 0; i < 128; ++i) source += "Print(Add(M.One()))\n";
+  for (bool valid : {true, false}) {
+    auto tokens = duck::lex(source + (valid ? "}\n" : "Print(}\n"));
+    std::set<std::string> names;
+    duck::MacroTable macros;
+    duck::collectNamesAndMacros(tokens, names, macros);
+    auto original = tokens;
+    auto parse = [&] { return duck::parseKeeping(tokens, names, macros, true); };
+    if (valid) check(parse().front().body.size() == 128, "lost a macro call");
+    else rejects(parse, "expected identifier");
+    check(original.size() == tokens.size(), "macro restoration lost tokens");
+    for (size_t i = 0; i < tokens.size(); ++i)
+      check(tokens[i].text == original[i].text && tokens[i].line == original[i].line &&
+                tokens[i].column == original[i].column && !tokens[i].origin && !tokens[i].mark,
+            "macro expansion leaked into the original source");
+  }
+
+  std::string result = "int";
+  for (int i = 0; i < 40; ++i) result = "func " + result + "()";
+  const auto functions = duck::parse(duck::lex("F(" + result + " callback) {}"));
+  const auto *type = &functions.front().params.front().type;
+  for (int i = 0; i < 40; ++i) {
+    check(type->signature != nullptr, "lost a nested function result");
+    type = &type->signature->result;
+  }
+  check(*type == duck::Type::Int, "wrong nested function result type");
+
+  std::string parameter = "int";
+  for (int i = 0; i < 40; ++i) parameter = "func (int, " + parameter + ")";
+  const auto callbacks = duck::parse(duck::lex("F(" + parameter + " callback) {}"));
+  type = &callbacks.front().params.front().type;
+  for (int i = 0; i < 40; ++i) {
+    check(type->signature && type->signature->parameters.size() == 2, "lost a nested function parameter");
+    type = &type->signature->parameters.back().type;
+  }
+  check(*type == duck::Type::Int, "wrong nested function parameter type");
+}
 } // namespace
 int main() {
   try {
+    checkFrontend();
     const auto tokens = duck::lex("// comment\nMain() { Print(\"text\") }");
     check(tokens.size() > 1 && tokens[0].text == duck::Tok::Newline &&
               tokens[1].text == duck::Tok::Main && tokens[1].line == 2 &&
@@ -42,6 +118,16 @@ int main() {
     auto duplicate = duck::parse(duck::lex("Main() {}\nMain() {}"));
     rejects([&] { duck::collectSymbols(duplicate); },
             "duplicate or reserved function");
+    rejects([] { duck::compile(duck::parse(duck::lex("A { A [2][3] Loop }\nMain() {}"))); },
+            "recursive container field requires a pointer");
+    rejects([] { duck::compile(duck::parse(duck::lex("A { B [2][3] Items }\nB { A Back }\nMain() {}"))); },
+            "recursive container field requires a pointer");
+    rejects([] { duck::compile(duck::parse(duck::lex("A { B* Child() }\nB { A Back }\nMain() {}"))); },
+            "owning field 'Child' would build 'B' without end");
+    rejects([] { duck::compile(duck::parse(duck::lex("A { B Child }\nB { A* Back() }\nMain() {}"))); },
+            "owning field 'Back' would build 'A' without end");
+    check(!duck::compile(duck::parse(duck::lex("A { B* Child :: null }\nB { A Back }\nMain() {}"))).empty(),
+          "an empty owner must break the construction cycle");
     std::vector<duck::Program> units;
     units.push_back(
         duck::parse(duck::lex("Main() { Print(Helper()) }", duck::registerSource("main.dk"))));
@@ -280,6 +366,116 @@ Main() {
             "a read must wait only for the earlier writes it overlaps");
       check(!analysis.taskSpawns.count(body[9].get()) && analysis.taskSpawns.count(body[10].get()),
             "the cost model must follow the size hint of the array passed in");
+    }
+    {
+      // The reference arguments may name each other or the static. There is
+      // no way to tell inside these functions, so the calls must stay ordered.
+      auto program = duck::parse(duck::lex(R"(
+State #{ int Count = 0 }
+Add(int& n) { for i : 1...5000 { n++ } }
+ViaRefs(int& a, int& b) { Add(a)
+    Add(b) }
+ViaStatic(int& a) { Add(a)
+    Add(State.Count) }
+Main() { ViaRefs(State.Count, State.Count)
+    ViaStatic(State.Count) }
+)", duck::registerSource("aliases.dk")));
+      const auto module = duck::checkModule(program, {}, {});
+      for (size_t i = 0; i < program.size(); ++i)
+        if (program[i].name.text.str() == "ViaRefs" || program[i].name.text.str() == "ViaStatic")
+          check(module->analyses[i].taskSpawns.empty(), "potentially aliased writes may not overlap");
+    }
+    {
+      // An imported function can release an object currently in use by
+      // Main. A local wrapper must not hide that fact from pin elimination.
+      auto imported = duck::parse(duck::lex("int Foreign() { return 1 }", duck::registerSource("library.dk")));
+      auto program = duck::parse(duck::lex(R"(
+int Wrapper() { return Relay() }
+int Relay() { return Foreign() }
+Constructed { int Value
+    Constructed() { Value = Foreign() } }
+int Defaults() { Constructed item
+    return item.Value }
+int Pure() { return 1 }
+Main() { Print(Wrapper() + Defaults() + Pure()) }
+)", duck::registerSource("wrapper.dk")));
+      const auto module = duck::checkModule(program, imported, {});
+      for (size_t i = 0; i < program.size(); ++i) {
+        const auto &analysis = module->analyses[i];
+        for (const auto &[call, target] : analysis.callTargets)
+          check(bool(analysis.releaseFreeCalls.count(call)) == (target == "Pure"),
+                "release safety must propagate through wrappers around imports");
+      }
+    }
+    {
+      // A repeated diamond takes billions of visits if the cost model
+      // expands every path. Long chains must not use the native call stack.
+      std::string source = "Main() { a : Chain0()\n b : Diamond0()\n c : Diamond0()\n Print(a + b + c) }\n";
+      for (int i = 0; i < 1200; ++i)
+        source += "int Chain" + std::to_string(i) + "() { return Chain" + std::to_string(i + 1) + "() }\n";
+      source += "int Chain1200() { return 1 }\n";
+      for (int i = 0; i < 32; ++i) {
+        const auto call = "Diamond" + std::to_string(i + 1) + "()";
+        source += "int Diamond" + std::to_string(i) + "() { return " + call + " + " + call + " }\n";
+      }
+      source += "int Diamond32() { return 1 }\n";
+      auto program = duck::parse(duck::lex(source, duck::registerSource("cost.dk")));
+      const auto module = duck::checkModule(program, {}, {});
+      check(module->analyses.front().taskSpawns.size() == 2,
+            "a long pure call chain and a repeated diamond should clear the task threshold");
+    }
+    {
+      // Exercise more than one batch of parallel effect walkers and the
+      // parallel scheduling path. The resulting IR must be byte-identical.
+      std::string source = "Main() { Job0() }\n";
+      for (int i = 0; i < 40; ++i) {
+        const auto id = std::to_string(i);
+        source += "Work" + id + "(int& n) { for j : 0...2000 { n += j } }\n";
+        source += "Job" + id + "() { int x = 1\n int y = 2\n Work" + id + "(x)\n Work" + id + "(y)\n Print(x + y) }\n";
+      }
+      auto program = duck::parse(duck::lex(source, duck::registerSource("batches.dk")));
+      duck::CheckOptions options;
+      options.workers = 1;
+      const auto serial = duck::checkModule(program, {}, options);
+      const auto ir = duck::generateModule(program, *serial, options);
+      options.workers = 4;
+      const auto parallel = duck::checkModule(program, {}, options);
+      check(ir.find("@duck.task.Job0.") != std::string::npos && ir == duck::generateModule(program, *parallel, options),
+            "effect summary batches or scheduling changed generated IR");
+    }
+    {
+      auto program = duck::parse(duck::lex(R"(
+Probe { int Datum = 7 }
+@{
+    Total: Left + Right
+    Left: Middle
+    Right: Last
+    Middle: Last
+    Last: Datum
+}
+Main() { Probe p()
+    int total = p.Total
+    Print(total) }
+)", duck::registerSource("getter-order.dk")));
+      check(!duck::compile(program).empty(), "a forward getter may depend on several other inferred getters");
+    }
+    {
+      // The first probe of Lend stops at the local declaration. Once the
+      // forwarding chain settles, it must reach the lending return too.
+      auto program = duck::parse(duck::lex(R"(
+Item { int Value = 7 }
+Item* Lend() { item :: Relay()
+    return item }
+Item* Relay() { return Forward() }
+Item* Forward() { return Make() }
+Item* Make() { Item* result()
+    return ::result }
+Main() { owner :: Relay()
+    Print(owner.Value) }
+)", duck::registerSource("return-order.dk")));
+      const auto module = duck::checkModule(program, {}, {});
+      check(module->symbols.at("Relay").owns && module->symbols.at("Lend").lends && !module->symbols.at("Lend").owns,
+            "return roles must propagate through forward calls and blocked declarations");
     }
     std::cout << "Compiler stages passed\n";
     return 0;

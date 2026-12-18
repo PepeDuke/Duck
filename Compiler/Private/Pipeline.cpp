@@ -4,8 +4,13 @@
 #include <atomic>
 #include <exception>
 #include <algorithm>
+#include <string_view>
+#include <unordered_map>
 
 namespace duck {
+// Codegen.cpp emits these only after the module's uses are known.
+std::string emitReferencedDefaults(const Symbols &symbols, const std::string &module);
+
 Program combineUnits(std::vector<Program> units) {
   Program program;
   size_t size = 0, scripts = 0;
@@ -196,6 +201,7 @@ $duck$thread.self = comdat any
 @duck$thread.self = linkonce_odr thread_local global ptr null, comdat
 )IR";
   bool needsText = false, needsBig = false, needsDecimal = false, needsCollections = mainArguments;
+  bool needsPairs = false;
   bool needsFunc = false, needsMeta = false, needsMarkup = false, needsScope = false;
   std::map<std::string, std::string> mathImports;
 
@@ -223,7 +229,8 @@ $duck$thread.self = comdat any
   for (const auto &f : functions) {
     needsBig = needsBig || f.usesBigRuntime;
     needsDecimal = needsDecimal || f.usesDecimalRuntime;
-    needsCollections = needsCollections || f.usesCollectionRuntime;
+    needsPairs = needsPairs || f.usesPairRuntime;
+    needsCollections = needsCollections || f.usesCollectionRuntime || needsPairs;
   }
 
   // big storage shares the text reference count and the wide digit printer;
@@ -304,8 +311,9 @@ define internal void @duck.lock$exit(i32 %token) { ret void }
   if (needsText) module += textRuntimeIR();
   if (needsFile) module += fileRuntimeIR(runtimeSymbols, target);
   if (needsCollections) module += collectionRuntimeIR();
+  if (needsPairs) module += pairRuntimeIR();
   if (needsMarkup) module += markupRuntimeIR();
-  if (needsCollections && needsBig) module += collectionBigKeyIR();
+  if (needsPairs && needsBig) module += collectionBigKeyIR();
 
   bool needsCalendar = false;
 
@@ -513,21 +521,22 @@ static void markUnwinders(std::vector<FunctionAnalysis> &analyses, const std::ve
       if (analyses[i].endsScope || !analyses[i].indirectCalls.empty() || !analyses[i].duckCalls.empty())
         unwinders->insert(evaluatedFunctions[i]->name.text);
 
-    for (bool changed = true; changed;) {
-      changed = false;
+    // Visit each edge at most once, even when a long call chain is written
+    // caller first. Views refer to stable call targets and set entries.
+    std::unordered_map<std::string_view, std::vector<size_t>> callers;
+    for (size_t i = 0; i < analyses.size(); ++i)
+      if (!unwinders->count(evaluatedFunctions[i]->name.text))
+        for (const auto &[call, target] : analyses[i].callTargets)
+          callers[target].push_back(i);
 
-      for (size_t i = 0; i < analyses.size(); ++i) {
-        if (unwinders->count(evaluatedFunctions[i]->name.text)) continue;
-
-        for (const auto &[call, target] : analyses[i].callTargets) {
-          (void)call;
-
-          if (unwinders->count(target)) {
-            unwinders->insert(evaluatedFunctions[i]->name.text);
-            changed = true;
-            break;
-          }
-        }
+    std::vector<std::string_view> work(unwinders->begin(), unwinders->end());
+    while (!work.empty()) {
+      const auto found = callers.find(work.back());
+      work.pop_back();
+      if (found == callers.end()) continue;
+      for (auto i : found->second) {
+        const auto [name, added] = unwinders->insert(evaluatedFunctions[i]->name.text);
+        if (added) work.push_back(*name);
       }
     }
 
@@ -538,6 +547,7 @@ static void markUnwinders(std::vector<FunctionAnalysis> &analyses, const std::ve
   }
 }
 static void rejectUnusedScripts(const Program &program, const std::vector<FunctionAnalysis> &analyses) {
+  if (std::none_of(program.begin(), program.end(), [](const Function &f) { return f.script; })) return;
   std::set<std::string> executed;
 
   for (const auto &analysis : analyses)
@@ -557,6 +567,7 @@ static void markFieldRuntimes(const Symbols &symbols, std::vector<FunctionIR> &f
       Type leaf = field.type;
 
       while (arrayValue(leaf)) leaf = *leaf.element;
+      if (leaf.base == Type::Pair && !fragments.empty()) fragments.front().usesPairRuntime = true;
       if (funcValue(leaf) && !fragments.empty()) fragments.front().usesFuncRuntime = true;
       if (markupValue(field.type) && !fragments.empty()) fragments.front().usesMarkupRuntime = true;
 
@@ -621,6 +632,66 @@ static std::string buildTestRunner(const Program &program, const std::set<std::s
   std::sort(cases.begin(), cases.end(), [](const TestCaseInfo &a, const TestCaseInfo &b) { return a.name < b.name; });
   return testRunnerIR(cases, suites, nativeSymbols, target);
 }
+// LLVM counts type sizes in bits. Reject overflow before a constant GEP
+// could wrap to a smaller allocation. Use an upper bound on alignment for
+// our 64-bit targets. LLVM still computes the actual ABI size and offsets.
+static constexpr uint64_t MaxStorageBytes = UINT64_MAX / 8;
+Symbols::Layout Symbols::storage(const Type &type, const Token &at) const {
+  if (fixedArray(type)) {
+    auto layout = storage(*type.element, at);
+    if (type.extent > MaxStorageBytes / layout.bytes) fail(at, "fixed array storage is too large");
+    layout.bytes *= type.extent;
+    layout.scalars *= type.extent;
+    return layout;
+  }
+  if (recordValue(type)) {
+    if (const auto found = layouts.find(type.record); found != layouts.end()) return found->second;
+    // The first pass validates names and cycles. The second pass below
+    // checks the actual nested layout once its children have been sized.
+    return {1, 1, 1};
+  }
+  if (integral(type)) {
+    const auto bytes = uint64_t(integerWidth(type) / 8);
+    uint64_t alignment = 1;
+    while (alignment < bytes && alignment < 16) alignment *= 2;
+    return {(bytes + alignment - 1) & ~(alignment - 1), alignment, 1};
+  }
+  if (type == Type::Bool) return {1, 1, 1};
+  if (type == Type::Float || type == Type::Char || type == Type::Date || enumValue(type)) return {4, 4, 1};
+  if (type == Type::DateTime) return {16, 8, 2};
+  if (decimalValue(type)) return {48, 16, 2};
+  return {8, 8, 1};
+}
+
+static void cacheLayouts(Symbols &symbols, const std::vector<const Record *> &order) {
+  symbols.layouts.reserve(order.size());
+  for (const auto *record : order) {
+    const auto &name = record->name.text.str();
+    Symbols::Layout layout;
+    for (const auto &field : record->fields) {
+      const auto part = symbols.storage(field.type, field.name);
+      layout.alignment = std::max(layout.alignment, part.alignment);
+      layout.bytes = ((layout.bytes + part.alignment - 1) & ~(part.alignment - 1)) + part.bytes;
+      if (layout.bytes > MaxStorageBytes) fail(field.name, "container storage is too large");
+      layout.scalars += part.scalars;
+      if (field.initializer || managedValue(field.type) || (recordValue(field.type) && part.defaults))
+        layout.defaults = true;
+    }
+    if (record->fields.empty()) layout.bytes = layout.scalars = 1;
+    layout.bytes = (layout.bytes + layout.alignment - 1) & ~(layout.alignment - 1);
+    if (layout.bytes > MaxStorageBytes) fail(record->name, "container storage is too large");
+
+    // All inline children are already cached. For a diamond of embedded
+    // records each field is examined a bounded number of times.
+    layout.managed = symbols.managedRecord(name);
+    layout.destructible = symbols.destructible(name);
+    Type type = Type::Record;
+    type.record = name;
+    layout.zero = symbols.zeroDefault(type);
+    symbols.layouts.emplace(name, layout);
+  }
+}
+
 // Fills `module` as far as the program allows; what fails is thrown.
 static void checkInto(CheckedModule &module, const Program &program, const Program &imports, const CheckOptions &options) {
   const bool entry = options.entry, tests = options.tests, parallel = options.parallel;
@@ -663,12 +734,18 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
   resolveProperties(symbols, {&program, &imports}, {&symbols, &imported});
   validateOverrides(symbols);
   resolveAttributes(symbols);
-  validateLayouts(symbols);
+  std::vector<const Record *> layoutOrder;
+  validateLayouts(symbols, &layoutOrder);
+  cacheLayouts(symbols, layoutOrder);
   validateLifetimes(symbols);
 
   for (const auto &[name, info] : symbols.statics) symbols.validateType(info.type, info.declaration);
 
   resolveFieldDefaults(symbols);
+  for (const auto *record : layoutOrder) {
+    const auto &name = record->name.text.str();
+    symbols.layouts.at(name).runtime = symbols.runtimeDefaults(name);
+  }
   resolveStaticInitializers(symbols);
   resolveReturnRoles(symbols, {&program, &imports}, {&symbols, &imported});
   validateOverrides(symbols); // Inferred roles are part of a method's signature.
@@ -711,12 +788,14 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
   {
     AnalysisContext context;
     std::vector<std::exception_ptr> failures(evaluatedFunctions.size());
-    std::vector<double> seconds(evaluatedFunctions.size());
+    const auto workers = std::min(evaluatedFunctions.size(), options.workers ? options.workers : Workers);
+    const bool timed = timingEnabled();
+    std::vector<double> seconds(timed ? evaluatedFunctions.size() : 0);
 
     parallelFor(evaluatedFunctions.size(), [&](size_t i) {
       if (settled && settled->count(evaluatedFunctions[i]->name.source)) return;
 
-      const auto start = std::chrono::steady_clock::now();
+      const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
       try {
         analyses[i] = analyzeFunction(*evaluatedFunctions[i], symbols, &context, &analyses[i],
@@ -725,8 +804,8 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
         failures[i] = std::current_exception();
       }
 
-      seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    }, options.workers ? options.workers : Workers);
+      if (timed) seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }, workers);
 
     // The work done across all workers, and the functions that took longest:
     // one long function can hold the phase up after the others finish.
@@ -740,7 +819,7 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
       }
 
       std::sort(slowest.begin(), slowest.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-      std::fprintf(stderr, "duckc:   analyze %zu functions, %.3fs of work on %zu workers\n", slowest.size(), total, Workers);
+      std::fprintf(stderr, "duckc:   analyze %zu functions, %.3fs of work on %zu workers\n", slowest.size(), total, workers);
 
       for (size_t i = 0; i < slowest.size() && i < 10; ++i)
         std::fprintf(stderr, "duckc:   analyze %-38s %8.3fs  %s:%d\n", slowest[i].second->name.text.c_str(), slowest[i].first,
@@ -779,7 +858,7 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
   {
     // Imported bodies are not visible, so their effects stay unknown.
     const auto scheduling = indexScheduling(program, symbols);
-    const auto effects = summarizeEffects(program, analyses, symbols, entry, &scheduling);
+    const auto effects = summarizeEffects(program, analyses, symbols, entry, &scheduling, options.workers);
     phase("summarize effects");
     markReleaseFreeCalls(program, analyses, symbols, entry, scheduling);
     if (auto atomics = checkTaskStatics(evaluatedFunctions, analyses, effects, symbols, entry, &scheduling);
@@ -794,9 +873,27 @@ static void checkInto(CheckedModule &module, const Program &program, const Progr
         planOrderedBlocks(*evaluatedFunctions[i], effects, symbols, analyses[i], entry, parallel, &scheduling);
     phase("plan ordered blocks");
 
-    if (parallel && !options.errorsOnly)
-      for (size_t i = 0; i < program.size(); ++i)
+    if (parallel && !options.errorsOnly) {
+      // The cost model reads callees' types and call targets, all already
+      // settled. A worker only writes its own function's task annotations.
+      auto schedule = [&](size_t i) {
         scheduleTasks(program, i, effects, symbols, analyses, entry, &scheduling);
+      };
+      if (program.size() < 64 || options.workers == 1) {
+        for (size_t i = 0; i < program.size(); ++i) schedule(i);
+      } else {
+        std::vector<std::exception_ptr> failures(program.size());
+        parallelFor(program.size(), [&](size_t i) {
+          try {
+            schedule(i);
+          } catch (...) {
+            failures[i] = std::current_exception();
+          }
+        }, options.workers ? options.workers : Workers);
+        for (const auto &failure : failures)
+          if (failure) std::rethrow_exception(failure);
+      }
+    }
     phase("schedule tasks");
   }
   module.stage = CheckedModule::Stage::Complete;
@@ -859,27 +956,27 @@ std::string generateModule(const Program &program, const CheckedModule &checked,
   // Each function lowers on its own, so the workers take them in any order;
   // fragments stay in program order, then the generated initializers.
   std::vector<FunctionIR> fragments(evaluatedFunctions.size());
-  std::vector<double> seconds(evaluatedFunctions.size());
+  const bool timed = timingEnabled();
+  const auto workers = std::min(evaluatedFunctions.size(), options.workers ? options.workers : Workers);
+  std::vector<double> seconds(timed ? evaluatedFunctions.size() : 0);
   std::vector<std::exception_ptr> loweringFailures(evaluatedFunctions.size());
-  const LoweringContext lowering(symbols);
+  const LoweringContext context(symbols, entry);
 
   parallelFor(evaluatedFunctions.size(), [&](size_t i) {
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     try {
-      fragments[i] = lowerFunction(*evaluatedFunctions[i], symbols, analyses[i], &lowering);
+      fragments[i] = lowerFunction(*evaluatedFunctions[i], symbols, analyses[i], &context);
+      if (atomicStatics) makeStaticsAtomic(fragments[i].definition, *atomicStatics, symbols);
     } catch (...) {
       loweringFailures[i] = std::current_exception();
     }
 
-    seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  });
+    if (timed) seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  }, workers);
 
   for (const auto &failure : loweringFailures)
     if (failure) std::rethrow_exception(failure);
-
-  if (atomicStatics)
-    for (auto &fragment : fragments) makeStaticsAtomic(fragment.definition, *atomicStatics, symbols);
 
   // The program's functions that took longest to lower, since that phase usually dominates.
   if (timingEnabled()) {
@@ -891,7 +988,7 @@ std::string generateModule(const Program &program, const CheckedModule &checked,
     for (size_t i = 0; i < program.size(); ++i) lowering.push_back({seconds[i], &program[i]});
 
     std::sort(lowering.begin(), lowering.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-    std::fprintf(stderr, "duckc:   lower %zu functions, %.3fs of work on %zu workers\n", seconds.size(), total, Workers);
+    std::fprintf(stderr, "duckc:   lower %zu functions, %.3fs of work on %zu workers\n", seconds.size(), total, workers);
     for (size_t i = 0; i < lowering.size() && i < 10; ++i)
       std::fprintf(stderr, "duckc:   lower %-40s %8.3fs  %s:%d\n", lowering[i].second->name.text.c_str(), lowering[i].first,
                    sourcePath(lowering[i].second->name.source).c_str(), lowering[i].second->name.line);
@@ -950,6 +1047,8 @@ std::string generateModule(const Program &program, const CheckedModule &checked,
   phase("emit module");
   // The types go first; inserting shifts the module within its own storage.
   module.insert(0, emitNativeMathTypes(symbols, module));
+  // LLVM requires a named struct definition before its constant initializer.
+  module += emitReferencedDefaults(symbols, module);
   phase("emit native math types");
   if (target == Target::Wasm64) module.insert(0, "target triple = \"wasm64-unknown-emscripten\"\n");
   // ELF has no default libraries: the module names the C math library, which

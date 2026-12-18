@@ -801,7 +801,7 @@ Main() {
 
     def test_shared_word_statics_are_atomic(self):
         # One touch per statement everywhere: every access becomes atomic,
-        # including those inside ${ }, and updates are compare-and-swap loops.
+        # including those inside ${ }. Updates use atomicrmw or compare-and-swap.
         source = '''S #{ int N = 0
     bool Stop = false
     float F = 0.0 }
@@ -817,7 +817,7 @@ Main() {
 }'''
         self.check(source, '-0.5\n')
         ir = self.ir(source)
-        self.assertIn('cmpxchg ptr @duck$static.S.N, i32', ir)
+        self.assertIn('atomicrmw add ptr @duck$static.S.N, i32 1 seq_cst', ir)
         self.assertIn('cmpxchg ptr @duck$static.S.F, i32', ir)
         self.assertIn('store atomic i32 0, ptr @duck$static.S.N seq_cst', ir)
         self.assertIn('load atomic i8, ptr @duck$static.S.Stop seq_cst', ir)
@@ -827,6 +827,7 @@ Main() {
         ir = self.ir('S #{ int N = 0 }\nMain() { t : P{ S.N += 1 } }')
         self.assertNotIn('atomic i32, ptr @duck$static.S.N', ir)
         self.assertNotIn('cmpxchg ptr @duck$static', ir)
+        self.assertNotIn('atomicrmw add ptr @duck$static', ir)
 
     def test_channels_example(self):
         self.example('Concurrency/15_Channels.dk',
