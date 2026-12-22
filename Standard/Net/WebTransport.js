@@ -196,6 +196,13 @@ addToLibrary({
       transport.ready.then(() => {
         if (r.closed || r.state !== 0) return;
         const datagrams = transport.datagrams;
+        // Browsers queue one datagram each way by default. A write then waits
+        // for the page's next idle moment, which is once a frame in a busy
+        // game: at 20 fps, 20 packets a second, and the rest pile up.
+        try {
+          datagrams.outgoingHighWaterMark = DuckWT.MaxSending;
+          datagrams.incomingHighWaterMark = DuckWT.MaxDatagrams;
+        } catch { /* one at a time, then */ }
         DuckWT.attach(r, datagrams.readable, datagrams.writable ?? datagrams.createWritable());
         DuckWT.take(r, transport.incomingBidirectionalStreams, true).catch(() => {});
         DuckWT.take(r, transport.incomingUnidirectionalStreams, false).catch(() => {});
