@@ -8,6 +8,10 @@ DuckNetNative
     extern "C" int Transfer(void* handle, byte* buffer, int size, int writing) = "duck_tcp_transfer"
     extern "C" void* BindUdp(string address, int port) = "duck_udp_bind"
     extern "C" int Endpoint(string address, int port, UdpEndpoint* endpoint) = "duck_udp_endpoint"
+    extern "C" void* Lookup(string host) = "duck_udp_lookup"
+    extern "C" int LookupStatus(void* lookup) = "duck_udp_lookup_status"
+    extern "C" int LookupAddress(void* lookup, int index, int port, UdpEndpoint* endpoint) = "duck_udp_lookup_address"
+    extern "C" void LookupRelease(void* lookup) = "duck_udp_lookup_release"
     extern "C" int SendTo(void* handle, byte* data, int size, UdpEndpoint* peer) = "duck_udp_send"
     extern "C" int ReceiveFrom(void* handle, byte* data, int size, UdpEndpoint* peer) = "duck_udp_receive"
     extern "C" int ReceiveAt(void* handle, byte* data, int size, UdpEndpoint* peer, long& ticks) = "duck_udp_receive_at"
@@ -124,6 +128,25 @@ UdpEndpoint
     byte [16] Address
     int Port
     uint ScopeId
+}
+
+// A host name being looked up in the background. Dropping it early is fine.
+UdpLookup
+{
+    -void* Handle
+    UdpLookup(void* handle) { Handle = handle }
+    ~UdpLookup() { DuckNetNative.LookupRelease(Handle) }
+
+    // 1 found, 0 still looking, -1 failed.
+    int Status() { return DuckNetNative.LookupStatus(Handle) }
+
+    // The address at `index` with `port`, best first; Family 0 past the last.
+    UdpEndpoint Address(int index, int port)
+    {
+        UdpEndpoint endpoint()
+        DuckNetNative.LookupAddress(Handle, index, port, &endpoint)
+        return endpoint
+    }
 }
 
 UdpSocket
@@ -457,6 +480,16 @@ Net
         UdpEndpoint endpoint()
         DuckNetNative.Endpoint(address, port, &endpoint)
         return endpoint
+    }
+
+    // Looks up a host name (or a numeric address) without waiting. Null when
+    // the name is empty or the lookup could not start.
+    UdpLookup* LookupUdp(string host)
+    {
+        void* handle = DuckNetNative.Lookup(host)
+        if !handle { return null }
+        UdpLookup* lookup(handle)
+        return ::lookup
     }
 
     TcpConnection* ConnectTcp(string host, int port)

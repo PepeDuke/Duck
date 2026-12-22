@@ -1855,6 +1855,17 @@ an IPv6 `ScopeId`. Family zero indicates a parse failure. Use a destination
 of the same family as the bound socket. Call `Close()` to release the socket
 early, or let its owner go out of scope.
 
+`Net.LookupUdp(host)` looks up a host name in the background and returns an
+owning `UdpLookup*`, or null for an empty name. `Status()` is 0 while it looks,
+1 when found and -1 when there is no address. `Address(index, port)` then gives
+each address as an endpoint, best first, and `Family` zero past the last one:
+
+```c++
+lookup : Net.LookupUdp("play.example.com")
+// each frame:
+if lookup.Status() == 1 { peer = lookup.Address(0, 9000) }
+```
+
 A "port unreachable" report about an earlier send (a peer that has gone
 away) does not count as a receive error: the socket keeps receiving from
 every other peer. This matters for a server talking to many clients.

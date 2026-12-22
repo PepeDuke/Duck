@@ -431,6 +431,40 @@ static socklen_t encodeAddress(const UdpEndpoint &endpoint, sockaddr_storage &st
     return 0;
 }
 
+// Looks a host name up without waiting. The caller holds one reference to the
+// lookup and gives it back with duck_udp_lookup_release, finished or not.
+extern "C" Lookup *duck_udp_lookup(const char16_t *host) {
+    if (!host || !*host) return nullptr;
+    return startLookup(host, 0);
+}
+
+// 1 found, 0 still looking, -1 no address or no lookup.
+extern "C" int duck_udp_lookup_status(Lookup *job) {
+    if (!job) return -1;
+    if (!job->done.load(std::memory_order_acquire)) return 0;
+    return job->addresses ? 1 : -1;
+}
+
+// The address at `index`, in the system's order of preference, with `port`.
+extern "C" int duck_udp_lookup_address(Lookup *job, int index, int port, UdpEndpoint *out) {
+    if (!out || index < 0 || port < 0 || port > 65535 || duck_udp_lookup_status(job) != 1) return 0;
+    for (auto *at = job->addresses; at; at = at->ai_next) {
+        sockaddr_storage storage{};
+        if (at->ai_addrlen > sizeof(storage)) continue;
+        memcpy(&storage, at->ai_addr, at->ai_addrlen);
+        UdpEndpoint value{};
+        if (!decodeAddress(storage, value) || index-- > 0) continue;
+        value.port = port;
+        *out = value;
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" void duck_udp_lookup_release(Lookup *job) {
+    if (job) releaseLookup(job);
+}
+
 // Numeric addresses only, as on Windows: IPv4, or IPv6 with an optional
 // numeric scope ID after '%'.
 extern "C" int duck_udp_endpoint(const char16_t *text, int port, UdpEndpoint *out) {

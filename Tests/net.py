@@ -216,13 +216,39 @@ Main()
     Print(invalid.Family == 0)
     UdpEndpoint scoped = Net.UdpAddress("fe80::1%13", 321)
     Print(scoped.Family == 6 && scoped.ScopeId == 13 && scoped.Port == 321)
+    // Names: a local one, a number, one that can't exist, none at all, and one dropped early.
+    local : Net.LookupUdp("localhost")
+    while local.Status() == 0 { }
+    bool loopback = false
+    int found = 0
+    UdpEndpoint at = local.Address(0, 77)
+    while at.Family != 0
+    {
+        if at.Family == 4 && at.Address[0] == 127 && at.Address[3] == 1 && at.Port == 77 { loopback = true }
+        found++
+        at = local.Address(found, 77)
+    }
+    Print(local.Status() == 1 && loopback)
+    number : Net.LookupUdp("127.0.0.1")
+    while number.Status() == 0 { }
+    at = number.Address(0, 9)
+    Print(at.Family == 4 && at.Address[0] == 127 && at.Port == 9)
+    missing : Net.LookupUdp("no-such-host.invalid")
+    while missing.Status() == 0 { }
+    at = missing.Address(0, 9)
+    Print(missing.Status() == -1 && at.Family == 0)
+    none : Net.LookupUdp("")
+    Print(none == null)
+    early : Net.LookupUdp("no-such-host.invalid")
+    early = null
+    Print(early == null)
 }
 """)
     run(args.compiler, "--library", "--interface", "udp.dki", "udp_host.dk", "-o", "udp_host.ll")
     run(args.compiler, "--import", "udp.dki", "udp.dk", "-o", "udp.ll")
     run(args.clang, "udp_host.ll", "udp.ll", "-o", "udp.exe")
     result = run(str(root / "udp.exe"))
-    assert result.stdout.splitlines() == ["1"] * 32, result.stdout
+    assert result.stdout.splitlines() == ["1"] * 37, result.stdout
     (root / "events.dk").write_text("""
 Signals
 #{{
