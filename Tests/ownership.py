@@ -1571,6 +1571,53 @@ Main() {
 }''', 3, 'area gone', 1)
         self.assertEqual(left, 0)
 
+    def test_parent_typed_aliases_dispatch_to_the_object(self):
+        # A Base* alias holds a derived object, and its calls reach the
+        # object's overrides, through lent locals and alias fields too.
+        self.check('''
+Part
+{
+ int Hp = 3
+ int Demand() { return 0 }
+ int Report() { return Demand() * 100 + Hp }
+}
+Reactor : Part { int Demand() { return 7 } }
+Core : Reactor { int Demand() { return 9 + this.Reactor.Demand() } }
+Rack { Part* Ref }
+Parts #{
+ Part* [] All
+ Part* Find(int i) { return All[i] }
+}
+Scenario() {
+ w :: Part()
+ r :: Reactor()
+ c :: Core()
+ Parts.All += w
+ Parts.All += r
+ Parts.All += c
+ for p : Parts.All
+  Print(p.Report())
+ q : Parts.Find(2)
+ Print(q.Demand())
+ Rack rack
+ rack.Ref = r
+ Print(rack.Ref.Demand())
+ Reactor* [] hot
+ hot += c
+ Print(hot[0].Demand())
+ r = null
+ Print(rack.Ref == null)
+ Print(?Parts.All[1].Demand())
+ Parts.All.Clear()
+}''', 3, 703, 1603, 16, 7, 16, 1, 0)
+
+    def test_parent_typed_alias_diagnostics(self):
+        self.rejects('Part { int N }\nReactor : Part { }\nScenario() {\n p :: Reactor()\n Part* [] all\n all += ::p\n}',
+                     "holds tracked aliases, which do not keep objects alive")
+        self.rejects('Named { int Id }\nPart { int N }\nReactor : Named, Part { }\n'
+                     'Scenario() {\n r :: Reactor()\n Part* [] all\n all += r\n}',
+                     "can refer to a Reactor only through first parents")
+
     def test_static_owner_diagnostics(self):
         self.rejects('Lib #{ Item* Ref }', "cannot be a borrowed")
         self.rejects('Lib #{ Item* Library()\n int N }\nScenario() {\n t : P{ ${ Lib.N = Lib.Library.Value } }\n}',

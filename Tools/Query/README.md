@@ -1,6 +1,6 @@
-# duckq — search, edit and check Duck code
+# duckq â€” search, edit and check Duck code
 
-[Edit files and functions](#edit-files-and-functions) · [Search by shape](#what-a-query-finds) · [Ask the compiler](#ask-the-compiler)
+[Edit files and functions](#edit-files-and-functions) Â· [Search by shape](#what-a-query-finds) Â· [Ask the compiler](#ask-the-compiler)
 
 `duckq` finds code in a Duck project by its shape. **A query is Duck with holes**:
 you write the code you are looking for and leave out what doesn't matter.

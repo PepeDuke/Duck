@@ -1013,6 +1013,25 @@ bool Symbols::derivesFrom(const std::string &record, const std::string &ancestor
 
   return false;
 }
+size_t Symbols::firstParentDepth(const std::string &record) const {
+  size_t depth = 0;
+
+  for (const auto *fields = &records.at(record).fields; !fields->empty() && fields->front().parentView; ++depth)
+    fields = &records.at(fields->front().type.record).fields;
+
+  return depth;
+}
+bool Symbols::firstParentAncestor(const std::string &record, const std::string &ancestor) const {
+  for (const auto *fields = &records.at(record).fields; !fields->empty() && fields->front().parentView;) {
+    const auto &parent = fields->front().type.record;
+
+    if (parent == ancestor) return true;
+
+    fields = &records.at(parent).fields;
+  }
+
+  return false;
+}
 size_t Symbols::parentPath(const std::string &record, const std::string &base,
                            std::vector<size_t> &path) const {
   size_t count = 0;

@@ -872,9 +872,27 @@ class Analyzer {
       fail(token, "cannot move '" + moved + "' into its own field '" + pathText(target) +
                       "': it would create an ownership cycle");
   }
+  // Whether a tracked or owning `from` may be stored in the alias slot `to`
+  // of a parent container's type, as a Reactor in a Part* []. The parent must
+  // be on the first-parent chain, whose states all start at the object's
+  // address, so the alias word needs no adjusting; calls through it reach the
+  // object's own overrides by the dispatch views its heap block records.
+  bool upcast(const Expr &e, const Type &from, const Type &to) {
+    if (to.role != Type::Alias || from.role == Type::Raw || from.depth != 1 || to.depth != 1 ||
+        !recordValue(from.pointee()) || !recordValue(to.pointee()) || from.record == to.record ||
+        !symbols.derivesFrom(from.record, to.record))
+      return false;
+
+    if (!symbols.firstParentAncestor(from.record, to.record))
+      fail(e.token, "a tracked " + to.record + "* can refer to a " + from.record + " only through first parents: " +
+                        to.record + " must be the first parent of " + from.record + ", or of its first parent, and so on");
+
+    return true;
+  }
   void convert(const Expr &e, Type from, Type to) {
     // A tracked reference stored in an alias slot takes a counted reference.
-    if (to.role == Type::Alias && from.role != Type::Raw && from.depth && from.pointee() == to.pointee()) {
+    if (to.role == Type::Alias && from.role != Type::Raw && from.depth &&
+        (from.pointee() == to.pointee() || upcast(e, from, to))) {
       if (!trackedPlace(e)) fail(e.token, "tracked aliases require a named source");
 
       analysis.conversions[&e] = to;
@@ -4300,6 +4318,16 @@ class Analyzer {
 
     return *local;
   }
+  // An owner moved into storage of tracked aliases: say what to write instead.
+  void aliasesOnly(const Token &token, const Type &type, const Type &element, const std::string &storage) {
+    if (type.role != Type::Owner || element.role != Type::Alias || type.depth != 1 || element.depth != 1 ||
+        (type.pointee() != element.pointee() &&
+         !(recordValue(type.pointee()) && recordValue(element.pointee()) && symbols.derivesFrom(type.record, element.record))))
+      return;
+
+    fail(token, storage + " holds tracked aliases, which do not keep objects alive, so it cannot own '" + token.text +
+                    "': keep the owner elsewhere and store an alias, without '::'");
+  }
   // `xs += ::x`: x moves into a new last element and is left with its default.
   Type moveAppend(const Expr &target, const Expr &move, const Type &element) {
     const auto &source = *move.args[0];
@@ -4308,9 +4336,11 @@ class Analyzer {
     const auto type = expression(source);
     movable = nullptr;
 
-    if (type != element)
+    if (type != element) {
+      aliasesOnly(source.token, type, element, storageText(target));
       fail(source.token, "cannot move '" + source.token.text + "' (" + typeName(type) + ") into " +
                              storageText(target) + ", which holds " + typeName(element));
+    }
 
     analysis.expressionTypes[&move] = element;
     return Type::Long;
@@ -4335,6 +4365,7 @@ class Analyzer {
       const auto type = expression(*s.expr);
       movable = nullptr;
 
+      if (type != element) aliasesOnly(s.expr->token, type, element, storageText(*s.target));
       if (type != element)
         fail(s.expr->token, "cannot move '" + s.expr->token.text + "' (" + typeName(type) + ") into " +
                                 storageText(*s.target) + ", which holds " + typeName(element));
@@ -5375,7 +5406,7 @@ class Analyzer {
         fail(s.token, "tracked binding requires null or an alias assignment");
 
       if (s.expr->kind != ExprKind::Null && (source.role == Type::Raw ||
-          source.pointee() != local.type.pointee()))
+          (source.pointee() != local.type.pointee() && !upcast(*s.expr, source, local.type))))
         fail(s.token, "incompatible tracked alias source");
 
       return false;

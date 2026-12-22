@@ -8,7 +8,7 @@ namespace duck {
 // set for a borrowed result. The local receiving it keeps that word, so a slot
 // of owner role tells at run time whether it owns the object.
 //
-// A block is { payload, references, uses, cleanup }. References count the
+// A block is { payload, references, uses, cleanup, views }. References count the
 // owner, aliases, and active uses; the last one frees the block. Uses is the
 // number of active uses, with bit 63 set once the owner has closed the object.
 // Closing is one atomic step: no use can begin afterwards, and every alias
@@ -21,9 +21,15 @@ namespace duck {
 // the owning thread promotes. An owner moves to another thread only through
 // `P[::x]{ }`, and only while nothing aliases it (heap$transfer), so the task
 // that receives it is then the only thread that can reach it.
+//
+// Views is set when the owner first gets an alias, from the owner's exact
+// type: for a container with overridable methods, an array of its dispatch
+// tables along its first-parent chain, indexed by the reader's own chain
+// depth. A tracked Base* alias of a derived object picks its table there, so
+// its calls reach the object's overrides. It is null for other payloads.
 std::string heapRuntimeIR() {
   return R"IR(
-%duck.heap.block = type { ptr, i64, i64, ptr }
+%duck.heap.block = type { ptr, i64, i64, ptr, ptr }
 
 define internal ptr @duck.heap$alloc(i64 %bytes) {
   %p = call ptr @malloc(i64 %bytes)
@@ -60,7 +66,7 @@ live:
   ret ptr %p
 }
 
-define internal ptr @duck.heap$alias(ptr %slot, i1 %owner) {
+define internal ptr @duck.heap$alias(ptr %slot, i1 %owner, ptr %views) {
   %word = load ptr, ptr %slot
   %nil = icmp eq ptr %word, null
   br i1 %nil, label %empty, label %classify
@@ -73,7 +79,7 @@ classify:
   %create = and i1 %owner, %direct
   br i1 %create, label %promote, label %retain
 promote:
-  %new = call ptr @duck.heap$alloc(i64 32)
+  %new = call ptr @duck.heap$alloc(i64 40)
   store ptr %word, ptr %new
   %count = getelementptr %duck.heap.block, ptr %new, i32 0, i32 1
   store i64 2, ptr %count
@@ -81,6 +87,8 @@ promote:
   store i64 0, ptr %newUses
   %newCleanup = getelementptr %duck.heap.block, ptr %new, i32 0, i32 3
   store ptr null, ptr %newCleanup
+  %newViews = getelementptr %duck.heap.block, ptr %new, i32 0, i32 4
+  store ptr %views, ptr %newViews
   %addr = ptrtoint ptr %new to i64
   %tag = or i64 %addr, 1
   %tagged = inttoptr i64 %tag to ptr
@@ -278,8 +286,8 @@ define internal void @duck.heap$slot(ptr %slot) {
 ; or null when the slot is empty or the object is closed. A use also holds a
 ; reference, so the block outlives a slot cleared while the use is active.
 ; %record receives the block; heap$unpin ends the use.
-define internal ptr @duck.heap$pin(ptr %slot, i1 %owner, ptr %record) {
-  %block = call ptr @duck.heap$alias(ptr %slot, i1 %owner)
+define internal ptr @duck.heap$pin(ptr %slot, i1 %owner, ptr %record, ptr %views) {
+  %block = call ptr @duck.heap$alias(ptr %slot, i1 %owner, ptr %views)
   %nil = icmp eq ptr %block, null
   br i1 %nil, label %absent, label %start
 absent:
@@ -303,6 +311,33 @@ pinned:
   store ptr %block, ptr %record
   %p = load ptr, ptr %block
   ret ptr %p
+}
+
+; The dispatch table for a reader at first-parent depth %depth of the object
+; a slot's word refers to, or %fallback when there is no block or no views.
+; An owner's plain payload word has no block, and its type is exact.
+define internal ptr @duck.heap$view(ptr %word, i1 %owner, i64 %depth, ptr %fallback) {
+  %nil = icmp eq ptr %word, null
+  br i1 %nil, label %static, label %classify
+classify:
+  %bits = ptrtoint ptr %word to i64
+  %flag = and i64 %bits, 3
+  %direct = icmp eq i64 %flag, 0
+  %plain = and i1 %owner, %direct
+  br i1 %plain, label %static, label %load
+load:
+  %address = and i64 %bits, -4
+  %block = inttoptr i64 %address to ptr
+  %slot = getelementptr %duck.heap.block, ptr %block, i32 0, i32 4
+  %views = load ptr, ptr %slot
+  %none = icmp eq ptr %views, null
+  br i1 %none, label %static, label %pick
+pick:
+  %at = getelementptr ptr, ptr %views, i64 %depth
+  %table = load ptr, ptr %at
+  ret ptr %table
+static:
+  ret ptr %fallback
 }
 
 ; Ends the use held in %record, if any, finishing a closed object at its last.

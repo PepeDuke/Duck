@@ -329,6 +329,12 @@ struct Symbols : std::map<std::string, Signature> {
   const_iterator findMethod(const std::string &record, const std::string &name,
                             MemberPath &path) const;
   bool derivesFrom(const std::string &record, const std::string &ancestor) const;
+  // How many first-parent steps lead from record to a container without
+  // parents. A first parent's state starts the container's own, so every
+  // container on that chain shares the object's address.
+  size_t firstParentDepth(const std::string &record) const;
+  // Whether ancestor is on record's chain of first parents (and not record).
+  bool firstParentAncestor(const std::string &record, const std::string &ancestor) const;
   // How many times base occurs among record's parents, transitively, and
   // the parent-view path to its first occurrence, left to right, depth first.
   size_t parentPath(const std::string &record, const std::string &base, std::vector<size_t> &path) const;

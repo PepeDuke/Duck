@@ -417,7 +417,7 @@ class Generator {
     usesHeapRuntime = true;
     auto payload = fresh();
     emit(payload + " = call ptr @duck.heap$pin(ptr " + slot.value + ", i1 " + ownerFlag(slot.type) + ", ptr " + record +
-         ")");
+         ", ptr " + views(slot.type) + ")");
     return payload;
   }
   // Begins a use of the object e refers to, for the rest of the statement.
@@ -513,6 +513,8 @@ class Generator {
 
     r.rooted = tableRoot(*e, r.view, r.root);
 
+    if (!r.rooted && trackedReceiver(*e, r)) return r;
+
     if (analysis.expressionTypes.at(e).depth) r.address = dereference(*e).value;
     else if (e->addressable() && !analysis.properties.count(e)) r.address = location(*e).value;
     else {
@@ -524,6 +526,55 @@ class Generator {
     }
 
     return r;
+  }
+  // A tracked alias of a container that others may derive from can refer to
+  // a derived object (a Reactor in a Part* []), so a call through it takes
+  // the object's own table from its heap block and dispatches like a call on
+  // a reference parameter. So can a local that kept a borrowed result, as
+  // q : Registry.Find(0); other owners hold their exact type. The alias stays
+  // in use for the statement, as any dereference of a tracked slot does.
+  bool trackedReceiver(const Expr &e, Receiver &r) {
+    const auto type = analysis.expressionTypes.at(&e);
+    const bool lentLocal = type.role == Type::Owner && e.kind == ExprKind::Name && !analysis.staticFields.count(&e) &&
+                           declaredBinding(e.token).lent;
+
+    if ((type.role != Type::Alias && !lentLocal) || type.depth != 1 || !recordValue(type.pointee()) ||
+        dispatchNames(type.record).empty() || shared.exactReceiver(type.record) || !e.addressable() ||
+        e.kind == ExprKind::Unary || analysis.properties.count(&e) || analysis.collectionMembers.count(&e) ||
+        analysis.enumProperties.count(&e) ||
+        (e.kind == ExprKind::Name && !analysis.staticFields.count(&e) && declaredBinding(e.token).scopedBorrow))
+      return false;
+
+    usesHeapRuntime = true;
+    const auto slot = location(e);
+    // A pin records the untagged block; otherwise the slot's word is decoded.
+    std::string payload, block = fresh();
+
+    if (pinning) {
+      const auto record = useRecord();
+      activeUses.push_back(record);
+      payload = pinCall(slot, record);
+      emit(block + " = load ptr, ptr " + record);
+    } else {
+      emit(block + " = load ptr, ptr " + slot.value);
+      payload = fresh();
+      emit(payload + " = call ptr @duck.heap$payload(ptr " + block + ", i1 " + ownerFlag(type) + ")");
+    }
+
+    auto valid = fresh();
+    emit(valid + " = icmp ne ptr " + payload + ", null");
+    require(valid);
+
+    const auto view = fresh();
+    emit(view + " = call ptr @duck.heap$view(ptr " + block + ", i1 " + (pinning ? "false" : ownerFlag(type)) + ", i64 " +
+         std::to_string(functions.firstParentDepth(type.record)) + ", ptr " + table({type.record, {}}) + ")");
+    r.rooted = true;
+    r.root.type = type.pointee();
+    r.root.value = payload;
+    r.root.table = view;
+    r.view.clear();
+    r.address = payload;
+    return true;
   }
   // The receiver and dispatch-table arguments for calling method `target`
   // on r. A call on this, or on a container reference parameter, runs the
@@ -1923,6 +1974,33 @@ class Generator {
     }
   }
   static std::string ownerFlag(Type type) { return type.role == Type::Owner ? "true" : "false"; }
+  // The dispatch views a heap block records when the owner in a slot of this
+  // type first gets an alias: the tables of the owner's exact container, one
+  // per container on its first-parent chain, indexed by that container's own
+  // first-parent depth. A tracked alias of an ancestor's type reads its table
+  // there (heap$view). Only an owner creates a block, and an owner's type is
+  // exact: nothing converts an owner to a parent's type.
+  std::string views(const Type &type) {
+    if (type.role != Type::Owner || type.depth != 1 || !recordValue(type.pointee()) ||
+        dispatchNames(type.record).empty())
+      return "null";
+
+    const auto &record = type.record;
+    const auto symbol = "@\"duck$views." + record + "\"";
+
+    if (helpers.count(symbol)) return symbol;
+
+    const auto depth = functions.firstParentDepth(record);
+    std::string entries;
+
+    // Entry j serves a reader j first-parent steps above the chain's end, which
+    // is depth - j steps below the object's own type.
+    for (size_t j = 0; j <= depth; ++j)
+      entries += std::string(j ? ", " : "") + "ptr " + table({record, std::vector<size_t>(depth - j, 0)});
+
+    helpers[symbol] = symbol + " = internal constant [" + std::to_string(depth + 1) + " x ptr] [" + entries + "]\n";
+    return symbol;
+  }
   // Whether this owner-role value can turn out to be borrowed at run time.
   bool mayBeBorrowed(const Expr &source) const {
     if (source.kind == ExprKind::Name) return declaredBinding(source.token).lent;
@@ -1947,7 +2025,8 @@ class Generator {
     usesHeapRuntime = true;
     auto binding = location(source);
     auto word = fresh();
-    emit(word + " = call ptr @duck.heap$alias(ptr " + binding.value + ", i1 " + ownerFlag(binding.type) + ")");
+    emit(word + " = call ptr @duck.heap$alias(ptr " + binding.value + ", i1 " + ownerFlag(binding.type) + ", ptr " +
+         views(binding.type) + ")");
     return word;
   }
   // A new heap object holding value, as an owner word.
@@ -5114,7 +5193,8 @@ class Generator {
       } else if (capture.kind == Capture::Alias) {
         usesHeapRuntime = true;
         auto alias = fresh();
-        emit(alias + " = call ptr @duck.heap$alias(ptr " + binding.value + ", i1 " + ownerFlag(binding.type) + ")");
+        emit(alias + " = call ptr @duck.heap$alias(ptr " + binding.value + ", i1 " + ownerFlag(binding.type) + ", ptr " +
+             views(binding.type) + ")");
         emit("store ptr " + alias + ", ptr " + target);
         dispose += "  %s" + offset + " = getelementptr i8, ptr %c, i64 " + offset +
                    "\n  call void @duck.heap$drop(ptr %s" + offset + ", i1 false, ptr null)\n";

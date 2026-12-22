@@ -1898,6 +1898,22 @@ holds, and overwriting or destroying one releases it, through the same paths as
 once it has expired. Removing an entry releases its alias, so `(list--)` is
 rejected. An expired entry stays in place and compares equal to null.
 
+An alias slot of a parent's type can refer to a derived object: `Part* [] All`
+takes `All += reactor`, and a `Part* Ref` field takes `holder.Ref = reactor`.
+The parent must be on the first-parent chain (`Reactor : Part`, or `Core :
+Reactor`), whose states all start at the object's address, so the word needs no
+adjusting; `Reactor : Named, Part` is rejected. A call through such an alias,
+or through a local that kept a borrowed result (`q : Registry.Find(0)`), runs
+the object's own overrides, as a call through a reference parameter does: the
+control block records the owner's dispatch tables along its first-parent chain
+when the owner first gets an alias, and the call picks the table at the alias
+type's own depth (`heap$view`). Owners keep their exact type, so `::` never
+converts to a parent's type, and since alias storage never owns, `All += ::p`
+is rejected with a hint to store the alias instead. In an executable, a
+container nothing derives from skips the lookup. Duck calls (`p..Foo()`) through
+a pointer still use its declared type, and raw typed pointers (`Part* p` locals
+and parameters) are unchanged.
+
 `target :: source` runs the cycle check before changing anything. Instead of
 walking up from the destination, it searches the moved object's subtree for the
 destination slot: a by-value container, parent state, array element, or `this`
@@ -1932,8 +1948,8 @@ yet.
 
 ### Active uses
 
-A control block is `{ payload, references, uses, cleanup }`, where bit 63 of
-`uses` means closed. Dropping an owner publishes the cleanup and sets that bit
+A control block is `{ payload, references, uses, cleanup, views }`, where bit 63
+of `uses` means closed, and `views` holds the owner's dispatch tables for parent-typed aliases. Dropping an owner publishes the cleanup and sets that bit
 with one atomic operation. `heap$pin` increments `uses` unless the object is
 closed, and takes a reference so the block outlives a cleared slot; `heap$unpin`
 undoes both. Whichever operation leaves a closed object with no uses runs the
