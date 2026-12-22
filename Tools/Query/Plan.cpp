@@ -31,6 +31,28 @@ bool forWeb(const duckbuild::WebSettings &web) {
 duck::Target targetNamed(const std::string &name) {
     return name == "linux" ? duck::Target::Linux : name == "wasm64" ? duck::Target::Wasm64 : duck::HostTarget;
 }
+// What a plan takes from something it watches: of a folder a hash of the names
+// in it and what each is, in any order, and of a source only that it is there.
+// 0 for project files and the like, whose contents matter.
+std::uint64_t namesIn(const fs::path &folder) {
+    std::error_code error;
+    if (folder.extension() == ".dk" && fs::is_regular_file(folder, error)) return 1;
+    std::uint64_t names = 0;
+    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::error_code unknown;
+        names += hashText(it->path().filename().u8string() + char('0' + int(it->symlink_status(unknown).type()))) | 1;
+    }
+    return error ? 0 : names;
+}
+std::string located(const toml::parse_error &error) {
+    const auto &source = error.source();
+    const auto file = source.path ? fs::u8path(*source.path).filename().u8string() + ":" : std::string("line ");
+    return file + std::to_string(source.begin.line) + ":" + std::to_string(source.begin.column) + ": " + std::string(error.description());
+}
+std::string describe(const UnreadProject &project) {
+    const auto name = fs::u8path(project.path).filename().u8string() + ":";
+    return project.message.compare(0, name.size(), name) == 0 ? project.message : name + " " + project.message;
+}
 } // namespace
 
 Selection Selection::find(const LoadOptions &options, const fs::path &workingFolder) {
@@ -51,6 +73,29 @@ Selection Selection::find(const LoadOptions &options, const fs::path &workingFol
     if (fs::is_directory(selection.origin)) selection.folder = selection.origin;
     return selection;
 }
+void Selection::needProject(const LoadOptions &options, const fs::path &workingFolder) const {
+    if (!options.project.empty() || !projects.empty()) return;
+    std::string message = "there is no Duck project (.dkp file) in " + workingFolder.u8string() + " or in a folder above it";
+    std::vector<std::string> below;
+    std::error_code error;
+    for (fs::directory_iterator it(workingFolder, error), end; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().u8string();
+        std::error_code unknown;
+        if (name.empty() || name[0] == '.' || !it->is_directory(unknown)) continue;
+        for (fs::directory_iterator inner(it->path(), unknown); !unknown && inner != end; inner.increment(unknown))
+            if (inner->path().extension() == ".dkp") {
+                below.push_back(name);
+                break;
+            }
+    }
+    if (!below.empty()) {
+        std::sort(below.begin(), below.end());
+        message += "\nduckq: note: these folders in it have one, run duckq there:";
+        for (size_t i = 0; i < std::min<size_t>(below.size(), 8); ++i) message += (i ? ", " : " ") + below[i];
+        if (below.size() > 8) message += " and " + std::to_string(below.size() - 8) + " more";
+    }
+    throw std::runtime_error(message);
+}
 std::string Selection::identity() const {
     auto text = origin.u8string();
     for (const auto &project : projects) text += "\n" + project.u8string();
@@ -65,9 +110,13 @@ fs::path Selection::indexFile() const {
 
 Plan Plan::read(const Selection &selection) {
     Plan plan;
-    std::map<fs::path, FileKey> touched;
+    std::map<fs::path, Watch> touched;
+    // Before the folder is read: what changes after this is noticed next time.
     auto watch = [&](const fs::path &path) {
-        if (!touched.count(path)) touched.emplace(path, fileKey(path.u8string()));
+        if (touched.count(path)) return;
+        Watch watched{path.u8string(), fileKey(path.u8string())};
+        watched.names = namesIn(path);
+        touched.emplace(path, std::move(watched));
     };
     std::map<fs::path, size_t> seen;
     std::map<size_t, std::map<std::string, std::string>> flags; // Of files in projects with other flags: name to line, empty when they disagree.
@@ -109,9 +158,8 @@ Plan Plan::read(const Selection &selection) {
         duckbuild::ReadLog log;
         log.touched = watch;
         duckbuild::readLog = &log;
-        std::string firstError;
-        size_t loaded = 0;
         for (const auto &path : selection.projects) {
+            const auto before = plan.projects.size(), unreadBefore = plan.unread.size();
             bool systems = false; // Whether any pattern depends on the system.
             for (const char *target : {"native", "linux", "wasm64"}) {
                 if (target != std::string("native") && (!systems || targetNamed(target) == duck::HostTarget)) continue;
@@ -162,14 +210,23 @@ Plan Plan::read(const Selection &selection) {
                             plan.projects.push_back({path.u8string(), targetNamed(other), forWeb(project.web)});
                         }
                     remember(plan.buildFolders, project.buildDir.u8string());
-                    ++loaded;
+                } catch (const toml::parse_error &error) {
+                    plan.unread.push_back({path.u8string(), targetNamed(target), false, located(error)});
                 } catch (const std::exception &error) {
-                    if (firstError.empty()) firstError = path.filename().u8string() + ": " + error.what();
+                    plan.unread.push_back({path.u8string(), targetNamed(target), false, error.what()});
                 }
+            }
+            if (plan.projects.size() == before && plan.unread.size() > unreadBefore) {
+                plan.unread.resize(unreadBefore + 1); // The first reason is enough.
+                plan.unread.back().whole = true;
             }
         }
         duckbuild::readLog = nullptr;
-        if (!loaded) throw std::runtime_error(firstError);
+        if (plan.projects.empty()) {
+            std::string all;
+            for (const auto &project : plan.unread) all += (all.empty() ? "" : "\nduckq: ") + describe(project);
+            throw std::runtime_error(all);
+        }
     } else if (selection.folder.empty()) {
         add(selection.origin, "", true, "");
         loose = true;
@@ -209,14 +266,19 @@ Plan Plan::read(const Selection &selection) {
                 plan.files.push_back({item.path().u8string(), FileRole::Standard, {}, {}, {}});
     }
 #endif
-    for (const auto &[path, key] : touched) plan.watches.push_back({path.u8string(), key});
+    for (auto &[path, watched] : touched) plan.watches.push_back(std::move(watched));
     return plan;
 }
 
-bool Plan::current() const {
+bool Plan::current() {
     std::atomic<bool> same{true};
     duck::parallelFor(watches.size(), [&](size_t i) {
-        if (same && fileKey(watches[i].path) != watches[i].key) same = false;
+        if (!same) return;
+        auto &watched = watches[i];
+        const auto key = fileKey(watched.path);
+        if (key == watched.key) return;
+        if (watched.names && namesIn(fs::u8path(watched.path)) == watched.names) watched.key = key;
+        else same = false;
     });
     return same;
 }
@@ -230,7 +292,9 @@ std::string Plan::save(const std::string &identity) const {
     };
     texts(modules), texts(ownModules), texts(buildFolders);
     out.number(watches.size());
-    for (const auto &w : watches) out.text(w.path), out.number(w.key.size), out.number(std::uint64_t(w.key.time));
+    for (const auto &w : watches) out.text(w.path), out.number(w.key.size), out.number(std::uint64_t(w.key.time)), out.number(w.names);
+    out.number(unread.size());
+    for (const auto &u : unread) out.text(u.path), out.number(std::uint64_t(u.target)), out.number(u.whole), out.text(u.message);
     out.number(files.size());
     for (const auto &f : files) out.text(f.path), out.number(std::uint64_t(f.role)), out.text(f.module), out.text(f.ownModule), out.text(f.defines);
     auto numbers = [&](const std::vector<std::uint32_t> &values) {
@@ -256,8 +320,13 @@ bool Plan::load(const std::string &bytes, const std::string &identity, Plan &pla
         texts(plan.modules), texts(plan.ownModules), texts(plan.buildFolders);
         for (auto n = in.number(); n; --n) {
             Watch w;
-            w.path = in.text(), w.key.size = in.number(), w.key.time = std::int64_t(in.number());
+            w.path = in.text(), w.key.size = in.number(), w.key.time = std::int64_t(in.number()), w.names = in.number();
             plan.watches.push_back(std::move(w));
+        }
+        for (auto n = in.number(); n; --n) {
+            UnreadProject u;
+            u.path = in.text(), u.target = duck::Target(in.number()), u.whole = in.number() != 0, u.message = in.text();
+            plan.unread.push_back(std::move(u));
         }
         for (auto n = in.number(); n; --n) {
             PlannedFile f;
@@ -285,5 +354,12 @@ bool Plan::load(const std::string &bytes, const std::string &identity, Plan &pla
     } catch (const std::exception &) {
         return false;
     }
+}
+
+bool reportUnread(const Plan &plan, std::ostream &error) {
+    bool any = false;
+    for (const auto &project : plan.unread)
+        if (project.whole) error << "duckq: left out, as it cannot be read: " << describe(project) << '\n', any = true;
+    return any;
 }
 } // namespace duckq

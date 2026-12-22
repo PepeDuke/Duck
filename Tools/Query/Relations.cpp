@@ -49,6 +49,7 @@ struct Use {
     std::string from;              // The declaration it is in, or empty.
     std::vector<size_t> units{};   // Where the link exists.
     std::string reason{};          // Why it is not certain, or empty.
+    const BranchFact *off = nullptr; // The #if or #else around it that no checked build compiles.
     auto place() const { return std::tie(target, file, line, column); }
 };
 
@@ -81,13 +82,13 @@ public:
     // ---- Symbols ----
     // Gathers the same symbol from all units, of those `some` gives for each
     // unit's links, sorted, that fit.
-    template <class Some, class Fits> std::vector<Target> targets(Some some, Fits fits) const {
+    template <class Some, class Fits> std::vector<Target> targets(Some some, Fits fits, size_t workers = duck::Workers) const {
         std::vector<std::vector<std::uint32_t>> found(units.size());
         duck::parallelFor(units.size(), [&](size_t u) {
             for (const auto i : some(units[u].links()))
                 if (fits(units[u], i)) found[u].push_back(i);
-        });
-        return gathered(found);
+        }, workers);
+        return gathered(found, workers);
     }
     static std::vector<std::uint32_t> every(const ModuleLinks &links) {
         std::vector<std::uint32_t> all;
@@ -95,43 +96,50 @@ public:
         return all;
     }
     // The same for symbols already found, sorted, by unit.
-    std::vector<Target> gathered(const std::vector<std::vector<std::uint32_t>> &found) const {
+    std::vector<Target> gathered(const std::vector<std::vector<std::uint32_t>> &found, size_t workers = duck::Workers) const {
         std::vector<std::unordered_map<std::uint32_t, std::set<size_t>>> blocks(units.size()); // Of containers.
+        size_t count = 0;
+        for (const auto &ids : found) count += ids.size();
+        // A few are looked up sooner than threads start.
         duck::parallelFor(units.size(), [&](size_t u) {
             const auto &links = units[u].links();
             if (std::none_of(found[u].begin(), found[u].end(), [&](std::uint32_t i) { return links.symbol(i).kind == SymbolKind::Container; })) return;
             for (const auto i : found[u]) links.declarations(i, [&](const Link &link) { blocks[u][i].insert(fileOf(units[u], link.file)); });
-        });
+        }, count < 256 ? 1 : workers);
         std::vector<Target> all;
-        std::multimap<std::pair<SymbolKind, std::string>, size_t> known;
+        std::unordered_map<std::string_view, std::vector<size_t>> known; // By key.
         for (size_t u = 0; u < units.size(); ++u)
             for (const auto id : found[u]) {
                 const auto &links = units[u].links();
                 const auto &s = links.symbol(id);
-                std::set<size_t> declared = blocks[u].count(id) ? blocks[u][id] : std::set<size_t>();
+                // Where it is declared: a container also where its blocks are.
                 const auto file = fileOf(units[u], s.file);
-                if (file != SIZE_MAX) declared.insert(file);
-                const std::pair<SymbolKind, std::string> key(s.kind, links.text(s.key));
+                const auto block = blocks[u].find(id);
+                const auto *more = block == blocks[u].end() || block->second.empty() ? nullptr : &block->second;
+                auto declaredIn = [&](const Target &other) {
+                    if ((file == SIZE_MAX && !more) || other.declared.empty()) return true; // A block of it may be in a file only some builds have.
+                    return (file != SIZE_MAX && other.declared.count(file)) ||
+                           (more && std::any_of(more->begin(), more->end(), [&](size_t f) { return other.declared.count(f) != 0; }));
+                };
+                const auto key = links.text(s.key);
+                auto &same = known[key];
                 size_t at = SIZE_MAX;
-                for (auto [one, end] = known.equal_range(key); one != end; ++one) {
-                    auto &other = all[one->second];
-                    // A block of it may be in a file only some builds have.
-                    const bool same = declared.empty() || other.declared.empty() ||
-                                      std::any_of(declared.begin(), declared.end(), [&](size_t f) { return other.declared.count(f) != 0; });
-                    if (!same) continue;
-                    at = one->second;
-                    break;
-                }
+                for (const auto one : same)
+                    if (all[one].kind == s.kind && declaredIn(all[one])) {
+                        at = one;
+                        break;
+                    }
                 if (at == SIZE_MAX) {
                     at = all.size();
-                    known.emplace(key, at);
-                    all.push_back({s.kind, key.second, std::string(links.text(s.name)), std::string(links.text(s.detail))});
+                    same.push_back(at);
+                    all.push_back({s.kind, std::string(key), std::string(links.text(s.name)), std::string(links.text(s.detail))});
                 }
                 auto &target = all[at];
                 if (file != SIZE_MAX && (target.file == SIZE_MAX || (!target.sure && units[u].declares(s))))
                     target.file = file, target.line = s.line, target.column = s.column, target.sure = units[u].declares(s);
                 if (target.detail.empty()) target.detail = links.text(s.detail);
-                target.declared.insert(declared.begin(), declared.end());
+                if (file != SIZE_MAX) target.declared.insert(file);
+                if (more) target.declared.insert(more->begin(), more->end());
                 target.ids.emplace_back(u, id);
             }
         std::stable_sort(all.begin(), all.end(), [](const Target &a, const Target &b) { return std::tie(a.name, a.file, a.line) < std::tie(b.name, b.file, b.line); });
@@ -258,30 +266,48 @@ public:
         for (auto &one : found) all.insert(all.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
         return united(std::move(all));
     }
+    // The same for each target apart, in one pass. A symbol may be in several.
+    std::vector<std::vector<Use>> usesOfEach(const std::vector<Target> &targets, LinkKinds kinds) const {
+        std::vector<std::vector<std::pair<std::uint32_t, size_t>>> wanted(units.size());
+        for (size_t t = 0; t < targets.size(); ++t)
+            for (const auto &[unit, id] : targets[t].ids) wanted[unit].emplace_back(id, t);
+        std::vector<std::vector<Use>> found(units.size());
+        duck::parallelFor(units.size(), [&](size_t u) {
+            std::sort(wanted[u].begin(), wanted[u].end());
+            for (const auto &[id, target] : wanted[u])
+                units[u].links().linksTo(id, [&, target = target](const Link &link) {
+                    if (link.kinds & kinds) addUse(found[u], u, link, target);
+                });
+        });
+        std::vector<std::vector<Use>> each(targets.size());
+        for (auto &unit : found)
+            for (auto &use : unit) each[use.target].push_back(std::move(use));
+        for (auto &one : each) one = united(std::move(one));
+        return each;
+    }
     // What code in the targets links to, with the places, whose target is then
-    // a number in `to`.
-    std::vector<Use> usedBy(const std::vector<Target> &targets, LinkKinds kinds, std::vector<Target> &to) const {
+    // a number in `to`. `fits` picks the links by unit and link.
+    template <class Fits> std::vector<Use> usedBy(const std::vector<Target> &targets, Fits fits, std::vector<Target> &to, size_t workers) const {
         std::vector<std::set<std::uint32_t>> inside(units.size());
         for (const auto &t : targets)
             for (const auto &[u, id] : t.ids) inside[u].insert(id);
-        auto each = [&](size_t u, auto found) {
+        std::vector<std::vector<Link>> found(units.size());
+        std::vector<std::vector<std::uint32_t>> reached(units.size());
+        duck::parallelFor(units.size(), [&](size_t u) {
             for (const auto from : inside[u])
                 units[u].links().linksFrom(from, [&](const Link &link) {
-                    if (link.to && link.kinds & kinds) found(link);
+                    if (link.to && fits(units[u], link)) found[u].push_back(link), reached[u].push_back(link.to);
                 });
-        };
-        std::vector<std::vector<std::uint32_t>> reached(units.size());
-        for (size_t u = 0; u < units.size(); ++u) {
-            std::set<std::uint32_t> ids;
-            each(u, [&](const Link &link) { ids.insert(link.to); });
-            reached[u].assign(ids.begin(), ids.end());
-        }
-        to = gathered(reached);
-        std::map<std::pair<size_t, std::uint32_t>, size_t> targetOf;
+            std::sort(reached[u].begin(), reached[u].end());
+            reached[u].erase(std::unique(reached[u].begin(), reached[u].end()), reached[u].end());
+        }, workers);
+        to = gathered(reached, workers);
+        std::vector<std::unordered_map<std::uint32_t, size_t>> targetOf(units.size());
         for (size_t t = 0; t < to.size(); ++t)
-            for (const auto &id : to[t].ids) targetOf.emplace(id, t);
+            for (const auto &[u, id] : to[t].ids) targetOf[u].emplace(id, t);
         std::vector<Use> all;
-        for (size_t u = 0; u < units.size(); ++u) each(u, [&](const Link &link) { addUse(all, u, link, targetOf.at({u, link.to})); });
+        for (size_t u = 0; u < units.size(); ++u)
+            for (const auto &link : found[u]) addUse(all, u, link, targetOf[u].at(link.to));
         return united(std::move(all));
     }
     static std::vector<Use> united(std::vector<Use> all) {
@@ -298,15 +324,15 @@ public:
         }
         return kept;
     }
-    // The methods these override, or with `down` those that override them, all the way.
-    std::vector<Target> overrides(const std::vector<Target> &of, bool down) const {
-        std::vector<std::vector<std::uint32_t>> ids(units.size());
+    // The methods one overrides, or with `down` those that override it, all the way.
+    std::vector<Target> overrides(const Target &of, bool down) const {
+        if (of.kind != SymbolKind::Method) return {};
+        std::vector<std::vector<std::uint32_t>> own(units.size()), ids(units.size());
+        for (const auto &[unit, id] : of.ids) own[unit].push_back(id);
         bool any = false;
         for (size_t u = 0; u < units.size(); ++u) {
-            std::vector<std::uint32_t> left;
-            for (const auto &t : of)
-                for (const auto &[unit, id] : t.ids)
-                    if (unit == u && t.kind == SymbolKind::Method) left.push_back(id);
+            auto left = std::move(own[u]);
+            if (left.empty()) continue;
             const std::set<std::uint32_t> first(left.begin(), left.end());
             auto reached = first;
             while (!left.empty()) {
@@ -327,8 +353,9 @@ public:
 
     // ---- What only the name tells ----
     // Every place in the searched files where a name is written and the
-    // compiler has no answer, with the reason.
-    std::vector<Use> unresolved(const std::string &name, const SearchOptions &search) {
+    // compiler has no answer, with the reason. `written` gets every place, also
+    // those it has one for.
+    std::vector<Use> unresolved(const std::string &name, const SearchOptions &search, std::vector<Use> &written) {
         std::vector<size_t> files;
         Filter filter;
         filter.name(name);
@@ -346,7 +373,7 @@ public:
             for (const auto i : links.called(name))
                 if (const auto &s = links.symbol(i); unit.declares(s)) declared.emplace(fileOf(unit, s.file), s.line, s.column);
         }
-        std::vector<std::vector<Use>> found(files.size());
+        std::vector<std::vector<Use>> found(files.size()), everywhere(files.size());
         duck::parallelFor(files.size(), [&](size_t k) {
             const auto file = files[k];
             std::vector<std::pair<const ModuleLinks *, std::uint32_t>> known; // The units that have it.
@@ -357,14 +384,27 @@ public:
             for (const auto &tokens : index.files[file].tokens)
                 for (size_t i = 0; i < tokens.size(); ++i) {
                     const auto &t = tokens[i];
-                    if (t.origin || !word(t) || t.text != name || declared.count({file, t.line, t.column}) || !seen.emplace(t.line, t.column).second) continue;
+                    if (t.origin || !word(t) || t.text != name || !seen.emplace(t.line, t.column).second) continue;
+                    everywhere[k].push_back({0, file, t.line, t.column});
+                    if (declared.count({file, t.line, t.column})) continue;
                     // T.IsTrue(...): an assertion, whatever else is called that.
                     if (i > 1 && tokens[i - 1].text == duck::Tok::Dot && tokens[i - 2].text.str() == "T") continue;
                     const bool linked = std::any_of(known.begin(), known.end(), [&](const auto &one) { return one.first->linked(one.second, t.line, t.column); });
-                    if (!linked) found[k].push_back({0, file, t.line, t.column, 0, SymbolKind::Builtin, {}, {}, reasonAt(file, t.line, t.column)});
+                    if (linked) continue;
+                    Use use{0, file, t.line, t.column, 0, SymbolKind::Builtin, {}, {}, reasonAt(file, t.line, t.column)};
+                    if (use.reason == NotCompiled) use.off = offAt(file, t.line, t.column);
+                    if (use.off) {
+                        // Nothing says what it is, but how it is written tells some.
+                        const auto &declarations = index.files[file].facts.declarations;
+                        const bool declares = std::any_of(declarations.begin(), declarations.end(), [&](const DeclarationFact &d) { return d.line == t.line && d.column == t.column; });
+                        use.kinds = declares ? Declares : i + 1 < tokens.size() && tokens[i + 1].text == duck::Tok::LeftParen ? Calls : 0;
+                        use.reason += ", in " + conditionOf(file, *use.off);
+                    }
+                    found[k].push_back(std::move(use));
                 }
             std::sort(found[k].begin(), found[k].end(), [](const Use &a, const Use &b) { return a.place() < b.place(); });
         });
+        for (auto &one : everywhere) written.insert(written.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
         std::vector<Use> all;
         for (auto &one : found) all.insert(all.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
         for (auto &use : all)
@@ -442,10 +482,52 @@ private:
         }
         return text;
     }
+public:
+    static constexpr const char *NotCompiled = "not compiled here";
+    // The branch that leaves a place out: one that is off, or else the inner
+    // one of those that depend on the build.
+    const BranchFact *offAt(size_t file, int line, int column) const {
+        const BranchFact *around = nullptr;
+        for (const auto &b : index.files[file].facts.branches) {
+            if (b.state == duck::Branch::On || std::tie(b.line, b.column) >= std::tie(line, column) || std::tie(line, column) >= std::tie(b.endLine, b.endColumn)) continue;
+            around = &b;
+            if (b.state == duck::Branch::Off) break;
+        }
+        return around;
+    }
+    // "#if CHEATS (CHEATS = false)": with what the flags are in the builds that have the file.
+    std::string conditionOf(size_t file, const BranchFact &branch) const {
+        const std::string condition(index.files[file].facts.text(branch.condition));
+        std::string values;
+        std::set<std::string> named;
+        for (size_t at = 0; at < condition.size();) {
+            auto letter = [&](size_t i) { return i < condition.size() && (std::isalnum(static_cast<unsigned char>(condition[i])) || condition[i] == '_'); };
+            auto end = at;
+            while (letter(end)) ++end;
+            const auto flag = condition.substr(at, end - at);
+            at = end + (end == at);
+            if (flag.empty() || !named.insert(flag).second) continue;
+            std::set<std::string> found;
+            for (const auto &unit : units)
+                for (const auto i : unit.planned) {
+                    const auto &build = plan.builds[i];
+                    const auto &sources = plan.sourceSets[build.sources];
+                    if (std::find(sources.begin(), sources.end(), std::uint32_t(file)) == sources.end()) continue;
+                    std::istringstream lines(build.defines);
+                    for (std::string line; std::getline(lines, line);)
+                        if (line.compare(0, flag.size() + 1, flag + "=") == 0) found.insert(line.substr(flag.size() + 1));
+                }
+            if (found.empty()) continue;
+            values += (values.empty() ? " (" : ", ") + flag + " = ";
+            for (auto it = found.begin(); it != found.end(); ++it) values += (it == found.begin() ? "" : " or ") + *it;
+        }
+        return condition + values + (values.empty() ? "" : ")");
+    }
+private:
     std::string reasonAt(size_t file, int line, int column) const {
         const auto &facts = index.files[file].facts;
         if (facts.has(LexFailed) || facts.has(ParseFailed)) return "the file does not parse";
-        if (const auto *branch = facts.branchAt(line, column); branch && branch->state == duck::Branch::Off) return "not compiled here";
+        if (const auto *branch = facts.branchAt(line, column); branch && branch->state == duck::Branch::Off) return NotCompiled;
         bool listed = false, sound = false;
         const auto *d = functionAt(facts, line);
         for (const auto &unit : units) {
@@ -463,7 +545,7 @@ private:
         if (!listed) return "in no module that was checked";
         if (!sound) return "its module has errors in declarations or files";
         if (facts.has(DefinesMacros) && !d) return "in a macro";
-        if (facts.branchAt(line, column)) return "not compiled here";
+        if (facts.branchAt(line, column)) return NotCompiled;
         return "the compiler gives no answer";
     }
 };
@@ -581,9 +663,12 @@ public:
     std::string json(const Use &use, const Target *target) {
         std::string text = std::string("{\"certain\": ") + (use.reason.empty() ? "true" : "false");
         if (!use.reason.empty()) text += ", \"reason\": " + jsonString(use.reason);
+        const auto &facts = index.files[use.file].facts;
+        if (const auto *branch = use.off ? use.off : facts.branchAt(use.line, use.column)) text += ", \"condition\": " + jsonString(std::string(facts.text(branch->condition)));
+        if (use.off) text += ", \"compiled\": false";
         text += ", \"uses\": [";
-        for (unsigned i = 0, n = 0; i < unsigned(LinkKind::Count); ++i)
-            if (use.kinds >> i & 1) text += (n++ ? ", " : "") + jsonString(word(LinkKind(i)));
+        for (unsigned i = 0, listed = 0; i < unsigned(LinkKind::Count); ++i)
+            if (use.kinds >> i & 1) text += (listed++ ? ", " : "") + jsonString(word(LinkKind(i)));
         text += "]";
         if (target) text += ", \"of\": " + json(*target) + "}";
         if (!use.from.empty()) text += ", \"in\": " + jsonString(use.from);
@@ -609,7 +694,8 @@ public:
         std::map<std::string, std::vector<const Use *>> byReason;
         for (const auto &use : uses) byReason[use.reason].push_back(&use);
         for (const auto &[reason, places] : byReason) {
-            out << "maybe, " << reason << ":\n";
+            const bool off = places.front()->off != nullptr;
+            out << (off ? "" : "maybe, ") << reason << (off ? ", found by name:\n" : ":\n");
             if (functions) holders(places);
             else
                 for (const auto *use : places) line(*use);
@@ -626,26 +712,83 @@ std::string tally(const std::vector<Use> &uses) {
     }
     return text;
 }
+// "2 in #if MCP, 1 in #if CHEATS", or only the condition when it is one.
+std::string tallied(const std::map<std::string, size_t> &conditions) {
+    if (conditions.size() == 1) return ", in " + conditions.begin()->first;
+    std::string text;
+    for (const auto &[condition, n] : conditions) text += (text.empty() ? ": " : ", ") + std::to_string(n) + " in " + condition;
+    return text;
+}
+// The conditions of the uses that are not compiled.
+std::string offTally(const Relations &relations, const std::vector<Use> &uses) {
+    std::map<std::string, size_t> conditions;
+    for (const auto &use : uses)
+        if (use.off) ++conditions[relations.conditionOf(use.file, *use.off)];
+    return tallied(conditions);
+}
+// How many of the certain uses only some builds compile, and their conditions.
+std::string someTally(const Relations &relations, const Index &index, const std::vector<Use> &uses) {
+    std::map<std::string, size_t> conditions;
+    size_t all = 0;
+    for (const auto &use : uses) {
+        const auto &facts = index.files[use.file].facts;
+        if (const auto *branch = facts.branchAt(use.line, use.column); branch && !relations.onlyIn(use).empty()) ++conditions[std::string(facts.text(branch->condition))], ++all;
+    }
+    return all ? ", " + std::to_string(all) + " of them only in some builds" + tallied(conditions) : std::string();
+}
 // Calls that may end up in these methods without naming them: of a method
 // they override, and `x..Name()`.
-std::vector<Use> indirectCalls(const Relations &relations, const std::vector<Target> &targets) {
-    std::vector<Use> all;
-    auto add = [&](std::vector<Use> uses, size_t target, const std::string &reason) {
-        for (auto &use : uses) {
+//
+// For each target apart. All are searched for in one pass.
+std::vector<std::vector<Use>> indirectCallsOfEach(const Relations &relations, const std::vector<Target> &targets) {
+    std::vector<std::vector<Use>> all(targets.size());
+    auto add = [&](const std::vector<Use> &uses, size_t target, const std::string &reason) {
+        for (const auto &use : uses) {
             if (use.kinds & DirectCall) continue;
-            use.target = target, use.reason = reason;
-            all.push_back(std::move(use));
+            all[target].push_back(use);
+            all[target].back().target = target, all[target].back().reason = reason;
         }
     };
+    // What to look for: the methods they override, and any method of their names.
+    std::vector<Target> wanted;
+    std::vector<std::vector<size_t>> bases(targets.size());
+    std::map<std::vector<std::pair<size_t, std::uint32_t>>, size_t> known;
+    std::set<std::string> names;
     for (size_t t = 0; t < targets.size(); ++t) {
         if (targets[t].kind != SymbolKind::Method) continue;
-        for (const auto &base : relations.overrides({targets[t]}, false)) add(relations.uses({base}, Calls), t, "a call of " + base.name + ", which it overrides");
-        const std::string name(lastPart(targets[t].name));
-        add(relations.uses(relations.targets([&](const ModuleLinks &links) { return links.called(name); }, [&](const Unit &unit, std::uint32_t i) {
-            const auto &s = unit.links().symbol(i);
-            return s.kind == SymbolKind::AnyMethod && unit.links().text(s.key) == name;
-        }), Calls), t, "a call of any method named " + name);
+        names.emplace(lastPart(targets[t].name));
+        for (auto &base : relations.overrides(targets[t], false)) {
+            const auto [at, added] = known.emplace(base.ids, wanted.size());
+            if (added) wanted.push_back(std::move(base));
+            bases[t].push_back(at->second);
+        }
     }
+    if (names.empty()) return all;
+    std::map<std::string, std::vector<size_t>> anyMethod;
+    for (auto &any : relations.targets([&](const ModuleLinks &links) {
+             std::set<std::uint32_t> ids;
+             for (const auto &name : names)
+                 for (const auto i : links.called(name))
+                     if (links.symbol(i).kind == SymbolKind::AnyMethod) ids.insert(i);
+             return ids;
+         }, [&](const Unit &unit, std::uint32_t i) { return names.count(std::string(unit.links().text(unit.links().symbol(i).key))) != 0; })) {
+        anyMethod[any.key].push_back(wanted.size());
+        wanted.push_back(std::move(any));
+    }
+    const auto calls = relations.usesOfEach(wanted, Calls);
+    for (size_t t = 0; t < targets.size(); ++t) {
+        for (const auto base : bases[t]) add(calls[base], t, "a call of " + wanted[base].name + ", which it overrides");
+        if (targets[t].kind != SymbolKind::Method) continue;
+        const std::string name(lastPart(targets[t].name));
+        if (const auto any = anyMethod.find(name); any != anyMethod.end())
+            for (const auto i : any->second) add(calls[i], t, "a call of any method named " + name);
+        all[t] = Relations::united(std::move(all[t]));
+    }
+    return all;
+}
+std::vector<Use> indirectCalls(const Relations &relations, const std::vector<Target> &targets) {
+    std::vector<Use> all;
+    for (auto &one : indirectCallsOfEach(relations, targets)) all.insert(all.end(), std::make_move_iterator(one.begin()), std::make_move_iterator(one.end()));
     return Relations::united(std::move(all));
 }
 
@@ -657,7 +800,7 @@ std::string namesOf(const std::vector<Target> &targets) {
 // The parents of a container, as it lists them.
 std::vector<Target> parentsOf(const Relations &relations, const Target &target) {
     std::vector<Target> to, parents;
-    auto uses = relations.usedBy({target}, Parents, to);
+    auto uses = relations.usedBy({target}, [](const Unit &, const Link &link) { return (link.kinds & Parents) != 0; }, to, 1);
     std::stable_sort(uses.begin(), uses.end(), [](const Use &a, const Use &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
     std::set<size_t> listed;
     for (const auto &use : uses)
@@ -677,7 +820,7 @@ std::vector<Target> lineage(const Relations &relations, const Target &container)
     return line;
 }
 // What a container itself declares, in the order of the code.
-std::vector<Target> membersOf(const Relations &relations, const Target &owner) {
+std::vector<Target> membersOf(const Relations &relations, const Target &owner, size_t workers = duck::Workers) {
     auto members = relations.targets([&](const ModuleLinks &links) { return links.inside(owner.name); }, [&](const Unit &unit, std::uint32_t id) {
         const auto &s = unit.links().symbol(id);
         if (!shared(s.kind) || s.kind == SymbolKind::AnyMethod || s.kind == SymbolKind::Script || s.kind == SymbolKind::Macro) return false;
@@ -686,7 +829,7 @@ std::vector<Target> membersOf(const Relations &relations, const Target &owner) {
             name.find('.', owner.name.size() + 1) != std::string_view::npos) return false;
         const size_t u = size_t(&unit - relations.units.data());
         return std::any_of(owner.ids.begin(), owner.ids.end(), [&](const auto &own) { return own.first == u; });
-    });
+    }, workers);
     std::stable_sort(members.begin(), members.end(), [](const Target &a, const Target &b) { return std::tie(a.file, a.line, a.column) < std::tie(b.file, b.line, b.column); });
     return members;
 }
@@ -759,6 +902,35 @@ void undeclared(Answer &answer, const Asked &one) {
     if (like.size() > Most) answer.error << " and " << like.size() - Most << " more";
 }
 
+// With several declarations of a name: which files only use one, have one, or both.
+void fileGroups(Answer &answer, const Asked &one, const std::map<size_t, size_t> &files, bool callers) {
+    constexpr size_t Most = 8;
+    std::set<size_t> declaring;
+    for (const auto &t : one.targets)
+        if (t.file != SIZE_MAX && answer.index.files[t.file].searched) declaring.insert(t.file);
+    if (declaring.size() < 2) return;
+    std::vector<std::pair<size_t, size_t>> only, both, none; // Uses and file.
+    for (const auto &[file, uses] : files) (declaring.count(file) ? both : only).push_back({uses, file});
+    for (const auto file : declaring)
+        if (!files.count(file)) none.push_back({0, file});
+    const std::string verb = callers ? "call" : "use";
+    answer.error << "duckq: " << only.size() + both.size() + none.size() << " files have or " << verb << " one:\n";
+    auto print = [&](std::vector<std::pair<size_t, size_t>> &group, const std::string &what) {
+        if (group.empty()) return;
+        std::stable_sort(group.begin(), group.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        answer.error << "  " << group.size() << ' ' << what << ": ";
+        for (size_t i = 0; i < std::min(group.size(), Most); ++i) {
+            answer.error << (i ? ", " : "") << answer.index.files[group[i].second].display;
+            if (group[i].first) answer.error << " (" << group[i].first << ')';
+        }
+        if (group.size() > Most) answer.error << " and " << group.size() - Most << " more";
+        answer.error << '\n';
+    };
+    print(only, "only " + verb);
+    print(both, "have their own and " + verb);
+    print(none, "only have their own");
+}
+
 // uses and callers.
 size_t answerUses(Answer &answer, const Asked &one, LinkKinds kinds, bool callers, bool exactOnly, std::vector<Hit> *read, size_t &maybeCount) {
     auto &relations = answer.relations;
@@ -767,18 +939,24 @@ size_t answerUses(Answer &answer, const Asked &one, LinkKinds kinds, bool caller
         exact.erase(std::remove_if(exact.begin(), exact.end(), [&](const Use &u) {
             return !(u.kinds & (one.targets[u.target].kind == SymbolKind::Property ? Calls | Reads | Writes : Calls | Constructs));
         }), exact.end());
-    std::vector<Use> maybe;
+    std::vector<Use> maybe, written;
+    bool looked = false; // Whether the code was searched for what the compiler does not know.
     if (!exactOnly) {
         if (kinds & Calls) maybe = indirectCalls(relations, one.targets);
         // Locals are not searched for by name: no other function can mean one.
         const bool own = !one.targets.empty() && !shared(one.targets.front().kind);
         if (one.name.find('*') == std::string::npos && !own) {
-            auto more = relations.unresolved(one.name, answer.search);
+            auto more = relations.unresolved(one.name, answer.search, written);
+            looked = true;
+            // In code that is not compiled, what is not written as a call is none.
+            if (callers && !one.targets.empty() && std::all_of(one.targets.begin(), one.targets.end(), [](const Target &t) { return t.kind == SymbolKind::Function || t.kind == SymbolKind::Method; }))
+                more.erase(std::remove_if(more.begin(), more.end(), [](const Use &use) { return use.off && !(use.kinds & Calls); }), more.end());
             maybe.insert(maybe.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
         }
     }
     answer.keep(exact, true);
     answer.keep(maybe, false);
+    answer.keep(written, false);
     maybeCount += maybe.size();
     if (one.targets.empty()) {
         undeclared(answer, one);
@@ -808,9 +986,21 @@ size_t answerUses(Answer &answer, const Asked &one, LinkKinds kinds, bool caller
     }
     if (!answer.output.json && !one.targets.empty()) {
         answer.error << "duckq: " << one.written << ": " << counted(exact.size(), callers ? "call" : "use");
+        std::map<size_t, size_t> files; // How many uses each file has.
+        for (const auto &use : exact) ++files[use.file];
         if (!exact.empty() && !callers) answer.error << " (" << tally(exact) << ")";
-        if (!maybe.empty()) answer.error << ", and " << maybe.size() << " maybe";
+        if (!files.empty()) answer.error << " in " << counted(files.size(), "file");
+        answer.error << someTally(relations, answer.index, exact);
+        const auto off = size_t(std::count_if(maybe.begin(), maybe.end(), [](const Use &use) { return use.off != nullptr; }));
+        if (maybe.size() > off) answer.error << ", and " << maybe.size() - off << " maybe";
+        if (off) answer.error << ", and " << off << " not compiled" << offTally(relations, maybe);
+        // Whether that is all. A local needs no word: nothing else can mean it.
+        if (looked && maybe.empty() && relations.gaps().empty())
+            answer.error << "; complete here, as " << (written.size() == 1 ? "the 1 place" : "all " + std::to_string(written.size()) + " places") << " that "
+                         << (written.size() == 1 ? "says " : "say ") << one.name << (written.size() == 1 ? " is" : " are") << " accounted for";
+        else if (!looked && shared(one.targets.front().kind)) answer.error << "; only what is certain, nothing else was looked for";
         answer.error << '\n';
+        if (!answer.output.count && !read) fileGroups(answer, one, files, callers);
     }
     return exact.size();
 }
@@ -823,11 +1013,12 @@ size_t answerCalls(Answer &answer, const Asked &one, bool exactOnly, std::vector
         return 0;
     }
     std::vector<Target> to;
-    auto uses = relations.usedBy(one.targets, Calls | Constructs | Reads | Writes, to);
+    // Of a property, reading or writing it runs its code.
+    auto uses = relations.usedBy(one.targets, [](const Unit &unit, const Link &link) {
+        return link.kinds & (Calls | Constructs) || (link.kinds & (Reads | Writes) && unit.links().symbol(link.to).kind == SymbolKind::Property);
+    }, to, duck::Workers);
     uses.erase(std::remove_if(uses.begin(), uses.end(), [&](const Use &u) {
         const auto &t = to[u.target];
-        if (t.kind == SymbolKind::Property) return false;
-        if (!(u.kinds & (Calls | Constructs))) return true;
         // X(...) runs X's constructor, when it has one to show.
         return t.kind == SymbolKind::Container && std::any_of(uses.begin(), uses.end(), [&](const Use &other) {
             return to[other.target].kind == SymbolKind::Constructor && std::tie(other.file, other.line, other.column) == std::tie(u.file, u.line, u.column);
@@ -849,7 +1040,7 @@ size_t answerCalls(Answer &answer, const Asked &one, bool exactOnly, std::vector
         ++count;
         std::vector<Target> instead;
         const bool direct = std::all_of(uses.begin(), uses.end(), [&](const Use &use) { return use.target != t || use.kinds & DirectCall; });
-        if (!exactOnly && !direct) instead = relations.overrides({to[t]}, true);
+        if (!exactOnly && !direct) instead = relations.overrides(to[t], true);
         maybeCount += instead.size();
         if (read || answer.output.count) continue;
         if (answer.output.json) {
@@ -859,6 +1050,26 @@ size_t answerCalls(Answer &answer, const Asked &one, bool exactOnly, std::vector
         }
         answer.heading(to[t], "  ", "  at " + lines);
         for (const auto &target : instead) answer.heading(target, "    maybe instead: ");
+    }
+    // What it calls in code that is not compiled is not known.
+    for (const auto &target : one.targets) {
+        if (target.file == SIZE_MAX) continue;
+        answer.index.need({target.file}, Index::Level::Declarations);
+        const auto &facts = answer.index.files[target.file].facts;
+        const auto *d = functionAt(facts, target.line);
+        if (!d) continue;
+        std::vector<BranchFact> off;
+        for (const auto &b : facts.branches)
+            if (b.state == duck::Branch::Off && b.line >= d->line && b.endLine <= d->endLine) off.push_back(b);
+        // An #else may come before what is inside its #if.
+        std::stable_sort(off.begin(), off.end(), [](const BranchFact &a, const BranchFact &b) { return a.line < b.line; });
+        int covered = 0;
+        for (const auto &b : off) {
+            if (b.endLine <= covered) continue; // Inside the one before.
+            covered = b.endLine;
+            answer.error << "duckq: note: " << facts.text(d->name) << " has code that is not compiled, so what it calls there is not listed: lines " << b.line << '-' << b.endLine
+                         << ", " << relations.conditionOf(target.file, b) << '\n';
+        }
     }
     if (!answer.output.json)
         answer.error << "duckq: " << one.written << " calls " << counted(count, "declaration") << (count ? "" : " of the program") << '\n';
@@ -881,14 +1092,16 @@ size_t answerWhat(Answer &answer, const Asked &one) {
         answer.error << "; `duckq uses " << one.written << "` looks for it by name\n";
         return 0;
     }
-    for (const auto &t : one.targets) {
-        const auto uses = relations.uses({t}, ~Declares);
+    const auto usesOf = relations.usesOfEach(one.targets, ~Declares);
+    const auto indirectOf = indirectCallsOfEach(relations, one.targets);
+    for (size_t n = 0; n < one.targets.size(); ++n) {
+        const auto &t = one.targets[n];
+        const auto &uses = usesOf[n], &indirect = indirectOf[n];
         std::set<std::string> holders;
         std::set<size_t> files;
         for (const auto &use : uses) holders.insert(use.from), files.insert(use.file);
         const auto comment = t.file == SIZE_MAX || !shared(t.kind) ? std::vector<std::string>() : commentAbove(t, answer.index);
-        const auto indirect = indirectCalls(relations, {t});
-        const auto above = relations.overrides({t}, false), below = relations.overrides({t}, true);
+        const auto above = relations.overrides(t, false), below = relations.overrides(t, true);
         if (answer.output.json) {
             std::string text = answer.json(t), joined;
             for (const auto &line : comment) joined += (joined.empty() ? "" : "\n") + line;
@@ -897,9 +1110,9 @@ size_t answerWhat(Answer &answer, const Asked &one) {
             if (!above.empty()) text += ", \"overrides\": " + jsonString(namesOf(above));
             if (!below.empty()) text += ", \"overriddenBy\": " + jsonString(namesOf(below));
             text += ", \"uses\": {";
-            for (unsigned i = 0, n = 0; i < unsigned(LinkKind::Count); ++i)
+            for (unsigned i = 0, listed = 0; i < unsigned(LinkKind::Count); ++i)
                 if (const auto c = std::count_if(uses.begin(), uses.end(), [&](const Use &u) { return (u.kinds >> i & 1) != 0; }))
-                    text += (n++ ? ", " : "") + jsonString(word(LinkKind(i))) + ": " + std::to_string(c);
+                    text += (listed++ ? ", " : "") + jsonString(word(LinkKind(i))) + ": " + std::to_string(c);
             answer.json(text + "}, \"maybe\": " + std::to_string(indirect.size()) + ", \"places\": " + std::to_string(uses.size()) + "}");
             continue;
         }
@@ -922,13 +1135,22 @@ size_t answerMembers(Answer &answer, const Asked &one) {
         undeclared(answer, one);
         answer.error << '\n';
     }
+    // Many containers are looked at at once, one of them by all threads.
+    struct Family { std::vector<Target> line; std::vector<std::vector<Target>> members; };
+    std::vector<Family> families(one.targets.size());
+    const bool many = families.size() > 1;
+    duck::parallelFor(families.size(), [&](size_t i) {
+        families[i].line = lineage(relations, one.targets[i]);
+        for (const auto &owner : families[i].line) families[i].members.push_back(membersOf(relations, owner, many ? 1 : duck::Workers));
+    });
     size_t count = 0;
-    for (const auto &asked : one.targets) {
-        const auto line = lineage(relations, asked);
+    for (size_t f = 0; f < families.size(); ++f) {
+        const auto &asked = one.targets[f];
+        const auto &line = families[f].line;
         std::set<std::string> seen;
         for (size_t i = 0; i < line.size(); ++i) {
             const auto &owner = line[i];
-            const auto members = membersOf(relations, owner);
+            const auto &members = families[f].members[i];
             const bool inherited = i != 0;
             if (!answer.output.json && !answer.output.count) answer.heading(owner, {}, inherited ? "  (inherited by " + asked.name + ")" : "");
             for (const auto &member : members) {

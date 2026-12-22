@@ -888,7 +888,69 @@ class Links(unittest.TestCase):
         hurt = {u["line"]: u.get("onlyIn") for u in self.ask("uses", "Hurt()")}
         self.assertEqual(hurt, {21: None, 50: "Cheats.dkp"})
         self.edit("Cheats.dkp", "CHEATS = true", "CHEATS = false")
-        self.assertEqual(self.uses("uses", "Hurt()"), ([(UNIT, 21, 9, "call")], [(MAIN, 50, "not compiled here")]))
+        self.assertEqual(self.uses("uses", "Hurt()"), ([(UNIT, 21, 9, "call")], [(MAIN, 50, "not compiled here, in #if CHEATS (CHEATS = false)")]))
+
+    def test_says_whether_it_is_all(self):
+        def summary(*args):
+            return duckq(*args, folder=self.folder).stderr
+
+        self.assertIn("; complete here, as all ", summary("uses", "Unit.Health"))
+        for args in (["--exact", "uses", "Unit.Health"], ["uses", "Unit.Heal*"]):
+            self.assertIn("; only what is certain, nothing else was looked for\n", summary(*args))
+        update = summary("callers", "Update()")
+        self.assertRegex(update, r"duckq: \d files have or call one:\n(  \d .*: .*\n)+")
+        self.assertIn(UNIT, update)
+        self.assertNotIn("files have or", summary("callers", "Hurt()"))
+        self.assertNotIn("files have or", summary("-c", "callers", "Update()"))
+        self.edit(UNIT, "    Update(", "    Unused()\n    {\n    }\n\n    Update(")
+        self.assertIn("Unused(): 0 calls; complete here, as the 1 place that says Unused is accounted for\n", summary("callers", "Unused()"))
+        self.edit(MAIN, "    Print(next.Health)", "    nothing.Here()\n    Print(next.Health)")
+        for name in ("Unused()", "Update()"):  # What a function with errors does is not all known.
+            self.assertNotIn("complete here", summary("callers", name))
+
+    def test_code_left_out(self):
+        """What no build compiles is counted apart, with the flags that leave it out."""
+        self.assertIn("Hurt(): 2 calls in 2 files, 1 of them only in some builds, in #if CHEATS; complete here, as all 3 places that say Hurt are accounted for\n", duckq("callers", "Hurt()", folder=self.folder).stderr)
+        self.assertNotIn("not compiled", duckq("calls", "Main()", folder=self.folder).stderr)
+        self.edit("Cheats.dkp", "CHEATS = true", "CHEATS = false")
+        for project in ("Cheats.dkp", "Links.dkp"):
+            self.edit(project, "CHEATS = false", "CHEATS = false\nLEVEL = 3")
+        self.edit(MAIN, "    boss.Hurt(99)\n}", """    boss.Hurt(99)
+    Print(Hurt)
+}
+#if !CHEATS
+{
+    #if LEVEL > 5 && !CHEATS
+    {
+        boss.Hurt(1)
+        boss.Hurt(2)
+    }
+}
+#else
+{
+    boss.Hurt(3)
+}""")
+        path = self.folder / MAIN
+        path.write_text(path.read_text() + "\n#if CHEATS\n{\n    Later\n    #{\n        Hurt(int n)\n        {\n        }\n    }\n}\n")
+        declared = next(i for i, line in enumerate(path.read_text().splitlines(), 1) if "Hurt(int n)" in line)
+        cheats, level, other = "#if CHEATS (CHEATS = false)", "#if LEVEL > 5 && !CHEATS (LEVEL = 3, CHEATS = false)", "#else of #if !CHEATS (CHEATS = false)"
+        calls = [(MAIN, 50, cheats), (MAIN, 57, level), (MAIN, 58, level), (MAIN, 63, other)]
+        sure = [(UNIT, 21, 9, "call")]
+        for query in (["callers", "Hurt()"], ["callers", "Unit.Hurt"]):
+            self.assertEqual(self.uses(*query), (sure, [(f, l, "not compiled here, in " + c) for f, l, c in calls]))
+        off = [u for u in self.ask("uses", "Hurt()") if not u["certain"]]
+        self.assertEqual([(u["line"], u["uses"]) for u in off], [(50, ["call"]), (51, []), (57, ["call"]), (58, ["call"]), (63, ["call"]), (declared, ["declaration"])])
+        self.assertTrue(all(u["compiled"] is False for u in off))
+        self.assertEqual({u["condition"] for u in off}, {c.split(" (")[0] for c in (cheats, level, other)})
+        result = duckq("callers", "Hurt()", folder=self.folder)
+        self.assertIn(f"Hurt(): 1 call in 1 file, and 4 not compiled: 1 in {other}, 1 in {cheats}, 2 in {level}\n", result.stderr)
+        self.assertIn(f"not compiled here, in {level}, found by name:\n  {MAIN}:35: function Main  at 57, 58 (", result.stdout)
+        self.assertNotIn("maybe", result.stdout + result.stderr)
+        self.assertEqual(self.uses("--exact", "callers", "Hurt()"), (sure, []))
+        self.assertEqual(duckq("-c", "callers", "Hurt()", folder=self.folder).stdout, "1\n")
+        notes = duckq("calls", "Main()", folder=self.folder).stderr
+        for lines, condition in (("49-52", cheats), ("56-59", level), ("62-64", other)):
+            self.assertIn(f"Main has code that is not compiled, so what it calls there is not listed: lines {lines}, {condition}\n", notes)
 
     def test_function_with_errors(self):
         """What comes before the error is known; the rest is found by name."""
@@ -1212,6 +1274,211 @@ class Editing(unittest.TestCase):
         for needle in ("check", "Player.dk", "// check", "T.AreEqual(", "Speed +="):
             self.assertEqual(self.ask("-F", "-c", needle, "in", PLAYER).strip(), "1")
         self.assertEqual(self.ask("-F", "-c", "Speed +=", "or", "T.AreEqual(", "in", PLAYER).strip(), "2")
+
+    def test_index_follows_edits(self):
+        path = self.folder / PLAYER
+        project = self.folder / "Query.dkp"  # Lists one file by name too.
+        project.write_text(project.read_text().replace('"Game/**/*.dk"', '"Game/**/*.dk", "Game/Player.dk"'))
+        name = "Player.Update()"
+        self.ask(name)  # Writes the index.
+        self.ask("replace", name, "Speed +=", "Speed -=")
+        # Saving touched the folder, but it holds the same files as before.
+        self.assertNotIn("read projects", duckq(name, folder=self.folder, timings=True).stderr)
+        # Lines the index knows no longer hold: another program moved them.
+        path.write_text("// One\n// Two\n" + path.read_text())
+        self.ask("replace", name, "Speed -=", "Speed *=")
+        self.assertIn("Speed *=", self.ask(name))
+        self.ask("write", "Game/Added.dk", piped="Added()\n{\n    int n = 1\n}\n")
+        self.ask("replace", "Added()", "n = 1", "n = 2")
+        self.assertIn("n = 2", self.ask("Added()"))
+        (self.folder / "Game/Added.dk").rename(self.folder / "Game/Moved.dk")
+        self.ask("replace", "Added()", "n = 2", "n = 3")
+        self.assertIn("n = 3", (self.folder / "Game/Moved.dk").read_text())
+        (self.folder / "Game/Moved.dk").unlink()
+        self.ask("replace", "Added()", "n = 3", "n = 4", status=2)
+        for file in index_files(self.folder):
+            file.write_bytes(file.read_bytes()[:200])
+        self.ask("replace", name, "Speed *=", "Speed +=")
+
+
+    def test_encodings(self):
+        path = self.folder / PLAYER
+        original = path.read_bytes()
+
+        def pipe(data, *args):
+            result = subprocess.run([options.query, *args], cwd=self.folder, capture_output=True, input=data, timeout=60)
+            return result.returncode, result.stderr.decode("utf-8")
+
+        text = "// caf\u00e9 \u2014 \u20ac"
+        old = text.encode("cp1252")
+        refused = [(b"// ok\n// a\x97b\n", "line 2 of the text is not UTF-8 (byte 0x97)"), (b"\xc0\xaf", "0xC0"), (b"\xed\xa0\x80", "0xED"),
+                   (b"\xf4\x90\x80\x80", "0xF4"), (b"\xe2\x82", "0xE2"), (text.encode("utf-16"), "looks like UTF-16"), (text.encode("utf-16-le"), "looks like UTF-16")]
+        for data, reason in refused:
+            for args in (["append", PLAYER], ["append", "--dry-run", PLAYER], ["write", "--force", PLAYER], ["replace", "Player.Update()", "Speed +="]):
+                status, error = pipe(data, *args)
+                self.assertEqual(status, 2, (data, args))
+                self.assertIn(reason, error)
+        self.assertIn("--encoding windows-1252", pipe(old, "append", PLAYER)[1])
+        for data, encoding in ((old, "utf16"), (text.encode(), "windows-1252"), (b"a\x81", "windows-1252"), (b"\x00\xd8", "utf16"), (b"\x00\x00", "utf16"), (old, "latin")):
+            self.assertEqual(pipe(data, "append", "--encoding", encoding, PLAYER)[0], 2, (data, encoding))
+        self.ask("append", "--encoding", "raw", PLAYER, "// x", status=2)
+        self.assertEqual(path.read_bytes(), original)
+
+        smile = "// \U0001f600"
+        for data, args, want in ((text.encode(), [], text), (old, ["--encoding", "windows-1252"], text), (text.encode("utf-16"), ["--encoding", "utf16"], text),
+                                 (smile.encode("utf-16-le"), ["--encoding", "utf16"], smile), (b"\xfe\xff" + smile.encode("utf-16-be"), ["--encoding", "utf16"], smile)):
+            self.assertEqual(pipe(data, "write", "--force", *args, PLAYER), (0, ""))
+            self.assertEqual(path.read_bytes(), want.encode() + b"\n")
+        self.assertEqual(pipe(old, "append", "--encoding", "raw", PLAYER)[0], 0)
+        self.assertTrue(path.read_bytes().endswith(old + b"\n"))
+        # Fixing such a file stays possible, and it says what is wrong with it.
+        status, error = pipe(text.encode(), "write", "Player.dk:2")
+        self.assertEqual(status, 0)
+        self.assertIn("line 2 of", error)
+        self.assertEqual(pipe(b"// fine", "append", PLAYER), (0, ""))
+
+
+    def test_comment_above(self):
+        path = self.folder / "Box.dk"
+        path.write_bytes(b"Box\n{\n    // Opens it.\n    // Slowly.\n    Open()\n    {\n    }\n\n    // Apart.\n\n    Shut() { }\n}\n")
+        self.ask("before", "-p", "Box.dk", "Box.Open()", "    Peek() { }")
+        self.ask("before", "-p", "Box.dk", "Box.Shut()", "    Mid() { }")
+        self.ask("before", "-p", "Box.dk", "--match", "Open()", "Box.Open()", "    // Wide.")
+        self.assertEqual(path.read_bytes(), b"Box\n{\n    Peek() { }\n    // Opens it.\n    // Slowly.\n    // Wide.\n    Open()\n    {\n    }\n\n"
+                                            b"    // Apart.\n\n    Mid() { }\n    Shut() { }\n}\n")
+        kept = duckq("write", "-p", "Box.dk", "Box.Open()", "    Open() { }", folder=self.folder)
+        self.assertIn("the comment above Box.Open() was kept, see lines 4-6", kept.stderr)
+        self.assertEqual(duckq("write", "-p", "Box.dk", "Box.Shut()", "    Shut() {  }", folder=self.folder).stderr, "")
+
+    def test_mixed_line_endings(self):
+        path = self.folder / "Mixed.dk"
+        source = b"a\nb\nc\r\nd\r\ne\r\na\r\nb\r\n"
+        for old, new, want in (("a\nb", "x\ny", b"x\ny\nc\r\nd\r\ne\r\nx\r\ny\r\n"), ("b\nc\nd", "x\ny", b"a\nx\ny\r\ne\r\na\r\nb\r\n"),
+                               ("\r\nd\r\n", "\n", b"a\nb\nc\r\ne\r\na\r\nb\r\n")):
+            path.write_bytes(source)
+            self.ask("replace", "--all", path.name, old, new)
+            self.assertEqual(path.read_bytes(), want)
+        path.write_bytes(source)
+        self.ask("after", "Mixed.dk:1", "one")
+        self.ask("after", "Mixed.dk:5", "five")
+        self.assertEqual(path.read_bytes(), b"a\none\nb\nc\r\nd\r\nfive\r\ne\r\na\r\nb\r\n")
+
+    def test_previews(self):
+        path = self.folder / "Long.dk"
+        path.write_text("int A = 1\n" + "// far\n" * 300 + "int B = A + A\nint C = A\n")
+        self.assertEqual(self.ask("replace", "--all", "--dry-run", path.name, "A", "Z").splitlines()[1:],
+                         ["@@ line 1 @@", "-int A = 1", "+int Z = 1", "@@ line 302 @@", "-int B = A + A", "-int C = A", "+int B = Z + Z", "+int C = Z"])
+        self.assertEqual(self.ask("replace", "--dry-run", path.name, "A = 1\n// far", "A = 1").splitlines()[1:], ["@@ line 2 @@", "-// far"])
+        self.assertEqual(self.ask("after", "--dry-run", "Long.dk:302", "// new").splitlines()[1:], ["@@ line 303 @@", "+// new"])
+
+    def test_ambiguous(self):
+        def refusal(*args):
+            result = duckq(*args, folder=self.folder)
+            self.assertEqual(result.returncode, 2, args)
+            return result.stderr
+
+        error = refusal("write", "Spawn()", "x")
+        self.assertIn(ITEM + ":17-23  Item* Spawn(int value)", error)
+        self.ask("replace", ITEM + ":17-23", "int value", "int amount")  # As the message gives it.
+        (self.folder / "Core/Sub").mkdir()
+        shutil.copy(self.folder / ITEM, self.folder / "Core/Sub/Item.dk")
+        for target in ("Item.dk", "Item.dk:3"):
+            error = refusal("replace", target, "a", "b")
+            self.assertIn("  Core/Item.dk", error)
+            self.assertIn("  Core/Sub/Item.dk", error)
+        path = self.folder / "Many.dk"
+        path.write_text("    // same\n" * 30)
+        for args in (("replace", path.name, "same", "x"), ("before", "--match", "same", path.name, "x")):
+            error = refusal(*args)
+            self.assertIn("\n  line 1  // same\n  line 2  // same\n", error)
+            self.assertIn("and 18 more", error)
+
+
+class NoProject(unittest.TestCase):
+    """Without a .dkp nothing says what belongs together, so only what is named is read."""
+
+    def test_refused(self):
+        folder = Path(TEMP.name).resolve() / self._testMethodName
+        shutil.copytree(SOURCE, folder / "Game One", ignore=shutil.ignore_patterns(".duck"))
+        (folder / "Loose").mkdir()
+        (folder / "Loose/Alone.dk").write_text("Alone()\n{\n}\n")
+        for args in (["Player"], ["check"], ["uses", "Player"], ["list", "files"], ["-F", "Speed"], ["Alone.dk"], ["Player", "in", "Nowhere"],
+                     ["replace", "Player.Update()", "a", "b"], ["replace", "Player.dk:3", "a", "b"], ["serve"], ["serve", "--stop"]):
+            result = duckq(*args, folder=folder)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), args)
+            self.assertIn("there is no Duck project (.dkp file) in ", result.stderr)
+            self.assertIn("run duckq there: Game One\n", result.stderr)
+        self.assertNotIn("note", duckq("Player", folder=folder / "Loose").stderr)
+        self.assertFalse(list(folder.rglob(".duck")))
+        # What names a project, a file or a folder still works from outside.
+        for args in (["Player.Update()", "in", "Game One/Game"], ["Game One/Game/Player.dk:14"], ["Loose/Alone.dk"], ["-r", "Loose/Alone.dk:1-2"],
+                     ["-p", "Loose", "Alone()"], ["-p", "Loose/Alone.dk", "Alone()"], ["-p", "Game One/Query.dkp", "Player.Update()"],
+                     ["append", "Loose/Alone.dk", "// end"], ["replace", "Loose/Alone.dk:4", "end", "done"]):
+            result = duckq(*args, folder=folder)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+        self.assertFalse((folder / ".duck").exists())
+
+
+class Unread(unittest.TestCase):
+    """A project file that cannot be read is named, and nothing passes as complete."""
+
+    def setUp(self):
+        self.folder = Path(TEMP.name).resolve() / self._testMethodName
+        (self.folder / "Game").mkdir(parents=True)
+        (self.folder / "Game/Player.dk").write_text(
+            "Player\n{\n    float Speed = 2.0\n\n    Update()\n    {\n        Speed += 1.0\n    }\n}\n\nMain()\n{\n    Player p\n    p.Update()\n}\n")
+        self.good = 'version = 1\n\n[project]\nname = "Game"\nentry = "game"\n\n[modules.game]\nsources = ["Game/**/*.dk"]\n'
+        self.other = self.folder / "Other.dkp"
+        for project in (self.folder / "Query.dkp", self.other):
+            project.write_text(self.good)
+
+    def ask(self, *args, status=2):
+        result = duckq(*args, folder=self.folder)
+        self.assertEqual(result.returncode, status, (args, result.stderr))
+        return result
+
+    def every_way(self):
+        self.assertIn("no errors; ", self.ask("check", status=0).stderr)
+        for text, reason in ((self.good.replace("[project]", "[projec"), "Other.dkp:3:"),
+                             ('include = "Gone.toml"\n' + self.good, "included file not found"),
+                             (self.good.replace('"game"', '"gam"'), "entry module 'gam'")):
+            self.other.write_text(text)
+            for _ in range(2):  # The second time from the index.
+                for args in (["check"], ["uses", "Player.Speed"], ["Player.Update()"], ["-F", "Speed"], ["uses", "Nope"]):
+                    error = self.ask(*args).stderr
+                    self.assertIn("left out, as it cannot be read: Other.dkp:", error)
+                    self.assertIn(reason, error)
+                self.assertIn("no errors in the projects that were checked", self.ask("check").stderr)
+            self.assertTrue(json.loads(self.ask("--json", "Player.Update()").stdout))
+        (self.folder / "Gone.toml").write_text("")
+        self.other.write_text('include = "Gone.toml"\n' + self.good)
+        self.assertNotIn("left out", self.ask("check", status=0).stderr)
+
+    def test_one_of_two(self):
+        self.every_way()
+
+    def test_with_server(self):
+        with Server(self.folder):
+            self.every_way()
+
+    def test_all(self):
+        for file in (self.other, self.folder / "Query.dkp"):
+            file.write_text("version = 1\n[projec")
+        error = self.ask("check").stderr
+        self.assertIn("Other.dkp:", error)
+        self.assertIn("Query.dkp:", error)
+
+    def test_edits_say_so(self):
+        self.other.write_text("version = 1\n[projec")
+        self.assertIn("left out", self.ask("replace", "Player.Update()", "Speed +=", "Speed -=", status=0).stderr)
+
+    def test_other_systems(self):
+        self.other.write_text(self.good.replace('"Game/**/*.dk"', '"Game/**/*.dk", "Only/{system}/*.dk"'))
+        (self.folder / "Only/Web").mkdir(parents=True)
+        (self.folder / "Only/Web/Page.dk").write_text("Page()\n{\n}\n")
+        self.ask("Page()", status=0)
+        self.assertIn("not checked, as it cannot be read for this system: Other.dkp: ", self.ask("check").stderr)
+        self.assertNotIn("not checked", self.ask("check", "--target", "wasm64", status=0).stderr)
 
 
 if __name__ == "__main__":

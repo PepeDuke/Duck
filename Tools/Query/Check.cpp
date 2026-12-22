@@ -34,6 +34,15 @@ int check(Model &model, Index &index, std::optional<duck::Target> target, const 
           std::ostream &out, std::ostream &error) {
     const auto &plan = index.project();
     const auto builds = model.chosen(target);
+    std::set<std::string> covered;
+    for (const auto i : builds) covered.insert(plan.projects[plan.builds[i].project].path);
+    // Projects that some other system can have, but not the one checked.
+    std::vector<const UnreadProject *> skipped;
+    bool whole = true;
+    for (const auto &project : plan.unread) {
+        whole = whole && !project.whole;
+        if (!project.whole && !covered.count(project.path) && project.target == target.value_or(duck::HostTarget)) skipped.push_back(&project);
+    }
     if (builds.empty())
         throw std::runtime_error(plan.projects.empty() ? "check needs a .dkp project or one .dk file (-p <path>): without a project nothing says which files belong together"
                                                        : "no project here is built for that system");
@@ -104,7 +113,7 @@ int check(Model &model, Index &index, std::optional<duck::Target> target, const 
 
     std::set<std::uint32_t> projects;
     for (const auto i : builds) projects.insert(plan.builds[i].project);
-    error << "duckq: " << (found.empty() ? "no errors" : count(found.size(), "error"));
+    error << "duckq: " << (found.empty() ? whole && skipped.empty() ? "no errors" : "no errors in the projects that were checked" : count(found.size(), "error"));
     if (all != found.size()) error << " here, " << all - found.size() << " elsewhere";
     error << "; checked " << count(builds.size(), "module build") << " of " << count(projects.size(), "project") << " with debug flags:";
     size_t shown = 0;
@@ -114,11 +123,20 @@ int check(Model &model, Index &index, std::optional<duck::Target> target, const 
         if (project.target != duck::HostTarget) error << (project.target == duck::Target::Wasm64 ? " (wasm64)" : project.target == duck::Target::Linux ? " (linux)" : " (windows)");
     }
     error << '\n';
+    if (!skipped.empty()) {
+        error << (target ? "duckq: note: not checked, as they are not made for that system:" : "duckq: not checked, as it cannot be read for this system:");
+        for (const auto *project : skipped) {
+            error << (project == skipped.front() ? " " : ", ") << fs::u8path(project->path).filename().u8string();
+            if (!target) error << ": " << project->message;
+        }
+        error << '\n';
+    }
     if (!unsure.empty()) {
         error << "duckq: note: only the syntax was checked of modules that use one with errors in its declarations:";
         for (const auto &module : unsure) error << ' ' << module;
         error << '\n';
     }
-    return found.empty() ? 0 : 1;
+    // Asked for by name, a system that a project does not have is no error.
+    return !skipped.empty() && !target ? 2 : found.empty() ? 0 : 1;
 }
 } // namespace duckq

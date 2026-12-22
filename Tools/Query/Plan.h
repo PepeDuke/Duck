@@ -23,6 +23,9 @@ struct Selection {
 
     // Throws std::runtime_error when options.project does not exist.
     static Selection find(const LoadOptions &options, const fs::path &workingFolder);
+    // Throws std::runtime_error when nothing was named with -p and no project
+    // file is in the folder or above it: any folder of folders would do otherwise.
+    void needProject(const LoadOptions &options, const fs::path &workingFolder) const;
     std::string identity() const;   // The same for every query about the same thing.
     fs::path indexFile() const;     // .duck/index/<hash>.dkqi
 };
@@ -56,6 +59,13 @@ struct PlannedBuild {
     std::vector<std::uint32_t> depends; // Other builds, each before this one.
     bool entry = false;
 };
+// A project file that could not be read for a system, so nothing here covers it.
+struct UnreadProject {
+    std::string path;
+    duck::Target target = duck::HostTarget;
+    bool whole = true; // Not for any other system either.
+    std::string message;
+};
 struct Plan {
     std::vector<PlannedFile> files;
     std::vector<PlannedProject> projects;
@@ -66,15 +76,21 @@ struct Plan {
     // Everything the plan was read from: project files, the folders searched
     // for sources, and places looked at where nothing was. The plan holds
     // while none of them changes; adding or removing a file changes its folder.
-    struct Watch { std::string path; FileKey key; };
+    // Saving a file can touch its folder too, so a folder also has a hash of
+    // the names in it, which decides when its time has changed. A source that
+    // is listed by name has 1: only its being there matters.
+    struct Watch { std::string path; FileKey key; std::uint64_t names = 0; };
     std::vector<Watch> watches;
+    std::vector<UnreadProject> unread;
 
     // Throws std::runtime_error when no project can be read.
     static Plan read(const Selection &selection);
-    bool current() const;
+    bool current(); // Takes over new times of what holds the same names.
 
     std::string save(const std::string &identity) const;
     // False when the bytes are not a plan of this selection.
     static bool load(const std::string &bytes, const std::string &identity, Plan &plan);
 };
+// Names each project that could not be read at all. False when there is none.
+bool reportUnread(const Plan &plan, std::ostream &error);
 } // namespace duckq

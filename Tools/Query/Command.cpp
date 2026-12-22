@@ -563,6 +563,8 @@ Outcome runCommand(const std::vector<std::string> &arguments, const fs::path &wo
             error << "duckq: " << e.what() << '\n';
             outcome.status = 2;
         }
+        // As with grep, an answer that some of the code is missing from is no success.
+        if (reportUnread(index.project(), error)) outcome.status = 2;
         // What was read for this query is kept for the next one, written
         // while the answer is on its way out.
         auto store = index.unsaved();

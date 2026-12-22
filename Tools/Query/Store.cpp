@@ -11,7 +11,7 @@
 namespace duckq {
 namespace fs = std::filesystem;
 namespace {
-constexpr std::uint64_t Magic = 0x3249514B44ull; // "DKQI2"
+constexpr std::uint64_t Magic = 0x3349514B44ull; // "DKQI3"
 struct Header {
     std::uint64_t magic, frontend, planBytes, planCheck, files;
 };

@@ -331,6 +331,7 @@ int serve(const std::vector<std::string> &arguments) {
     try {
         const auto folder = fs::current_path();
         const auto selection = Selection::find(load, folder);
+        selection.needProject(load, folder);
         if (selection.folder.empty()) throw std::runtime_error("serve needs a project or a folder, not a single file");
         const auto where = address(selection);
         if (stop) {

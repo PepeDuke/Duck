@@ -55,7 +55,7 @@ code. It returns one result per matching line. Combine it with `-i`, `-r`, `-C`,
 | `duckq write Player.dk:8-10 '    float Speed = 3.0'` | Replace lines 8 through 10 with one line. |
 | `duckq write 'Player.Update()' ...` | Replace the declaration and body, including the signature. |
 | `duckq after Player.dk:8 '    int Lives = 3'` | Insert a line after line 8. |
-| `duckq before 'Player.Update()' '    // Once per frame'` | Insert before the declaration. |
+| `duckq before 'Player.Update()' '    // Once per frame'` | Insert before the declaration and the comment right above it. |
 | `duckq append Game/Player.dk '// TODO'` | Add lines to an existing file. |
 | `duckq replace --all Player.dk 'Speed' 'Rate'` | Replace every occurrence, including parts of names, comments and strings. |
 
@@ -77,9 +77,18 @@ cannot yet parse, select a unique line by a literal substring.
   Omit the final argument or use `-` for UTF-8 input. Empty pipes fail.
   For `replace`, one final line ending from a pipe is stripped. Pass an
   empty argument to remove the matched text.
+- Text that is not **UTF-8** is refused, with its line, and nothing is written.
+  For piped text, `--encoding utf16` or `--encoding windows-1252` before the target
+  converts it to UTF-8, and `--encoding raw` saves the bytes as they are. duckc
+  reads only UTF-8. Windows PowerShell 5.1 pipes `é` or `—` as `?`, which no
+  program can notice: run `$OutputEncoding = [Text.UTF8Encoding]::new($false)`
+  first, or pass the text as an argument.
 - Edits use **whole lines** for targets. `:8` selects line 8 alone and
   `:8-` selects through the end. Use a unique function or method with
-  `()`, or specify lines for overloads and declarations sharing a line.
+  `()`, or specify lines for overloads and declarations sharing a line. When a
+  name or text is in several places, the message lists them with their lines.
+- A function doesn't include the comment above it: `write` keeps that comment and
+  says so, and `before` inserts above it. `before --match` inserts right above the line.
   Use `-p Game.dkp` before the target when the parser needs a particular project.
 - Whole-file `write` and `append` use the given path. Other edits also resolve
   unique Duck file suffixes. Explicit paths work for other UTF-8 files,
@@ -87,7 +96,7 @@ cannot yet parse, select a unique line by a literal substring.
 - Each command edits one file locally, even with a server running.
   `replace` expects exactly one case-sensitive literal match by default.
   `--all` stays within the target. Edits preserve an existing UTF-8 BOM
-  and use the file's line endings. A completed temporary file is published
+  and use the line endings around the change, also in files that mix them. A completed temporary file is published
   after rechecking the original. Creation requires hard link support.
 - A successful edit or preview exits with 0. Invalid targets, ambiguous
   matches and write failures exit with 2. Run `duckq check` separately.
@@ -308,7 +317,26 @@ mean follows under `maybe` with the reason, and is never mixed in:
 - A function with errors is known up to the first one. A file that doesn't parse, and a
   module with errors in its declarations, are not known at all, nor are the modules that
   use that one. There the name is searched for, as a query would.
-- Code that `#if` leaves out is searched the same way.
+- The summary says whether the answer is all there is:
+
+      Update(): 180 calls in 18 files; complete here, as all 193 places that say Update are accounted for
+
+  duckq compares what the compiler knows with every place in the searched code where the
+  name is written. It says this only when nothing is left over and no function or module
+  has errors. "Here" is the projects and the scope that were searched: an engine does not
+  know the games that use it. With `--exact` or a `*` in the name it didn't look, and says so.
+- When several files declare the name, it also lists which files only call one, have their
+  own and call one, or only have their own, with the number of calls in each.
+- Code that `#if` leaves out of every build is searched the same way. It has a heading
+  and a count of its own, with the flags that leave it out:
+
+      PrepareSim: 72 calls, and 1 not compiled, in #if ROYALE_SOAK (ROYALE_SOAK = false)
+
+  Its places are found by name, so one may belong to something else of that name.
+  `callers` takes only those written as a call. Code that some builds do compile is
+  certain, and the count says so: `2 of them only in some builds, in #if MCP`.
+  `calls` doesn't list what a function calls in such code, but names the lines.
+  With `--json` these places have `condition`, and `"compiled": false` when no build has them.
 - A call of a method may run one that overrides it, and `x..Update()` any method of that
   name. `callers` lists both for the override.
 - When nothing that was checked declares the name, it says so and shows where the name
@@ -333,7 +361,7 @@ which is refused while code is made.
 
 | Option | |
 |---|---|
-| `-p <path>` | a `.dkp` project, a folder or a `.dk` file. Without it duckq uses the project files of the nearest folder, from the working folder upward, that has any. All of them are searched together (`Game.dkp`, `Game.Web.dkp`, `Game.Server.dkp`, …), for every system their `{system}` patterns can name, so platform-only files are found too. With no project file it searches every `.dk` under the working folder. |
+| `-p <path>` | a `.dkp` project, a folder or a `.dk` file. Without it duckq uses the project files of the nearest folder, from the working folder upward, that has any. All of them are searched together (`Game.dkp`, `Game.Web.dkp`, `Game.Server.dkp`, …), for every system their `{system}` patterns can name, so platform-only files are found too. With no project file there, duckq refuses and writes nothing, unless a file or folder in the command belongs to a project (`in Hellfeather/Source`). Name a folder here to search every `.dk` under it without a project. |
 | `--refs` | also search the modules of referenced library projects. They are always read, so their containers and macros parse correctly either way. |
 | `--json` | results as JSON: `kind`, `name`, `module`, `file`, `line`, `column`, `endLine`, `text`, plus `firstLine` and `code` for results that show code, and `condition` (with `"compiled": false` when it is off) for code under an `#if` that may not be compiled |
 | `-c`, `--count` | only the number of results |
@@ -352,6 +380,11 @@ project has.
 The exit status is 0 when something was found, 1 when nothing was, and 2 on an
 error, as with grep. `check` gives 0 without errors in the code, and 1 with some.
 
+A project file that cannot be read, such as one with a typo or a missing `include`, is
+named on standard error with the reason. The other projects are still searched or
+checked, but the exit status is 2, because the answer lacks that project's code.
+An edit that worked still gives 0.
+
 `duckq list links` writes out everything the compiler linked, a tab between the columns,
 for scripts: the build, file, line and column, then for a declaration `symbol` with its
 kind, name, key and type, and for a use its ways, the kind, name and line of what it
@@ -365,7 +398,8 @@ contain it, the same text in strings and comments, or places outside the scope.
 There is nothing to set up. The first query reads the project, and while its answer
 prints, a second thread writes what it learned to `.duck/index/` beside the project
 file. Later queries read only files that changed, and parse only files that could
-match. `duck build` leaves the same facts beside each module's object, so the first
+match. Saving a file doesn't make it read the project files again; adding, removing or
+renaming one does. Edits by name use the same index. `duck build` leaves the same facts beside each module's object, so the first
 query after a build has little to read. Deleting `.duck/index` is always safe.
 
 For many queries in a row, `duckq serve` keeps the project in memory. Every other

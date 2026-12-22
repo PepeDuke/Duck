@@ -123,6 +123,7 @@ Selection Request::selection(const LoadOptions &load, const fs::path &workingFol
             if (scope == "-" || !fs::exists(path, error)) continue;
             if (auto named = Selection::find(load, place ? path.parent_path() : path); !named.projects.empty()) return named;
         }
+    selection.needProject(load, workingFolder);
     return selection;
 }
 
